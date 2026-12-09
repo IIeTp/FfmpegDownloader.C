@@ -51,6 +51,8 @@ struct text_receiver {
     enum fmd_status failure;
 };
 
+// fmd_receiver.is_cancelled shares the mutable write context.
+// cppcheck-suppress constParameterCallback
 static bool manifest_cancelled(void *opaque)
 {
     const struct text_receiver *reader = opaque;

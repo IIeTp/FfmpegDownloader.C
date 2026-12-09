@@ -191,8 +191,8 @@ static int open_input(struct mux_input *input, struct fmd_session *session, size
     if (input->stream_map == NULL || input->pending == NULL) {
         return AVERROR(ENOMEM);
     }
-    for (unsigned int index = 0; index < input->stream_map_count; ++index) {
-        input->stream_map[index] = -1;
+    for (unsigned int stream = 0; stream < input->stream_map_count; ++stream) {
+        input->stream_map[stream] = -1;
     }
     return 0;
 }

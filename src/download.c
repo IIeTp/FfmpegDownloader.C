@@ -10,6 +10,8 @@ struct transfer_sink {
     uint64_t expected_length;
 };
 
+// fmd_receiver.is_cancelled shares the mutable write context.
+// cppcheck-suppress constParameterCallback
 static bool stopped(void *opaque)
 {
     const struct transfer_sink *sink = opaque;
@@ -281,7 +283,7 @@ int fmd_take_segment(struct fmd_session *session, size_t input_index, size_t ord
 void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_t ordinal)
 {
     fmd_lock(&session->mutex);
-    struct fmd_input_data *input = &session->inputs[input_index];
+    const struct fmd_input_data *input = &session->inputs[input_index];
     if (ordinal >= input->first_media) {
         --session->outstanding_media;
     }

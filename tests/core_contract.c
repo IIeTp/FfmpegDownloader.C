@@ -38,12 +38,16 @@ static bool marker_exists(const char *path)
     return true;
 }
 
+// Match fmd_cancel_fn.
+// cppcheck-suppress constParameterCallback
 static bool test_cancel(void *opaque)
 {
     const struct fixture *fixture = opaque;
     return strcmp(fixture->mode, "cancel") == 0 && marker_exists(fixture->gate);
 }
 
+// Match the injectable transport callback.
+// cppcheck-suppress constParameterCallback
 static enum fmd_status fetch_fixture(void *opaque, const struct fmd_request *request,
                                     const struct fmd_receiver *receiver, struct fmd_error *error)
 {

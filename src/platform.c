@@ -29,6 +29,8 @@ void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex)
     (void)SleepConditionVariableSRW(condition, mutex, 50, 0);
 }
 
+// _beginthreadex specifies a void * callback parameter.
+// cppcheck-suppress constParameterCallback
 static unsigned int __stdcall thread_entry(void *opaque)
 {
     const struct fmd_thread_call *call = opaque;
@@ -90,6 +92,8 @@ void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex)
     (void)pthread_cond_timedwait(condition, mutex, &deadline);
 }
 
+// pthread_create specifies a void * callback parameter.
+// cppcheck-suppress constParameterCallback
 static void *thread_entry(void *opaque)
 {
     const struct fmd_thread_call *call = opaque;

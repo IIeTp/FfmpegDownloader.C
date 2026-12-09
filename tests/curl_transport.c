@@ -51,7 +51,7 @@ static bool read_number(const char **cursor, uint64_t *value)
     return true;
 }
 
-static bool valid_range(struct curl_fetch *fetch)
+static bool valid_range(const struct curl_fetch *fetch)
 {
     struct curl_header *header = NULL;
     if (curl_easy_header(fetch->easy, "Content-Range", 0, CURLH_HEADER, -1, &header) != CURLHE_OK ||
@@ -74,7 +74,7 @@ static bool valid_range(struct curl_fetch *fetch)
            (encoding == CURLHE_OK && header->amount == 1 && curl_strequal(header->value, "identity"));
 }
 
-static bool valid_response(struct curl_fetch *fetch)
+static bool valid_response(const struct curl_fetch *fetch)
 {
     long response = 0;
     if (curl_easy_getinfo(fetch->easy, CURLINFO_RESPONSE_CODE, &response) != CURLE_OK) {
@@ -113,6 +113,8 @@ static bool cancelled(const struct fmd_receiver *receiver)
     return receiver->is_cancelled != NULL && receiver->is_cancelled(receiver->context);
 }
 
+// CURLOPT_XFERINFOFUNCTION specifies a void * callback parameter.
+// cppcheck-suppress constParameterCallback
 static int poll_cancellation(void *context, curl_off_t read_total, curl_off_t read_now,
                              curl_off_t write_total, curl_off_t write_now)
 {
