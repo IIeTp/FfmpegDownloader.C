@@ -88,7 +88,7 @@ def main():
         result = run([
             options.cppcheck, f"--project={database}", "--std=c23",
             "--enable=warning,style,performance,portability",
-            "--error-exitcode=1", "--xml", "--xml-version=2", f"--relative-paths={root}",
+            "--inline-suppr", "--error-exitcode=1", "--xml", "--xml-version=2", f"--relative-paths={root}",
         ], root)
         (options.build_dir / "cppcheck.xml").write_text(result.stderr, encoding="utf-8")
         print(result.stdout + result.stderr, end="")

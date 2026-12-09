@@ -18,6 +18,8 @@ struct fmd_download_cursor {
     size_t remaining;
 };
 
+// CURLOPT_WRITEFUNCTION requires char * in the callback type.
+// cppcheck-suppress constParameterCallback
 static size_t append_body(char *data, size_t size, size_t count, void *context)
 {
     struct fmd_transfer *transfer = context;

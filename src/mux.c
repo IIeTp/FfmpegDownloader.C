@@ -26,6 +26,8 @@ struct mux_input {
     bool has_pending;
 };
 
+// AVIOInterruptCB requires void * in the callback type.
+// cppcheck-suppress constParameterCallback
 static int interrupt_mux(void *opaque)
 {
     const struct mux_input *input = opaque;
