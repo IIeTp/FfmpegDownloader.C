@@ -1,6 +1,7 @@
 #include "fmd_internal.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libavcodec/packet.h>
@@ -11,15 +12,22 @@
 
 enum { io_buffer_size = 32 * 1024 };
 
+struct mux_clock {
+    int64_t first_us;
+    int64_t end_us;
+    bool started;
+};
+
 struct mux_input {
-    const struct fmd_plan *plan;
-    const struct fmd_input_data *data;
+    struct fmd_session *session;
+    size_t input_index;
     size_t next_segment;
-    const struct fmd_block *block;
+    struct fmd_block *block;
     size_t block_offset;
     AVIOContext *io;
     AVFormatContext *format;
     int *stream_map;
+    struct mux_clock *clocks;
     unsigned int stream_map_count;
     AVPacket *pending;
     int64_t pending_time_us;
@@ -31,7 +39,8 @@ struct mux_input {
 static int interrupt_mux(void *opaque)
 {
     const struct mux_input *input = opaque;
-    return fmd_cancelled(input->plan);
+    return atomic_load_explicit(&input->session->stopped, memory_order_acquire) ||
+        fmd_cancelled(input->session->plan);
 }
 
 static int reject_external_input(AVFormatContext *format, AVIOContext **io, const char *url,
@@ -48,18 +57,25 @@ static int reject_external_input(AVFormatContext *format, AVIOContext **io, cons
 static int read_input(void *opaque, uint8_t *destination, int capacity)
 {
     struct mux_input *input = opaque;
-    if (fmd_cancelled(input->plan)) {
+    if (interrupt_mux(input)) {
         return AVERROR_EXIT;
     }
 
+    size_t segment_count = input->session->plan->inputs[input->input_index].segment_count;
     size_t copied = 0;
     while (copied < (size_t)capacity) {
         if (input->block == NULL) {
-            if (input->next_segment == input->data->segment_count) {
+            if (input->next_segment == segment_count) {
                 break;
             }
-            input->block = input->data->segments[input->next_segment++].head;
-            continue;
+            int acquired = fmd_take_segment(input->session, input->input_index, input->next_segment,
+                                             copied == 0, &input->block);
+            if (acquired < 0) {
+                return AVERROR_EXIT;
+            }
+            if (acquired == 0) {
+                break;
+            }
         }
 
         size_t available = input->block->length - input->block_offset;
@@ -69,8 +85,13 @@ static int read_input(void *opaque, uint8_t *destination, int capacity)
         copied += take;
         input->block_offset += take;
         if (input->block_offset == input->block->length) {
-            input->block = input->block->next;
+            struct fmd_block *finished = input->block;
+            input->block = finished->next;
             input->block_offset = 0;
+            free(finished);
+            if (input->block == NULL) {
+                fmd_segment_consumed(input->session, input->input_index, input->next_segment++);
+            }
         }
     }
     return copied > 0 ? (int)copied : AVERROR_EOF;
@@ -112,11 +133,10 @@ static void release_io(AVIOContext **io)
     }
 }
 
-static int open_input(struct mux_input *input, const struct fmd_plan *plan,
-                      const struct fmd_input_data *data)
+static int open_input(struct mux_input *input, struct fmd_session *session, size_t index)
 {
-    input->plan = plan;
-    input->data = data;
+    input->session = session;
+    input->input_index = index;
     uint8_t *buffer = av_malloc(io_buffer_size);
     if (buffer == NULL) {
         return AVERROR(ENOMEM);
@@ -142,7 +162,13 @@ static int open_input(struct mux_input *input, const struct fmd_plan *plan,
     input->format->io_open = reject_external_input;
     input->format->interrupt_callback = (AVIOInterruptCB){ interrupt_mux, input };
 
-    int result = avformat_open_input(&input->format, NULL, NULL, NULL);
+    enum fmd_input_format type = session->plan->inputs[index].format;
+    const AVInputFormat *format = type == FMD_INPUT_AUTO ? NULL :
+        av_find_input_format(type == FMD_INPUT_FMP4 ? "mov" : "mpegts");
+    if (type != FMD_INPUT_AUTO && format == NULL) {
+        return AVERROR_DEMUXER_NOT_FOUND;
+    }
+    int result = avformat_open_input(&input->format, NULL, format, NULL);
     if (result < 0) {
         return result;
     }
@@ -155,6 +181,12 @@ static int open_input(struct mux_input *input, const struct fmd_plan *plan,
         return AVERROR_STREAM_NOT_FOUND;
     }
     input->stream_map = av_calloc(input->stream_map_count, sizeof(*input->stream_map));
+    if (session->has_timeline) {
+        input->clocks = av_calloc(input->stream_map_count, sizeof(*input->clocks));
+        if (input->clocks == NULL) {
+            return AVERROR(ENOMEM);
+        }
+    }
     input->pending = av_packet_alloc();
     if (input->stream_map == NULL || input->pending == NULL) {
         return AVERROR(ENOMEM);
@@ -169,8 +201,10 @@ static void close_input(struct mux_input *input)
 {
     av_packet_free(&input->pending);
     av_free(input->stream_map);
+    av_free(input->clocks);
     avformat_close_input(&input->format);
     release_io(&input->io);
+    fmd_release_blocks(input->block);
 }
 
 static int open_output(AVFormatContext **format, AVIOContext **io, FILE *file)
@@ -259,7 +293,7 @@ static enum fmd_status map_tracks(const struct fmd_plan *plan, struct mux_input 
 static int read_pending(struct mux_input *input)
 {
     input->has_pending = false;
-    while (!fmd_cancelled(input->plan)) {
+    while (!interrupt_mux(input)) {
         int result = av_read_frame(input->format, input->pending);
         if (result < 0) {
             return result == AVERROR_EOF ? 0 : result;
@@ -280,6 +314,39 @@ static int read_pending(struct mux_input *input)
         av_packet_unref(input->pending);
     }
     return AVERROR_EXIT;
+}
+
+static void accept_packet_clock(struct mux_input *input, int stream_index, int64_t time_us,
+                                int64_t duration_us)
+{
+    if (input->clocks == NULL || time_us == AV_NOPTS_VALUE) {
+        return;
+    }
+    struct mux_clock *clock = &input->clocks[stream_index];
+    if (!clock->started) {
+        clock->first_us = time_us;
+        clock->started = true;
+    }
+    if (time_us < clock->first_us || (clock->first_us < 0 && time_us > INT64_MAX + clock->first_us)) {
+        return;
+    }
+    int64_t relative_us = time_us - clock->first_us;
+    if (duration_us > 0) {
+        if (duration_us > INT64_MAX - relative_us) {
+            return;
+        }
+        relative_us += duration_us;
+    }
+    if (relative_us > clock->end_us) {
+        clock->end_us = relative_us;
+        int64_t minimum = relative_us;
+        for (unsigned int index = 0; index < input->stream_map_count; ++index) {
+            if (input->stream_map[index] >= 0 && input->clocks[index].end_us < minimum) {
+                minimum = input->clocks[index].end_us;
+            }
+        }
+        atomic_store_explicit(&input->session->inputs[input->input_index].mux_end_us, minimum, memory_order_relaxed);
+    }
 }
 
 static enum fmd_status write_packets(const struct fmd_plan *plan, struct mux_input *inputs,
@@ -308,14 +375,17 @@ static enum fmd_status write_packets(const struct fmd_plan *plan, struct mux_inp
         AVPacket *packet = next->pending;
         int source_index = packet->stream_index;
         int destination_index = next->stream_map[source_index];
-        av_packet_rescale_ts(packet, next->format->streams[source_index]->time_base,
-                             output->streams[destination_index]->time_base);
+        AVRational time_base = next->format->streams[source_index]->time_base;
+        int64_t duration_us = next->clocks == NULL || packet->duration <= 0 ? 0 :
+            av_rescale_q(packet->duration, time_base, AV_TIME_BASE_Q);
+        av_packet_rescale_ts(packet, time_base, output->streams[destination_index]->time_base);
         packet->stream_index = destination_index;
         packet->pos = -1;
         int result = av_interleaved_write_frame(output, packet);
         if (result < 0) {
             return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not write media packet.");
         }
+        accept_packet_clock(next, source_index, next->pending_time_us, duration_us);
 
         result = read_pending(next);
         if (result < 0) {
@@ -325,9 +395,9 @@ static enum fmd_status write_packets(const struct fmd_plan *plan, struct mux_inp
     return fmd_fail(error, FMD_CANCELLED, "Mux cancelled.");
 }
 
-enum fmd_status fmd_mux(const struct fmd_plan *plan, const struct fmd_input_data *data,
-                        FILE *output, struct fmd_error *error)
+enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_error *error)
 {
+    const struct fmd_plan *plan = session->plan;
     enum fmd_status status;
     AVFormatContext *format = NULL;
     AVIOContext *io = NULL;
@@ -337,7 +407,7 @@ enum fmd_status fmd_mux(const struct fmd_plan *plan, const struct fmd_input_data
     }
 
     for (size_t index = 0; index < plan->input_count; ++index) {
-        int result = open_input(&inputs[index], plan, &data[index]);
+        int result = open_input(&inputs[index], session, index);
         if (result < 0) {
             status = ffmpeg_failure(plan, error, result, FMD_MEDIA_ERROR, "Could not open media input.");
             goto cleanup;
@@ -355,7 +425,11 @@ enum fmd_status fmd_mux(const struct fmd_plan *plan, const struct fmd_input_data
     }
     result = avformat_write_header(format, NULL);
     if (result >= 0) {
+        avio_flush(io);
         result = io->error;
+        if (result >= 0 && fflush(output) != 0) {
+            result = AVERROR(EIO);
+        }
     }
     if (result < 0) {
         status = ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not write output header.");

@@ -1,4 +1,5 @@
 #include "ffmpeg_downloader.h"
+#include "curl_transport.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -44,6 +45,9 @@ static void usage(FILE *output)
 {
     fputs("Usage: ffmpeg-downloader OUTPUT.mkv --input URL [--segment URL] [--input URL ...]\n"
           "                         [--video INPUT] [--audio INPUT] [--parallel N]\n"
+          "       ffmpeg-downloader OUTPUT.mkv --hls URL [--variant N] [--audio-rendition N]\n"
+          "       ffmpeg-downloader OUTPUT.mkv --dash URL [--video-id ID] [--audio-id ID]\n"
+          "       Manifest options: [--audio-only | --video-only] [--parallel N]\n"
           "Input indices start at zero. Repeat a track option to select several inputs.\n",
           output);
 }
@@ -54,16 +58,16 @@ static int run_cli(int argc, char **argv)
         usage(stdout);
         return 0;
     }
-    if (argc < 6 || (argc - 2) % 2 != 0) {
+    if (argc < 4) {
         usage(stderr);
         return 2;
     }
     size_t count = (size_t)argc / 2;
     struct fmd_input *inputs = calloc(count, sizeof(*inputs));
     struct fmd_track *tracks = calloc(count, sizeof(*tracks));
-    const char **urls = calloc(count, sizeof(*urls));
+    struct fmd_segment *segments = calloc(count, sizeof(*segments));
     int result = 1;
-    if (inputs == NULL || tracks == NULL || urls == NULL) {
+    if (inputs == NULL || tracks == NULL || segments == NULL) {
         fputs("Could not allocate command-line options\n", stderr);
         goto cleanup;
     }
@@ -74,50 +78,105 @@ static int run_cli(int argc, char **argv)
         .tracks = tracks,
         .is_cancelled = is_cancelled
     };
-    size_t url_count = 0;
-    for (int i = 2; i < argc; i += 2) {
-        const char *option = argv[i];
-        const char *value = argv[i + 1];
+    struct fmd_manifest_options manifest = { .output_path = argv[1], .is_cancelled = is_cancelled };
+    size_t segment_count = 0;
+    bool hls_selection = false;
+    bool dash_selection = false;
+    for (int i = 2; i < argc;) {
+        const char *option = argv[i++];
+        if (strcmp(option, "--video-only") == 0) {
+            manifest.select_video = true;
+            continue;
+        }
+        if (strcmp(option, "--audio-only") == 0) {
+            manifest.select_audio = true;
+            continue;
+        }
+        if (i == argc) {
+            goto invalid;
+        }
+        const char *value = argv[i++];
         if (strcmp(option, "--input") == 0) {
-            inputs[plan.input_count++] = (struct fmd_input){ .urls = &urls[url_count], .url_count = 1 };
-            urls[url_count++] = value;
+            inputs[plan.input_count++] = (struct fmd_input){ .segments = &segments[segment_count], .segment_count = 1 };
+            segments[segment_count++].request.url = value;
         } else if (strcmp(option, "--segment") == 0 && plan.input_count != 0) {
-            inputs[plan.input_count - 1].url_count++;
-            urls[url_count++] = value;
+            ++inputs[plan.input_count - 1].segment_count;
+            segments[segment_count++].request.url = value;
         } else if (strcmp(option, "--video") == 0 || strcmp(option, "--audio") == 0) {
             size_t index = 0;
             if (!parse_size(value, &index)) {
-                usage(stderr);
-                result = 2;
-                goto cleanup;
+                goto invalid;
             }
             tracks[plan.track_count++] = (struct fmd_track){
                 .input_index = index,
                 .type = strcmp(option, "--video") == 0 ? FMD_VIDEO : FMD_AUDIO,
                 .stream_index = -1
             };
+        } else if (strcmp(option, "--hls") == 0 || strcmp(option, "--dash") == 0) {
+            if (manifest.url != NULL) {
+                goto invalid;
+            }
+            manifest.kind = strcmp(option, "--hls") == 0 ? FMD_HLS : FMD_DASH;
+            manifest.url = value;
+        } else if (strcmp(option, "--variant") == 0) {
+            hls_selection = true;
+            if (!parse_size(value, &manifest.hls_chosen_variant)) {
+                goto invalid;
+            }
+        } else if (strcmp(option, "--audio-rendition") == 0) {
+            hls_selection = true;
+            if (!parse_size(value, &manifest.hls_audio_rendition)) {
+                goto invalid;
+            }
+        } else if (strcmp(option, "--video-id") == 0) {
+            manifest.dash_video_id = value;
+            dash_selection = true;
+        } else if (strcmp(option, "--audio-id") == 0) {
+            manifest.dash_audio_id = value;
+            dash_selection = true;
         } else if (strcmp(option, "--parallel") != 0 || !parse_size(value, &plan.parallelism)) {
-            usage(stderr);
-            result = 2;
-            goto cleanup;
+            goto invalid;
         }
+    }
+
+    if (manifest.url != NULL) {
+        if (plan.input_count != 0 || plan.track_count != 0 || (manifest.select_audio && manifest.select_video) ||
+            (hls_selection && manifest.kind != FMD_HLS) || (dash_selection && manifest.kind != FMD_DASH)) {
+            goto invalid;
+        }
+    } else if (plan.input_count == 0 || plan.track_count == 0 || manifest.select_audio || manifest.select_video ||
+               hls_selection || dash_selection) {
+        goto invalid;
     }
 
     (void)signal(SIGINT, interrupt_handler);
     struct fmd_error error = {0};
-    enum fmd_status status = fmd_init(&error);
+    struct fmd_transport transport;
+    enum fmd_status status = fmd_curl_open(&transport, &error);
     if (status == FMD_OK) {
-        status = fmd_run(&plan, &error);
-        fmd_cleanup();
+        if (manifest.url == NULL) {
+            plan.transport = &transport;
+            status = fmd_run(&plan, &error);
+        } else {
+            manifest.transport = &transport;
+            manifest.parallelism = plan.parallelism;
+            status = fmd_run_manifest(&manifest, &error);
+        }
+        fmd_curl_close(&transport);
     }
     if (status != FMD_OK) {
         fprintf(stderr, "ffmpeg-downloader: %s (%d)\n", error.message, (int)status);
     } else {
         result = 0;
     }
+    goto cleanup;
+
+invalid:
+    usage(stderr);
+    result = 2;
 
 cleanup:
-    free(urls);
+    free(segments);
     free(tracks);
     free(inputs);
     return result;

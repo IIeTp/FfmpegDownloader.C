@@ -93,9 +93,9 @@ static bool publish(const path_char *stage, const path_char *dest)
 #define path_length strlen
 #endif
 
-enum fmd_status fmd_publish_mux(const struct fmd_plan *plan, const struct fmd_input_data *inputs,
-                               struct fmd_error *error)
+enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *error)
 {
+    const struct fmd_plan *plan = session->plan;
     path_char *dest = native_path(plan->output_path);
     if (dest == NULL) {
         return fmd_fail(error, FMD_OUTPUT_ERROR, "Could not prepare output path");
@@ -126,7 +126,11 @@ enum fmd_status fmd_publish_mux(const struct fmd_plan *plan, const struct fmd_in
         (void)close_stage(fd);
         status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not open staging stream");
     } else {
-        status = fmd_mux(plan, inputs, file, error);
+        status = fmd_start_downloads(session, error);
+        if (status == FMD_OK) {
+            status = fmd_mux(session, file, error);
+        }
+        status = fmd_finish_downloads(session, status, error);
         if (fclose(file) != 0 && status == FMD_OK) {
             status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not close staging stream");
         }

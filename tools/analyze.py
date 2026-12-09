@@ -50,6 +50,14 @@ def run(command, cwd):
     return subprocess.run(command, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=120)
 
 
+def cmake_option(cache, key):
+    setting = re.search(rf"^{key}:BOOL=(.*)$", cache, re.MULTILINE)
+    if setting is None:
+        raise SystemExit(f"The build cache lacks {key}")
+    flag = setting[1].strip().upper()
+    return flag not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND") and not flag.endswith("-NOTFOUND")
+
+
 def analyze_sources(entries, options):
     failed = False
     for entry in entries:
@@ -78,7 +86,13 @@ def main():
     database = options.build_dir / "compile_commands.json"
     entries = json.loads(database.read_text(encoding="utf-8"))
     root = Path(__file__).resolve().parents[1]
-    expected = set((root / "src").glob("*.c"))
+    main_source = root / "src" / "main.c"
+    expected = set((root / "src").glob("*.c")) - {main_source}
+    cache = (options.build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+    if cmake_option(cache, "BUILD_TESTING"):
+        expected.update((root / "tests" / "core_contract.c", root / "tests" / "scheduler_contract.c"))
+    if cmake_option(cache, "FMD_BUILD_CURL_TESTS"):
+        expected.update((main_source, root / "tests" / "curl_transport.c"))
     observed = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in entries}
     if not expected or expected != observed:
         raise SystemExit(f"Unexpected compilation database. Missing: {expected - observed}, extra: {observed - expected}")

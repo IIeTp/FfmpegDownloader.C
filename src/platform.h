@@ -1,0 +1,36 @@
+#ifndef FMD_PLATFORM_H
+#define FMD_PLATFORM_H
+
+#include <stdbool.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef SRWLOCK fmd_mutex;
+typedef CONDITION_VARIABLE fmd_condition;
+typedef HANDLE fmd_thread;
+#else
+#include <pthread.h>
+typedef pthread_mutex_t fmd_mutex;
+typedef pthread_cond_t fmd_condition;
+typedef pthread_t fmd_thread;
+#endif
+
+struct fmd_thread_call {
+    void (*run)(void *);
+    void *context;
+};
+
+bool fmd_sync_init(fmd_mutex *mutex, fmd_condition *condition);
+void fmd_sync_destroy(fmd_mutex *mutex, fmd_condition *condition);
+void fmd_lock(fmd_mutex *mutex);
+void fmd_unlock(fmd_mutex *mutex);
+void fmd_signal(fmd_condition *condition);
+void fmd_wait(fmd_condition *condition, fmd_mutex *mutex);
+void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex);
+bool fmd_thread_start(fmd_thread *thread, struct fmd_thread_call *call);
+void fmd_thread_join(fmd_thread thread);
+
+#endif

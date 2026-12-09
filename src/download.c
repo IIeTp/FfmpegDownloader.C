@@ -1,59 +1,55 @@
 #include "fmd_internal.h"
 
-#include <curl/curl.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-struct fmd_transfer {
-    CURL *easy;
-    struct fmd_buffer *buffer;
-    enum fmd_status write_status;
-    bool accepted_response;
+struct transfer_sink {
+    struct fmd_session *session;
+    struct fmd_buffer buffer;
+    enum fmd_status error;
+    uint64_t expected_length;
 };
 
-struct fmd_download_cursor {
-    size_t input;
-    size_t segment;
-    size_t remaining;
-};
-
-// CURLOPT_WRITEFUNCTION requires char * in the callback type.
-// cppcheck-suppress constParameterCallback
-static size_t append_body(char *data, size_t size, size_t count, void *context)
+static bool stopped(void *opaque)
 {
-    struct fmd_transfer *transfer = context;
-    struct fmd_buffer *buffer = transfer->buffer;
+    const struct transfer_sink *sink = opaque;
+    return atomic_load_explicit(&sink->session->stopped, memory_order_acquire);
+}
 
-    if (size != 0 && count > SIZE_MAX / size) {
-        transfer->write_status = FMD_OUT_OF_MEMORY;
-        return 0;
+void fmd_release_blocks(struct fmd_block *block)
+{
+    while (block != NULL) {
+        struct fmd_block *next = block->next;
+        free(block);
+        block = next;
     }
-    size_t length = size * count;
-    if (length == 0) {
-        return 0;
+}
+
+static enum fmd_status append_body(void *opaque, const void *data, size_t length)
+{
+    struct transfer_sink *sink = opaque;
+    struct fmd_buffer *buffer = &sink->buffer;
+    if (sink->error != FMD_OK) {
+        return sink->error;
     }
-    if (!transfer->accepted_response) {
-        long response = 0;
-        if (curl_easy_getinfo(transfer->easy, CURLINFO_RESPONSE_CODE, &response) != CURLE_OK || response != 200) {
-            transfer->write_status = FMD_HTTP_ERROR;
-            return 0;
-        }
-        transfer->accepted_response = true;
+    if (stopped(sink)) {
+        return sink->error = FMD_CANCELLED;
     }
     if (length > SIZE_MAX - buffer->length) {
-        transfer->write_status = FMD_OUT_OF_MEMORY;
-        return 0;
+        return sink->error = FMD_OUT_OF_MEMORY;
+    }
+    if ((length != 0 && data == NULL) ||
+        (sink->expected_length != 0 && length > sink->expected_length - buffer->length)) {
+        return sink->error = FMD_HTTP_ERROR;
     }
 
-    size_t copied = 0;
-    while (copied < length) {
+    const unsigned char *source = data;
+    while (length > 0) {
         struct fmd_block *tail = buffer->tail;
         if (tail == NULL || tail->length == sizeof(tail->data)) {
             struct fmd_block *block = malloc(sizeof(*block));
             if (block == NULL) {
-                transfer->write_status = FMD_OUT_OF_MEMORY;
-                return 0;
+                return sink->error = FMD_OUT_OF_MEMORY;
             }
             block->next = NULL;
             block->length = 0;
@@ -65,201 +61,230 @@ static size_t append_body(char *data, size_t size, size_t count, void *context)
             buffer->tail = block;
             tail = block;
         }
-
         size_t available = sizeof(tail->data) - tail->length;
-        size_t pending = length - copied;
-        size_t chunk = pending < available ? pending : available;
-        memcpy(tail->data + tail->length, data + copied, chunk);
+        size_t chunk = length < available ? length : available;
+        memcpy(tail->data + tail->length, source, chunk);
         tail->length += chunk;
         buffer->length += chunk;
-        copied += chunk;
+        source += chunk;
+        length -= chunk;
     }
-    return length;
-}
-
-static enum fmd_status start_transfer(CURLM *multi, struct fmd_transfer *transfer,
-                                      const struct fmd_plan *plan, struct fmd_input_data *inputs,
-                                      struct fmd_download_cursor *cursor, struct fmd_error *error)
-{
-    while (cursor->segment == plan->inputs[cursor->input].url_count) {
-        ++cursor->input;
-        cursor->segment = 0;
-    }
-    const char *url = plan->inputs[cursor->input].urls[cursor->segment];
-    struct fmd_buffer *buffer = &inputs[cursor->input].segments[cursor->segment];
-    CURL *easy = curl_easy_init();
-    if (easy == NULL) {
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate an HTTP request");
-    }
-    *transfer = (struct fmd_transfer){ .easy = easy, .buffer = buffer, .write_status = FMD_OK };
-
-    CURLcode configured;
-    if ((configured = curl_easy_setopt(easy, CURLOPT_URL, url)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https")) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_PROXY, "")) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, 60000L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 60L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, append_body)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_WRITEDATA, (void *)transfer)) != CURLE_OK ||
-        (configured = curl_easy_setopt(easy, CURLOPT_PRIVATE, (void *)transfer)) != CURLE_OK) {
-        curl_easy_cleanup(easy);
-        transfer->easy = NULL;
-        enum fmd_status status = configured == CURLE_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
-        return fmd_fail(error, status, "Could not configure an HTTP request");
-    }
-    CURLMcode added = curl_multi_add_handle(multi, easy);
-    if (added != CURLM_OK) {
-        curl_easy_cleanup(easy);
-        transfer->easy = NULL;
-        enum fmd_status status = added == CURLM_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
-        return fmd_fail(error, status, "Could not start an HTTP request");
-    }
-    ++cursor->segment;
-    --cursor->remaining;
     return FMD_OK;
 }
 
-static enum fmd_status finish_transfer(CURLM *multi, struct fmd_transfer *transfer,
-                                       CURLcode result, struct fmd_error *error)
+struct work_item {
+    size_t input;
+    size_t ordinal;
+};
+
+static long double projected(const struct fmd_session *session, size_t input)
 {
-    if (transfer->write_status == FMD_OUT_OF_MEMORY || result == CURLE_OUT_OF_MEMORY) {
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not store an HTTP response");
+    const struct fmd_input_data *state = &session->inputs[input];
+    if (state->assigned <= state->first_media) {
+        return 0;
     }
-    long response = 0;
-    if (curl_easy_getinfo(transfer->easy, CURLINFO_RESPONSE_CODE, &response) != CURLE_OK) {
-        return fmd_fail(error, FMD_HTTP_ERROR, "Could not read the HTTP response status");
+    if (session->has_timeline) {
+        return state->segments[state->assigned - 1].end_us;
     }
-    if (response != 0 && response != 200) {
-        return fmd_fail(error, FMD_HTTP_ERROR, "The server did not return HTTP 200");
-    }
-    if (result != CURLE_OK || transfer->write_status != FMD_OK || response != 200) {
-        return fmd_fail(error, FMD_HTTP_ERROR, "HTTP transfer failed");
-    }
-    if (curl_multi_remove_handle(multi, transfer->easy) != CURLM_OK) {
-        return fmd_fail(error, FMD_HTTP_ERROR, "Could not detach a completed HTTP request");
-    }
-    curl_easy_cleanup(transfer->easy);
-    transfer->easy = NULL;
-    return FMD_OK;
+    size_t media_count = session->plan->inputs[input].segment_count - state->first_media;
+    return (long double)(state->assigned - state->first_media) / media_count;
 }
 
-static enum fmd_status download_all(CURLM *multi, struct fmd_transfer *transfers, size_t slots,
-                                    struct fmd_download_cursor *cursor, const struct fmd_plan *plan,
-                                    struct fmd_input_data *inputs, struct fmd_error *error)
+static size_t choose_input(const struct fmd_session *session)
 {
-    for (size_t i = 0; i < slots; ++i) {
-        if (fmd_cancelled(plan)) {
-            return fmd_fail(error, FMD_CANCELLED, "Download cancelled");
+    size_t initialization = SIZE_MAX;
+    size_t best = SIZE_MAX;
+    long double best_projected = 0;
+    int64_t best_consumed = 0;
+    size_t best_ordinal = 0;
+    for (size_t index = 0; index < session->plan->input_count; ++index) {
+        const struct fmd_input_data *input = &session->inputs[index];
+        if (input->assigned == session->plan->inputs[index].segment_count) {
+            continue;
         }
-        enum fmd_status status = start_transfer(multi, &transfers[i], plan, inputs, cursor, error);
-        if (status != FMD_OK) {
-            return status;
+        if (input->demand != SIZE_MAX && input->assigned <= input->demand) {
+            return index;
+        }
+        if (input->assigned < input->first_media) {
+            if (initialization == SIZE_MAX) {
+                initialization = index;
+            }
+            continue;
+        }
+        if (session->outstanding_media >= session->dispatch_window) {
+            continue;
+        }
+        long double prediction = projected(session, index);
+        int64_t consumed = session->has_timeline ? fmd_demand_clock(session, index) : 0;
+        size_t ordinal = input->assigned - input->first_media;
+        if (best == SIZE_MAX || prediction < best_projected ||
+            (prediction == best_projected && (consumed < best_consumed ||
+             (consumed == best_consumed && ordinal < best_ordinal)))) {
+            best = index;
+            best_projected = prediction;
+            best_consumed = consumed;
+            best_ordinal = ordinal;
         }
     }
+    return initialization == SIZE_MAX ? best : initialization;
+}
 
-    size_t active = slots;
-    while (active != 0) {
-        if (fmd_cancelled(plan)) {
-            return fmd_fail(error, FMD_CANCELLED, "Download cancelled");
+static bool take_work(struct fmd_session *session, struct work_item *work)
+{
+    fmd_lock(&session->mutex);
+    while (session->remaining_to_assign != 0 && !atomic_load_explicit(&session->stopped, memory_order_relaxed)) {
+        size_t index = choose_input(session);
+        if (index == SIZE_MAX) {
+            fmd_wait(&session->changed, &session->mutex);
+            continue;
         }
-        int running = 0;
-        CURLMcode performed = curl_multi_perform(multi, &running);
-        if (performed != CURLM_OK) {
-            enum fmd_status status = performed == CURLM_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
-            return fmd_fail(error, status, "HTTP event processing failed");
+        struct fmd_input_data *input = &session->inputs[index];
+        *work = (struct work_item){ .input = index, .ordinal = input->assigned++ };
+        --session->remaining_to_assign;
+        if (work->ordinal >= input->first_media) {
+            ++session->outstanding_media;
         }
+        fmd_unlock(&session->mutex);
+        return true;
+    }
+    fmd_unlock(&session->mutex);
+    return false;
+}
 
-        bool started_request = false;
-        int queued = 0;
-        CURLMsg *message;
-        while ((message = curl_multi_info_read(multi, &queued)) != NULL) {
-            if (message->msg != CURLMSG_DONE) {
-                continue;
-            }
-            if (fmd_cancelled(plan)) {
-                return fmd_fail(error, FMD_CANCELLED, "Download cancelled");
-            }
-            char *context = NULL;
-            if (curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &context) != CURLE_OK || context == NULL) {
-                return fmd_fail(error, FMD_HTTP_ERROR, "Could not identify a completed HTTP request");
-            }
-            struct fmd_transfer *transfer = (struct fmd_transfer *)context;
-            enum fmd_status status = finish_transfer(multi, transfer, message->data.result, error);
-            if (status != FMD_OK) {
-                return status;
-            }
-            --active;
-            if (cursor->remaining != 0) {
-                status = start_transfer(multi, transfer, plan, inputs, cursor, error);
-                if (status != FMD_OK) {
-                    return status;
+static void download_worker(void *opaque)
+{
+    struct fmd_session *session = opaque;
+    struct work_item work;
+    while (take_work(session, &work)) {
+        const struct fmd_request *request = &session->plan->inputs[work.input].segments[work.ordinal].request;
+        struct transfer_sink sink = { .session = session,
+                                      .expected_length = request->has_range ? request->range_length : 0 };
+        struct fmd_receiver receiver = { .context = &sink, .write = append_body, .is_cancelled = stopped };
+        struct fmd_error error = {0};
+        const struct fmd_transport *transport = session->plan->transport;
+        enum fmd_status status = transport->fetch(transport->context, request, &receiver, &error);
+        if (sink.error != FMD_OK) {
+            status = fmd_fail(&error, sink.error, "Could not receive segment body");
+        } else if (status == FMD_OK && (sink.buffer.length == 0 ||
+                   (request->has_range && sink.buffer.length != request->range_length))) {
+            status = fmd_fail(&error, FMD_HTTP_ERROR, "Segment body length does not match the request");
+        }
+        fmd_lock(&session->mutex);
+        if (!atomic_load_explicit(&session->stopped, memory_order_relaxed)) {
+            if (status == FMD_OK) {
+                struct fmd_ready_segment *segment = &session->inputs[work.input].segments[work.ordinal];
+                segment->head = sink.buffer.head;
+                segment->ready = true;
+                sink.buffer.head = NULL;
+                ++session->completed;
+            } else {
+                session->failure = error;
+                session->failure.message[sizeof(session->failure.message) - 1] = '\0';
+                session->failure.code = status;
+                if (session->failure.message[0] == '\0') {
+                    (void)fmd_fail(&session->failure, status, "Segment transport failed");
                 }
-                ++active;
-                started_request = true;
+                atomic_store_explicit(&session->stopped, true, memory_order_release);
             }
         }
+        fmd_signal(&session->changed);
+        fmd_unlock(&session->mutex);
+        fmd_release_blocks(sink.buffer.head);
+    }
+}
 
-        if (active != 0 && !started_request) {
-            CURLMcode polled = curl_multi_poll(multi, NULL, 0, 100, NULL);
-            if (polled != CURLM_OK) {
-                enum fmd_status status = polled == CURLM_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
-                return fmd_fail(error, status, "HTTP event polling failed");
-            }
+enum fmd_status fmd_start_downloads(struct fmd_session *session, struct fmd_error *error)
+{
+    size_t slots = session->plan->parallelism == 0 ? 4 : session->plan->parallelism;
+    if (slots > session->work_count) {
+        slots = session->work_count;
+    }
+    session->dispatch_window = slots < 2 ? 2 : slots;
+    if (slots > SIZE_MAX / sizeof(*session->workers)) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Too many download workers");
+    }
+    session->workers = calloc(slots, sizeof(*session->workers));
+    if (session->workers == NULL) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate download workers");
+    }
+    session->download_call = (struct fmd_thread_call){ .run = download_worker, .context = session };
+    for (size_t index = 0; index < slots; ++index) {
+        if (!fmd_thread_start(&session->workers[index], &session->download_call)) {
+            return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not start download worker");
         }
+        ++session->worker_count;
     }
     return FMD_OK;
 }
 
-enum fmd_status fmd_download(const struct fmd_plan *plan, struct fmd_input_data *inputs, struct fmd_error *error)
+enum fmd_status fmd_finish_downloads(struct fmd_session *session, enum fmd_status status,
+                                     struct fmd_error *error)
 {
-    struct fmd_download_cursor cursor = { 0 };
-    for (size_t i = 0; i < plan->input_count; ++i) {
-        size_t count = plan->inputs[i].url_count;
-        if (count > SIZE_MAX - cursor.remaining) {
-            return fmd_fail(error, FMD_INVALID_ARGUMENT, "Too many segment URLs");
+    fmd_lock(&session->mutex);
+    if (session->failure.code != FMD_OK) {
+        if (error != NULL) {
+            *error = session->failure;
         }
-        cursor.remaining += count;
+        status = session->failure.code;
+    } else if (status == FMD_OK && session->completed != session->work_count) {
+        status = fmd_fail(error, FMD_MEDIA_ERROR, "Demux ended before all segments were supplied");
     }
-    if (cursor.remaining == 0) {
-        return FMD_OK;
-    }
-    size_t slots = plan->parallelism == 0 ? 4 : plan->parallelism;
-    if (slots > cursor.remaining) {
-        slots = cursor.remaining;
-    }
-    if (slots > SIZE_MAX / sizeof(struct fmd_transfer)) {
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Too many concurrent HTTP requests");
-    }
-    struct fmd_transfer *transfers = calloc(slots, sizeof(*transfers));
-    if (transfers == NULL) {
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate HTTP request slots");
-    }
-    CURLM *multi = curl_multi_init();
-    if (multi == NULL) {
-        free(transfers);
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate the HTTP event loop");
-    }
+    atomic_store_explicit(&session->stopped, true, memory_order_release);
+    fmd_signal(&session->changed);
+    fmd_unlock(&session->mutex);
 
-    enum fmd_status status = download_all(multi, transfers, slots, &cursor, plan, inputs, error);
-    for (size_t i = 0; i < slots; ++i) {
-        if (transfers[i].easy != NULL && curl_multi_remove_handle(multi, transfers[i].easy) != CURLM_OK && status == FMD_OK) {
-            status = fmd_fail(error, FMD_HTTP_ERROR, "Could not detach an HTTP request");
-        }
+    for (size_t index = 0; index < session->worker_count; ++index) {
+        fmd_thread_join(session->workers[index]);
     }
-    if (curl_multi_cleanup(multi) != CURLM_OK && status == FMD_OK) {
-        status = fmd_fail(error, FMD_HTTP_ERROR, "Could not close the HTTP event loop");
-    }
-    for (size_t i = 0; i < slots; ++i) {
-        if (transfers[i].easy != NULL) {
-            curl_easy_cleanup(transfers[i].easy);
-        }
-    }
-    free(transfers);
+    session->worker_count = 0;
+    free(session->workers);
+    session->workers = NULL;
     return status;
+}
+
+int fmd_take_segment(struct fmd_session *session, size_t input_index, size_t ordinal,
+                     bool wait, struct fmd_block **blocks)
+{
+    struct fmd_input_data *input = &session->inputs[input_index];
+    fmd_lock(&session->mutex);
+    while (!atomic_load_explicit(&session->stopped, memory_order_relaxed)) {
+        struct fmd_ready_segment *segment = &input->segments[ordinal];
+        if (segment->ready) {
+            *blocks = segment->head;
+            segment->head = NULL;
+            segment->ready = false;
+            if (input->demand == ordinal) {
+                input->demand = SIZE_MAX;
+            }
+            fmd_unlock(&session->mutex);
+            return 1;
+        }
+        if (input->demand != ordinal) {
+            input->demand = ordinal;
+            fmd_signal(&session->changed);
+        }
+        if (!wait) {
+            fmd_unlock(&session->mutex);
+            return 0;
+        }
+        fmd_poll_wait(&session->changed, &session->mutex);
+        fmd_unlock(&session->mutex);
+        if (fmd_cancelled(session->plan)) {
+            return -1;
+        }
+        fmd_lock(&session->mutex);
+    }
+    fmd_unlock(&session->mutex);
+    return -1;
+}
+
+void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_t ordinal)
+{
+    fmd_lock(&session->mutex);
+    struct fmd_input_data *input = &session->inputs[input_index];
+    if (ordinal >= input->first_media) {
+        --session->outstanding_media;
+    }
+    fmd_signal(&session->changed);
+    fmd_unlock(&session->mutex);
 }

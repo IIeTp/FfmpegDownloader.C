@@ -1,0 +1,249 @@
+#include "manifest.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+void fmd_manifest_free_segments(struct fmd_segment *segments, size_t count)
+{
+    for (size_t index = 0; index < count; ++index) {
+        free((void *)segments[index].request.url);
+    }
+    free(segments);
+}
+
+enum fmd_status fmd_manifest_add_input(struct fmd_manifest *manifest, struct fmd_segment *segments,
+                                       size_t count, enum fmd_input_format format, size_t *input,
+                                       struct fmd_error *error)
+{
+    if (manifest->input_count == SIZE_MAX / sizeof(*manifest->inputs)) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Too many manifest inputs");
+    }
+    struct fmd_input *inputs = realloc(manifest->inputs, (manifest->input_count + 1) * sizeof(*inputs));
+    if (inputs == NULL) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate manifest inputs");
+    }
+    manifest->inputs = inputs;
+    *input = manifest->input_count++;
+    inputs[*input] = (struct fmd_input){ .segments = segments, .segment_count = count, .format = format };
+    return FMD_OK;
+}
+
+enum fmd_status fmd_manifest_add_track(struct fmd_manifest *manifest, size_t input,
+                                       enum fmd_media_type type, struct fmd_error *error)
+{
+    if (manifest->track_count == SIZE_MAX / sizeof(*manifest->tracks)) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Too many manifest tracks");
+    }
+    struct fmd_track *tracks = realloc(manifest->tracks, (manifest->track_count + 1) * sizeof(*tracks));
+    if (tracks == NULL) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate manifest tracks");
+    }
+    manifest->tracks = tracks;
+    tracks[manifest->track_count++] = (struct fmd_track){ .input_index = input, .type = type, .stream_index = -1 };
+    return FMD_OK;
+}
+
+struct text_receiver {
+    const struct fmd_manifest_options *options;
+    char *data;
+    size_t length;
+    size_t capacity;
+    enum fmd_status failure;
+};
+
+static bool manifest_cancelled(void *opaque)
+{
+    const struct text_receiver *reader = opaque;
+    return reader->options->is_cancelled != NULL &&
+        reader->options->is_cancelled(reader->options->cancel_context);
+}
+
+static enum fmd_status receive_text(void *opaque, const void *data, size_t length)
+{
+    struct text_receiver *reader = opaque;
+    if (reader->failure != FMD_OK || length == 0) {
+        return reader->failure;
+    }
+    if (manifest_cancelled(reader)) {
+        return reader->failure = FMD_CANCELLED;
+    }
+    if (data == NULL || length >= SIZE_MAX - reader->length) {
+        return reader->failure = FMD_OUT_OF_MEMORY;
+    }
+    size_t needed = reader->length + length + 1;
+    if (needed > reader->capacity) {
+        size_t capacity = reader->capacity == 0 ? 4096 : reader->capacity;
+        while (capacity < needed) {
+            capacity = capacity > SIZE_MAX / 2 ? needed : capacity * 2;
+        }
+        char *replacement = realloc(reader->data, capacity);
+        if (replacement == NULL) {
+            return reader->failure = FMD_OUT_OF_MEMORY;
+        }
+        reader->data = replacement;
+        reader->capacity = capacity;
+    }
+    memcpy(reader->data + reader->length, data, length);
+    reader->length += length;
+    return FMD_OK;
+}
+
+enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
+                                   const struct fmd_request *request, char **data, size_t *length,
+                                   struct fmd_error *error)
+{
+    if (!fmd_valid_request(request)) {
+        return fmd_fail(error, FMD_MANIFEST_ERROR, "Invalid manifest resource request");
+    }
+    struct text_receiver reader = { .options = options };
+    if (manifest_cancelled(&reader)) {
+        return fmd_fail(error, FMD_CANCELLED, "Cancelled");
+    }
+    struct fmd_receiver receiver = { .context = &reader, .write = receive_text, .is_cancelled = manifest_cancelled };
+    struct fmd_error transport_error = {0};
+    enum fmd_status status = options->transport->fetch(options->transport->context, request, &receiver, &transport_error);
+    if (reader.failure != FMD_OK) {
+        status = fmd_fail(error, reader.failure, "Could not receive manifest resource");
+    } else if (status == FMD_OK && (reader.length == 0 ||
+               (request->has_range && reader.length != request->range_length))) {
+        status = fmd_fail(error, FMD_MANIFEST_ERROR, "Unexpected manifest resource length");
+    } else if (status != FMD_OK) {
+        transport_error.message[sizeof(transport_error.message) - 1] = '\0';
+        (void)fmd_fail(error, status, transport_error.message[0] == '\0' ?
+                       "Manifest transport failed" : transport_error.message);
+    }
+    if (status != FMD_OK) {
+        free(reader.data);
+        return status;
+    }
+    reader.data[reader.length] = '\0';
+    *data = reader.data;
+    *length = reader.length;
+    return FMD_OK;
+}
+
+static void normalize_path(char *url, size_t origin, size_t length)
+{
+    size_t query = origin;
+    while (query < length && url[query] != '?') {
+        ++query;
+    }
+    size_t read = origin;
+    size_t write = origin;
+    while (read < query) {
+        size_t end = read + 1;
+        while (end < query && url[end] != '/') {
+            ++end;
+        }
+        size_t count = end - read;
+        bool parent = count == 3 && memcmp(url + read, "/..", 3) == 0;
+        bool current = count == 2 && memcmp(url + read, "/.", 2) == 0;
+        if (parent) {
+            while (write > origin && url[write - 1] != '/') {
+                --write;
+            }
+            if (write > origin) {
+                --write;
+            }
+        }
+        if (!parent && !current) {
+            memmove(url + write, url + read, count);
+            write += count;
+        } else if (end == query) {
+            url[write++] = '/';
+        }
+        read = end;
+    }
+    memmove(url + write, url + query, length - query + 1);
+}
+
+char *fmd_resolve_url(const char *base, const char *reference)
+{
+    if (base == NULL || reference == NULL) {
+        return NULL;
+    }
+    size_t reference_length = strcspn(reference, "#");
+    const char *base_authority = strstr(base, "://");
+    if (base_authority == NULL) {
+        return NULL;
+    }
+    size_t origin = (size_t)(base_authority + 3 - base) + strcspn(base_authority + 3, "/?#");
+    size_t prefix;
+    bool add_slash = false;
+    if (reference[strcspn(reference, ":/?#")] == ':') {
+        prefix = 0;
+    } else if (strncmp(reference, "//", 2) == 0) {
+        prefix = (size_t)(base_authority - base) + 1;
+    } else if (reference[0] == '/') {
+        prefix = origin;
+    } else if (reference_length == 0) {
+        prefix = strcspn(base, "#");
+    } else {
+        prefix = strcspn(base, "?#");
+        if (reference[0] != '?') {
+            while (prefix > origin && base[prefix - 1] != '/') {
+                --prefix;
+            }
+            add_slash = prefix == origin;
+        }
+    }
+
+    size_t separator = add_slash ? 1 : 0;
+    if (reference_length >= SIZE_MAX - separator || prefix >= SIZE_MAX - separator - reference_length) {
+        return NULL;
+    }
+    size_t length = prefix + separator + reference_length;
+    char *url = malloc(length + 1);
+    if (url == NULL) {
+        return NULL;
+    }
+    memcpy(url, base, prefix);
+    if (add_slash) {
+        url[prefix] = '/';
+    }
+    memcpy(url + prefix + separator, reference, reference_length);
+    url[length] = '\0';
+    if (!fmd_valid_request(&(struct fmd_request){ .url = url })) {
+        free(url);
+        return NULL;
+    }
+    const char *authority = strstr(url, "://") + 3;
+    size_t url_origin = (size_t)(authority - url) + strcspn(authority, "/?");
+    normalize_path(url, url_origin, length);
+    return url;
+}
+
+enum fmd_status fmd_run_manifest(const struct fmd_manifest_options *options, struct fmd_error *error)
+{
+    if (options == NULL || options->transport == NULL || options->transport->fetch == NULL ||
+        options->output_path == NULL || options->output_path[0] == '\0' ||
+        (options->kind != FMD_HLS && options->kind != FMD_DASH) ||
+        !fmd_valid_request(&(struct fmd_request){ .url = options->url })) {
+        return fmd_fail(error, FMD_INVALID_ARGUMENT, "Invalid manifest options");
+    }
+    struct fmd_manifest manifest = {0};
+    enum fmd_status status = options->kind == FMD_HLS ?
+        fmd_hls_build(&manifest, options->url, options, error) :
+        fmd_dash_build(&manifest, options->url, options, error);
+    if (status == FMD_OK) {
+        struct fmd_plan plan = {
+            .output_path = options->output_path,
+            .inputs = manifest.inputs,
+            .input_count = manifest.input_count,
+            .tracks = manifest.tracks,
+            .track_count = manifest.track_count,
+            .transport = options->transport,
+            .parallelism = options->parallelism,
+            .is_cancelled = options->is_cancelled,
+            .cancel_context = options->cancel_context
+        };
+        status = fmd_run(&plan, error);
+    }
+    for (size_t index = 0; index < manifest.input_count; ++index) {
+        struct fmd_input *input = &manifest.inputs[index];
+        fmd_manifest_free_segments((struct fmd_segment *)input->segments, input->segment_count);
+    }
+    free(manifest.inputs);
+    free(manifest.tracks);
+    return status;
+}

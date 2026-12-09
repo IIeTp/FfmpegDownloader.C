@@ -22,8 +22,28 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-22 clang-tidy-22 cppcheck ninja-build pkg-config libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev ffmpeg
+      - name: Test core with the curl package disabled
+        run: |
+          cmake -S . -B artifacts/ci-core -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFMD_BUILD_CURL_TESTS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_CURL=ON
+          cmake --build artifacts/ci-core
+          ctest --test-dir artifacts/ci-core --output-on-failure --no-tests=error
+      - name: Check out MPDParser.C v0.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: IIeTp/MPDParser.C
+          ref: 66e203f41c2c76d57342cfe36c842a6cb5f87368
+          path: artifacts/mpd-source
+          persist-credentials: false
+      - name: Build DASH parser SDK
+        run: |
+          cmake -S artifacts/mpd-source/native/MPDParser.C -B artifacts/ci-mpd -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Release
+          cmake --build artifacts/ci-mpd --target mpdparser_c
       - name: Configure C23 with sanitizers
-        run: cmake -S . -B artifacts/ci -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Debug -DFMD_SANITIZE=ON
+        run: |
+          cmake -S . -B artifacts/ci -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Debug \
+            -DFMD_SANITIZE=ON -DFMD_BUILD_CURL_TESTS=ON \
+            -DFMD_MPD_INCLUDE="$PWD/artifacts/mpd-source/native/MPDParser.C" \
+            -DFMD_MPD_LIBRARY="$PWD/artifacts/ci-mpd/libmpdparser_c.so"
       - name: Build
         run: cmake --build artifacts/ci
       - name: Verify native library against FFmpeg
