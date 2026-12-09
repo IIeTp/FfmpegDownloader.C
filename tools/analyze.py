@@ -1,0 +1,100 @@
+"""Run native analyzers on the actual C23 compilation database."""
+
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+
+
+CHECKERS = (
+    "core.DivideZero,core.VLASize,core.uninitialized.ArraySubscript,"
+    "security.ArrayBound,unix.Malloc,unix.MallocSizeof"
+)
+
+
+def command_arguments(entry):
+    if "arguments" in entry:
+        return entry["arguments"]
+    if os.name != "nt":
+        return shlex.split(entry["command"])
+    get_arguments = ctypes.windll.shell32.CommandLineToArgvW
+    get_arguments.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    get_arguments.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    free = ctypes.windll.kernel32.LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    values = get_arguments(entry["command"], ctypes.byref(count))
+    if not values:
+        raise OSError("Could not parse compile command")
+    try:
+        return values[:count.value]
+    finally:
+        free(values)
+
+
+def analysis_arguments(command):
+    arguments = iter(command[1:])
+    for argument in arguments:
+        if argument in ("-o", "-MF", "-MT", "-MQ"):
+            next(arguments)
+        elif argument not in ("-c", "-MD", "-MMD"):
+            yield argument
+
+
+def run(command, cwd):
+    return subprocess.run(command, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=120)
+
+
+def analyze_sources(entries, options):
+    failed = False
+    for entry in entries:
+        command = command_arguments(entry)
+        analyzer = [
+            options.clang or command[0], "--analyze", "-Xclang", "-analyzer-checker=" + CHECKERS,
+            "-Xclang", "-analyzer-output=text", *analysis_arguments(command),
+        ]
+        tidy = [options.clang_tidy, "-p", str(options.build_dir), entry["file"]]
+        for label, args in (("Clang Static Analyzer", analyzer), ("clang-tidy", tidy)):
+            result = run(args, entry["directory"])
+            print(f"{label}: {Path(entry['file']).name}", flush=True)
+            print(result.stdout + result.stderr, end="")
+            failed |= result.returncode != 0 or bool(re.search(r"\b(?:warning|error):", result.stdout + result.stderr))
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", required=True, type=lambda value: Path(value).resolve())
+    parser.add_argument("--clang")
+    parser.add_argument("--clang-tidy", default="clang-tidy")
+    parser.add_argument("--cppcheck", default="cppcheck")
+    parser.add_argument("--skip-cppcheck", action="store_true", help="Run the Clang checks alone")
+    options = parser.parse_args()
+    database = options.build_dir / "compile_commands.json"
+    entries = json.loads(database.read_text(encoding="utf-8"))
+    root = Path(__file__).resolve().parents[1]
+    expected = set((root / "src").glob("*.c"))
+    observed = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in entries}
+    if not expected or expected != observed:
+        raise SystemExit(f"Unexpected compilation database. Missing: {expected - observed}, extra: {observed - expected}")
+
+    failed = analyze_sources(entries, options)
+    if not options.skip_cppcheck:
+        result = run([
+            options.cppcheck, f"--project={database}", "--std=c23",
+            "--enable=warning,style,performance,portability",
+            "--error-exitcode=1", "--xml", "--xml-version=2", f"--relative-paths={root}",
+        ], root)
+        (options.build_dir / "cppcheck.xml").write_text(result.stderr, encoding="utf-8")
+        print(result.stdout + result.stderr, end="")
+        failed |= result.returncode != 0
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

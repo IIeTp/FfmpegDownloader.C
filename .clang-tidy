@@ -1,0 +1,7 @@
+Checks: >
+  -*,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memory-comparison,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-semicolon
+WarningsAsErrors: '*'

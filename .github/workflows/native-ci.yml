@@ -1,0 +1,43 @@
+name: Native CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: C23 build, analyzers and media tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 clang-tidy-22 cppcheck ninja-build pkg-config libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev ffmpeg
+      - name: Configure C23 with sanitizers
+        run: cmake -S . -B artifacts/ci -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Debug -DFMD_SANITIZE=ON
+      - name: Build
+        run: cmake --build artifacts/ci
+      - name: Verify native library against FFmpeg
+        run: ctest --test-dir artifacts/ci --output-on-failure --no-tests=error
+      - name: Run Clang Static Analyzer, clang-tidy and Cppcheck
+        run: |
+          set -o pipefail
+          python3 tools/analyze.py --build-dir artifacts/ci --clang clang-22 --clang-tidy clang-tidy-22 2>&1 | tee artifacts/ci/static-analysis.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: native-diagnostics
+          path: |
+            artifacts/ci/static-analysis.log
+            artifacts/ci/cppcheck.xml
+            artifacts/ci/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
