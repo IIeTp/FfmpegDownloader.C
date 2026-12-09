@@ -23,7 +23,7 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 For Windows SDK builds, pass `-DFMD_CURL_ROOT=<libcurl-sdk>` and `-DFMD_FFMPEG_ROOT=<ffmpeg-sdk>`. Add their `bin` directories to `PATH` for direct CLI use. CTest sets that path for the smoke test. An existing FFmpeg SDK and a shared libcurl SDK work with Clang and the MinGW generator.
 
-On Windows, [build-lean-curl.ps1](tools/build-lean-curl.ps1) can build the optional HTTP/1.1 libcurl SDK with Schannel and the OS certificate store. It accepts unpacked [curl 8.24.0 source](https://github.com/curl/curl/releases/tag/curl-8_24_0), the MinGW Clang path and the Make path. Pass its install directory as `FMD_CURL_ROOT`. Use a libcurl build with HTTP/2 or HTTP/3 support if the deployment needs those protocols.
+On Windows, [build-lean-curl.ps1](tools/build-lean-curl.ps1) can build the optional HTTP/1.1 libcurl SDK with Schannel and the OS certificate store. It accepts unpacked [curl 8.24.0 source](https://github.com/curl/curl/releases/tag/curl-8_24_0) and paths to the MinGW Clang, Make and windres executables. Pass its install directory as `FMD_CURL_ROOT`. Use a libcurl build with HTTP/2 or HTTP/3 support if the deployment needs those protocols.
 
 ```sh
 ffmpeg-downloader output.mkv --input https://example.com/init.mp4 \

@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][string]$Compiler,
     [Parameter(Mandatory)][string]$Make,
+    [Parameter(Mandatory)][string]$ResourceCompiler,
     [string]$BuildDirectory = '_artifacts/curl-schannel',
     [string]$InstallDirectory = '_artifacts/deps/curl-schannel',
     [ValidateRange(1, 128)][int]$Jobs = 4
@@ -11,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 $InstallDirectory = [IO.Path]::GetFullPath($InstallDirectory)
 $flags = @(
     "-DCMAKE_C_COMPILER=$Compiler", "-DCMAKE_MAKE_PROGRAM=$Make",
+    "-DCMAKE_RC_COMPILER=$ResourceCompiler",
     '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_INSTALL_PREFIX=$InstallDirectory",
     '-DBUILD_CURL_EXE=OFF', '-DBUILD_TESTING=OFF', '-DBUILD_EXAMPLES=OFF',
     '-DBUILD_LIBCURL_DOCS=OFF', '-DBUILD_MISC_DOCS=OFF',
