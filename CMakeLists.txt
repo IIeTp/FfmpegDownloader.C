@@ -23,12 +23,13 @@ option(FMD_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF
 
 set(fmd_native_sources src/mux.c src/subtitle_transcode.c src/output_metadata.c)
 if(FMD_FFMPEG_ROOT)
-    find_path(FMD_FFMPEG_INCLUDE libavformat/avformat.h PATHS "${FMD_FFMPEG_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
+    find_path(FMD_FFMPEG_INCLUDE libavformat/avformat.h PATHS "${FMD_FFMPEG_ROOT}/include"
+        NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
     set(fmd_backend_includes "${FMD_FFMPEG_INCLUDE}")
     if(BUILD_TESTING)
         foreach(component IN ITEMS avformat avcodec avutil)
             find_library(FMD_${component}_LIBRARY NAMES "${component}" "lib${component}"
-                PATHS "${FMD_FFMPEG_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+                PATHS "${FMD_FFMPEG_ROOT}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
             list(APPEND fmd_ffmpeg_link "${FMD_${component}_LIBRARY}")
         endforeach()
         set(fmd_primary_runtime_dir "${FMD_FFMPEG_ROOT}/lib")

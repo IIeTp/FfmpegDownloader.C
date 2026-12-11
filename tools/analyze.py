@@ -94,8 +94,12 @@ def main():
     root = Path(__file__).resolve().parents[1]
     main_source = root / "src" / "main.c"
     expected = set((root / "src").glob("*.c")) - {main_source}
-    other_loader = "ffmpeg_loader_posix.c" if os.name == "nt" else "ffmpeg_loader_win.c"
-    expected.remove(root / "src" / other_loader)
+    expected.remove(root / "src" / "ffmpeg_loader_android.c")
+    if os.name == "nt":
+        expected.remove(root / "src" / "ffmpeg_loader_posix.c")
+        expected.remove(root / "src" / "ffmpeg_loader_posix_path.c")
+    else:
+        expected.remove(root / "src" / "ffmpeg_loader_win.c")
     cache = (options.build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
     testing = cmake_option(cache, "BUILD_TESTING")
     curl_tests = cmake_option(cache, "FMD_BUILD_CURL_TESTS")

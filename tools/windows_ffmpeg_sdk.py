@@ -43,7 +43,8 @@ def build_sdk(work, version, prefix, arch, jobs):
         f"--cross-prefix={prefix}", f"--cc={prefix}clang", f"--ld={prefix}clang", f"--prefix={sdk}",
         "--pkg-config=false", "--disable-autodetect", "--disable-everything", "--disable-asm",
         "--disable-network", "--disable-static", "--enable-shared", "--disable-debug", "--disable-doc",
-        "--disable-ffplay", *FIXTURE_COMPONENTS, cwd=build, log=log)
+        "--disable-ffplay", *FIXTURE_COMPONENTS, "--enable-encoder=webvtt", "--enable-decoder=webvtt",
+        "--enable-muxer=webvtt", "--enable-demuxer=webvtt", cwd=build, log=log)
     run("make", "--silent", "-j", jobs, cwd=build, log=log)
     run("make", "--silent", "install", cwd=build, log=log)
 

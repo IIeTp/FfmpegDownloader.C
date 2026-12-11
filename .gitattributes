@@ -3,3 +3,6 @@
 *.h text eol=lf
 *.py text eol=lf
 *.yml text eol=lf
+/packaging/README.md text eol=lf
+/packaging/FfmpegDownloader.C.targets text eol=lf
+/THIRD-PARTY-NOTICES.txt text eol=lf

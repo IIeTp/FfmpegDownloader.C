@@ -140,7 +140,7 @@ A single downloader binary for the operating system and architecture can contain
 
 The [runtime matrix](docs/runtime-compatibility.md) lists the SDK baselines and CI runtime versions. The application uses the shared libraries directly. The `ffmpeg` and `ffprobe` command-line tools and FFmpeg import libraries are used by the test suite.
 
-Prebuilt libraries are available in [GitHub Releases](https://github.com/IIeTp/FfmpegDownloader.C/releases). For .NET projects, the [`FfmpegDownloader.C` NuGet package](packaging/README.md) provides the same native libraries by runtime identifier through GitHub Packages.
+Prebuilt libraries are available in [GitHub Releases](https://github.com/IIeTp/FfmpegDownloader.C/releases). The [`FfmpegDownloader.C` NuGet package](packaging/README.md) provides the shared libraries by runtime identifier and the [iOS XCFramework](docs/ios-runtime.md) through GitHub Packages.
 
 ## Build and test
 
@@ -169,4 +169,4 @@ ffmpeg-downloader output.mkv --dash https://example.com/stream.mpd --video-id v1
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) runs media and multi-ABI runtime tests on Linux and macOS and checks the core and analyzers on Linux x64. [Windows CI](.github/workflows/windows-ci.yml) tests the universal x64 DLL with the FFmpeg runtime matrix and builds the release archive.
+The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) runs media and multi-ABI runtime tests on Linux and macOS and checks the core and analyzers on Linux x64. [Windows CI](.github/workflows/windows-ci.yml) checks x64, ARM64 and x86 DLLs with multiple stock FFmpeg runtimes. [Android CI](.github/workflows/android-ci.yml) runs packaged Android apps with separately supplied FFmpeg libraries. [iOS CI](.github/workflows/ios-ci.yml) builds and links the device slice and runs the simulator slice with app-supplied FFmpeg frameworks.
