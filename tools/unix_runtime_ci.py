@@ -1,4 +1,4 @@
-"""Verify one downloader binary against three stock FFmpeg ABIs on Unix."""
+"""Verify one downloader binary against four stock FFmpeg ABIs on Unix."""
 
 import argparse
 from collections import deque
@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The upstream release signatures were verified with the FFmpeg release key
 # FCF986EA15E6E293A5644F10B4322F04D67658D8 before pinning these tarballs.
 VERSIONS = {
+    "6.1.7": "bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08",
     "7.0": "4426a94dd2c814945456600c8adfc402bee65ec14a70e8c531ec9a2cd651da7b",
     "8.0.1": "05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41",
     "9.0": "7f607a00dd0d28a729d5a4811205812eef01cf6ef6155025febb6f36a9062d52",
@@ -125,7 +126,7 @@ def stage_package(work, build, tested_library):
 def verify_runtime_selection(work, sdk, compiler, jobs, host):
     build = work / "build"
     primary = sdk["9.0"]
-    compatible = ";".join(str(sdk[version]) for version in ("7.0", "8.0.1"))
+    compatible = ";".join(str(sdk[version]) for version in ("6.1.7", "7.0", "8.0.1"))
     run("cmake", "-S", ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         f"-DCMAKE_C_COMPILER={compiler}", "-DBUILD_TESTING=ON",
         "-DFMD_BUILD_CURL_TESTS=OFF", "-DFMD_BUILD_MANIFEST_ADAPTER=OFF",

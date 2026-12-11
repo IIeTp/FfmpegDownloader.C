@@ -10,6 +10,7 @@ The downloader uses one shared library for each operating system and architectur
 
 | Backend SDK | Minimum libavformat | Minimum libavcodec | Minimum libavutil | Windows runtime tests | Linux and macOS runtime tests |
 |---|---:|---:|---:|---|---|
+| FFmpeg 6.1 | 60.16 | 60.31 | 58.29 | 6.1 | 6.1.7 |
 | FFmpeg 7.0 | 61.1 | 61.3 | 59.8 | 7.0, 7.1 | 7.0 |
 | FFmpeg 8.0.1 | 62.3 | 62.11 | 60.8 | 8.0.1, 8.1.4 | 8.0.1 |
 | FFmpeg 9.0 | 63.1 | 63.1 | 61.1 | 9.0, 9.1 | 9.0 |
@@ -22,13 +23,13 @@ On macOS, point to the installed library directory when the FFmpeg build uses ab
 
 ## Reproduce the build
 
-Prepare shared-build SDKs with `include`, `lib` and `bin` directories. Use the 9.0 SDK as the primary SDK and 7.0 and 8.0.1 as compatibility SDKs. This Unix example tests the same consumer with each ABI. On Windows, append `/bin` to each entry of `FMD_FFMPEG_TEST_RUNTIME_DIRS`.
+Prepare shared-build SDKs with `include`, `lib` and `bin` directories. Use the 9.0 SDK as the primary SDK and 6.1, 7.0 and 8.0.1 as compatibility SDKs. This Unix example tests the same consumer with each ABI. On Windows, append `/bin` to each entry of `FMD_FFMPEG_TEST_RUNTIME_DIRS`.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release \
   "-DFMD_FFMPEG_ROOT=$ffmpeg90" \
-  "-DFMD_FFMPEG_COMPAT_ROOTS=$ffmpeg70;$ffmpeg801" \
-  "-DFMD_FFMPEG_TEST_RUNTIME_DIRS=$ffmpeg70;$ffmpeg801"
+  "-DFMD_FFMPEG_COMPAT_ROOTS=$ffmpeg61;$ffmpeg70;$ffmpeg801" \
+  "-DFMD_FFMPEG_TEST_RUNTIME_DIRS=$ffmpeg61;$ffmpeg70;$ffmpeg801"
 cmake --build build
 ctest --test-dir build --output-on-failure --no-tests=error
 cmake --install build --prefix package

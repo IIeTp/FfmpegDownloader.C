@@ -301,12 +301,12 @@ static enum fmd_status fetch_local(void *opaque, const struct fmd_request *reque
     enum fmd_status status = FMD_OK;
     unsigned char buffer[8192];
     size_t read;
-    while ((read = fread(buffer, 1, sizeof(buffer), file)) != 0) {
-        status = receiver->write(receiver->context, buffer, read);
-        if (status != FMD_OK) {
-            break;
+    do {
+        read = fread(buffer, 1, sizeof(buffer), file);
+        if (read != 0) {
+            status = receiver->write(receiver->context, buffer, read);
         }
-    }
+    } while (read == sizeof(buffer) && status == FMD_OK);
     bool failed = ferror(file) != 0;
     return fclose(file) != 0 || failed ? FMD_HTTP_ERROR : status;
 }

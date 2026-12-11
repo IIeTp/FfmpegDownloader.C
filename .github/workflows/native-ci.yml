@@ -138,7 +138,7 @@ jobs:
           if-no-files-found: ignore
 
   runtime-selection:
-    name: ${{ matrix.runner }} FFmpeg 7, 8 and 9 runtime selection
+    name: ${{ matrix.runner }} FFmpeg 6, 7, 8 and 9 runtime selection
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -160,7 +160,7 @@ jobs:
         run: |
           brew install llvm@22
           echo "FMD_CI_CC=$(brew --prefix llvm@22)/bin/clang" >> "$GITHUB_ENV"
-      - name: Test one consumer and one library with all three FFmpeg ABIs
+      - name: Test one consumer and one library with all four FFmpeg ABIs
         run: python3 tools/unix_runtime_ci.py --work artifacts/ci-runtime --cc "$FMD_CI_CC"
       - name: Upload the tested library and public headers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

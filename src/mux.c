@@ -283,7 +283,11 @@ static int read_input(void *opaque, uint8_t *destination, int capacity)
     return copied > 0 ? (int)copied : AVERROR_EOF;
 }
 
+#if defined(FF_API_AVIO_WRITE_NONCONST) && FF_API_AVIO_WRITE_NONCONST
+static int write_output(void *opaque, uint8_t *source, int length)
+#else
 static int write_output(void *opaque, const uint8_t *source, int length)
+#endif
 {
     FILE *file = opaque;
     return fwrite(source, 1, (size_t)length, file) == (size_t)length ? length : AVERROR(EIO);

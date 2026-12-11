@@ -142,7 +142,7 @@ The [runtime matrix](docs/runtime-compatibility.md) lists the SDK baselines and 
 
 ## Build and test
 
-Use a C23 compiler, CMake 3.25+, and FFmpeg development libraries (libavformat/libavcodec 61+, libavutil 59+). Build the library without the test tools:
+Use a C23 compiler, CMake 3.25+, and the FFmpeg development headers for the selected ABI baselines (FFmpeg 6.1 or later). Build the library without the test tools:
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF

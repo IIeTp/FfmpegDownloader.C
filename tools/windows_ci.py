@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GITHUB = "https://github.com"
 GYAN = f"{GITHUB}/GyanD/codexffmpeg/releases/download"
 GYAN_RELEASES = {
-    # 7.0 and 7.1 use the SHA-256 from the WinGet Gyan.FFmpeg.Shared manifests.
+    # 6.1, 7.0 and 7.1 use the SHA-256 from the WinGet Gyan.FFmpeg.Shared manifests.
+    "6.1": "96853af6526ff3366b03f0e4e60b14fa35ad11feb28c84c918d33dabc597917b",
     "7.0": "944fb604a062dc5439fa4b8aa6369947378b3254239c79c38e361420cae14298",
     "7.1": "fedf38dbdd00fa189da06afb0abba69a19312412e05fa2e8e89b3c06aafebcdc",
     "8.0.1": "e4a40b46e3a3f3e5f2ed28352bd1fd6c733ae3808a8743682ef7f0d4e20c7d51",
@@ -40,7 +41,8 @@ ARCHIVES = {
        for version, checksum in GYAN_RELEASES.items()},
 }
 MPD_REVISION = "66e203f41c2c76d57342cfe36c842a6cb5f87368"
-RUNTIMES = ("7.0", "7.1", "8.0.1", "8.1.4", "9.0", "9.1")
+COMPAT_SDKS = ("6.1", "7.0", "8.0.1")
+RUNTIMES = ("6.1", "7.0", "7.1", "8.0.1", "8.1.4", "9.0", "9.1")
 
 
 def sha256(path):
@@ -98,7 +100,7 @@ def package_release(work, cmake, build, llvm_bin):
         **{name: (ROOT / source).read_text(encoding="utf-8").encode() for name, source in docs.items()},
         "BUILD-INFO.json": (json.dumps({
             "source_commit": run("git", "rev-parse", "HEAD", capture=True).strip(),
-            "ffmpeg_baselines": ["7.0", "8.0.1", "9.0"],
+            "ffmpeg_baselines": [*COMPAT_SDKS, "9.0"],
             "ffmpeg_runtime_tests": RUNTIMES,
             "mpd_parser_test_commit": MPD_REVISION,
             "archives": {name: {"url": url, "sha256": checksum} for name, (url, checksum) in ARCHIVES.items()},
@@ -163,12 +165,13 @@ def main():
         "-LlvmBin", llvm_bin, "-OutputDirectory", mpd_bin)
     build = work / "build"
     primary = sdk["9.0"]
+    compatible = ";".join(sdk[version].as_posix() for version in COMPAT_SDKS)
     run(cmake, "-S", ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         f"-DCMAKE_MAKE_PROGRAM={sdk['ninja'] / 'ninja.exe'}", f"-DCMAKE_C_COMPILER={compiler}",
         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp", "-DBUILD_TESTING=ON",
         "-DFMD_BUILD_SHARED_LIBRARY=ON", "-DFMD_BUILD_MANIFEST_ADAPTER=ON", "-DFMD_BUILD_CURL_TESTS=ON",
         f"-DPython3_EXECUTABLE={sys.executable}", f"-DFMD_FFMPEG_ROOT={primary}",
-        f"-DFMD_FFMPEG_COMPAT_ROOTS={sdk['7.0'].as_posix()};{sdk['8.0.1'].as_posix()}",
+        f"-DFMD_FFMPEG_COMPAT_ROOTS={compatible}",
         f"-DFFMPEG_EXECUTABLE={primary / 'bin/ffmpeg.exe'}", f"-DFFPROBE_EXECUTABLE={primary / 'bin/ffprobe.exe'}",
         f"-DFMD_CURL_ROOT={sdk['curl']}", f"-DFMD_CURL_LIBRARY={sdk['curl'] / 'lib/libcurl.dll.a'}",
         f"-DFMD_MPD_INCLUDE={mpd_headers}", f"-DFMD_MPD_LIBRARY={mpd_bin / 'mpdparser.lib'}",
