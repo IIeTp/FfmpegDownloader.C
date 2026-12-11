@@ -1,0 +1,63 @@
+name: macOS release media verification
+
+on:
+  push:
+    branches: [codex/mac-media-verification-v0.3.0]
+
+permissions:
+  contents: read
+
+jobs:
+  media:
+    name: macOS ARM64 Release media tests
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3c3dc45620f8957bc27f2f530c18630aeb3ab625
+          persist-credentials: false
+      - name: Confirm the release commit
+        run: test "$(git rev-parse HEAD)" = "3c3dc45620f8957bc27f2f530c18630aeb3ab625"
+      - name: Install macOS dependencies
+        run: |
+          brew install llvm@22 ffmpeg@8 curl
+          ffmpeg_prefix=$(brew --prefix ffmpeg@8)
+          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
+          {
+            echo "FMD_CI_CC=$(brew --prefix llvm@22)/bin/clang"
+            echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            echo "CMAKE_PREFIX_PATH=$(brew --prefix curl)"
+          } >> "$GITHUB_ENV"
+      - name: Check out MPDParser.C v0.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: IIeTp/MPDParser.C
+          ref: 66e203f41c2c76d57342cfe36c842a6cb5f87368
+          path: artifacts/mpd-source
+          persist-credentials: false
+      - name: Build DASH parser SDK
+        run: |
+          uname -sm
+          "$FMD_CI_CC" --version
+          ffmpeg -version
+          cmake -S artifacts/mpd-source/native/MPDParser.C -B artifacts/ci-mpd -G Ninja \
+            -DCMAKE_C_COMPILER="$FMD_CI_CC" -DCMAKE_BUILD_TYPE=Release
+          cmake --build artifacts/ci-mpd --target mpdparser_c
+      - name: Build media and contract tests
+        run: |
+          cmake -S . -B artifacts/ci-media -G Ninja -DCMAKE_C_COMPILER="$FMD_CI_CC" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DFMD_BUILD_MANIFEST_ADAPTER=ON -DFMD_BUILD_CURL_TESTS=ON \
+            -DFMD_MPD_INCLUDE="$PWD/artifacts/mpd-source/native/MPDParser.C" \
+            -DFMD_MPD_LIBRARY="$PWD/artifacts/ci-mpd/libmpdparser_c.dylib"
+          cmake --build artifacts/ci-media
+      - name: Run media and contract tests
+        run: ctest --test-dir artifacts/ci-media --output-on-failure --no-tests=error --output-junit "$PWD/artifacts/ci-media/results.xml"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-arm64-release-fallback-diagnostics
+          path: |
+            artifacts/ci-media/results.xml
+            artifacts/ci-media/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
