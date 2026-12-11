@@ -63,7 +63,7 @@ def probe_tracks(ffprobe, path):
     return json.loads(subprocess.run(
         [ffprobe, "-v", "error", "-show_format", "-show_streams", "-show_packets", "-show_chapters",
          "-show_data_hash", "sha256", "-of", "json", path],
-        check=True, capture_output=True, text=True, timeout=20,
+        check=True, capture_output=True, timeout=20,
     ).stdout)
 
 
@@ -100,7 +100,7 @@ def check_output_naming(args, folder, source):
     named_path = output_dir / "Test.Film.2026.1080p.HDR10.New.Cut.Group.mkv"
     named = json.loads(subprocess.run(
         [args.ffprobe, "-v", "error", "-nofind_stream_info", "-show_streams", "-show_format", "-of", "json", named_path],
-        check=True, capture_output=True, text=True, timeout=20,
+        check=True, capture_output=True, timeout=20,
     ).stdout)
     stream, = named["streams"]
     assert stream["tags"]["title"] == "1920x1080 (1920x1080, HDR10)"
@@ -270,7 +270,7 @@ def check_ready_defaults(args, folder):
         if mode == "chapter-without-end":
             report = json.loads(subprocess.run(
                 [args.ffprobe, "-v", "error", "-show_chapters", "-of", "json", output],
-                check=True, capture_output=True, text=True, timeout=10,
+                check=True, capture_output=True, timeout=10,
             ).stdout)
             chapters = [
                 (chapter["id"], chapter["start_time"], chapter["end_time"],
@@ -505,7 +505,7 @@ def main():
         metadata = json.loads(subprocess.run(
             [args.ffprobe, "-v", "error", "-show_format", "-show_chapters", "-of", "json",
              folder / "new-output" / "nested" / "gate.mkv"],
-            check=True, capture_output=True, text=True, timeout=20,
+            check=True, capture_output=True, timeout=20,
         ).stdout)
         assert metadata["format"]["tags"]["title"] == "Probe title", metadata
         chapter, = metadata["chapters"]
@@ -515,7 +515,7 @@ def main():
         attached = json.loads(subprocess.run(
             [args.ffprobe, "-v", "error", "-select_streams", "t", "-show_streams", "-of", "json",
              str(folder / "overwrite.mkv")],
-            check=True, capture_output=True, text=True, timeout=20,
+            check=True, capture_output=True, timeout=20,
         ).stdout)["streams"]
         assert [stream["tags"]["filename"] for stream in attached] == ["probe.bin"], attached
 
