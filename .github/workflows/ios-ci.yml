@@ -39,4 +39,5 @@ jobs:
           path: |
             artifacts/ci-ios/logs/
             artifacts/ci-ios/host/logs/
+            artifacts/ci-ios/**/ffbuild/config.log
           if-no-files-found: ignore

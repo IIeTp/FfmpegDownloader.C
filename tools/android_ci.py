@@ -181,15 +181,25 @@ def exercise_android(work, sdk_root, abi, sdk, library, fixture):
     avdmanager = sdk_root / "cmdline-tools" / "latest" / "bin" / "avdmanager"
     image = f"system-images;android-{TEST_API};google_apis;x86_64"
     avd = "fmd-runtime"
+    avd_home = work / "avd"
+    avd_home.mkdir(exist_ok=True)
+    environment = dict(os.environ, ANDROID_AVD_HOME=str(avd_home))
     result_log = work / "logs" / "instrumentation.log"
-    command = [avdmanager, "create", "avd", "--force", "--name", avd, "--package", image]
-    subprocess.run(command, input="no\n", text=True, check=True)
-    with (work / "logs" / "emulator.log").open("w", encoding="utf-8") as emulator_log:
+    emulator_log_path = work / "logs" / "emulator.log"
+    command = [avdmanager, "create", "avd", "--force", "--name", avd, "--package", image,
+               "--path", avd_home / f"{avd}.avd"]
+    subprocess.run(command, env=environment, input="no\n", text=True, check=True)
+    with emulator_log_path.open("w", encoding="utf-8") as emulator_log:
         emulator = subprocess.Popen([emulator_exe, "-avd", avd, "-no-window", "-no-audio",
                                      "-no-boot-anim", "-no-snapshot", "-gpu", "swiftshader_indirect", "-accel", "on"],
-                                    stdout=emulator_log, stderr=subprocess.STDOUT)
+                                    env=environment, stdout=emulator_log, stderr=subprocess.STDOUT)
         try:
-            await_boot(adb, emulator)
+            try:
+                await_boot(adb, emulator)
+            except (RuntimeError, TimeoutError):
+                last_lines = emulator_log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+                print("\n".join(last_lines), flush=True)
+                raise
             host_abi = adb_output(adb, "shell", "getprop", "ro.product.cpu.abi").decode().strip()
             abi_list = adb_output(adb, "shell", "getprop", "ro.product.cpu.abilist").decode().strip().split(",")
             api = adb_output(adb, "shell", "getprop", "ro.build.version.sdk").decode().strip()

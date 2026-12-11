@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -80,6 +81,21 @@ def build_downloader(work, sdk_name, sdk_path, ffmpeg, compiler, jobs):
         f"-DFMD_FFMPEG_COMPAT_ROOTS={compatible}", log=log)
     run("cmake", "--build", build, "--target", "ffmpeg_downloader", "--parallel", jobs, log=log)
     return build / "libffmpeg_downloader.a"
+
+
+def build_host_tools(work, compiler, jobs):
+    host = work / "host"
+    (host / "logs").mkdir(parents=True, exist_ok=True)
+    archive = work / "ffmpeg-9.0.tar.xz"
+    shutil.copyfile(archive, host / archive.name)
+    # The direct Xcode compiler path does not infer a Darwin SDK for host executables.
+    sdk = capture("xcrun", "--sdk", "macosx", "--show-sdk-path")
+    wrapper = host / "ffmpeg-cc"
+    wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(compiler)} -isysroot {shlex.quote(sdk)} "$@"\n',
+                       encoding="utf-8")
+    wrapper.chmod(0o755)
+    linker = relocatable_linker(host, str(wrapper), "darwin")
+    return build_ffmpeg(host, "9.0", VERSIONS["9.0"], wrapper, linker, jobs, "darwin") / "bin"
 
 
 def build_xcframework(work, downloader):
@@ -250,6 +266,9 @@ def main():
     jobs = min(os.cpu_count() or 1, 8)
     paths = {name: capture("xcrun", "--sdk", name, "--show-sdk-path") for name in SDK_NAMES}
     sources = {version: ffmpeg_source(work, version, checksum) for version, checksum in VERSIONS.items()}
+    host_ffmpeg = build_host_tools(work, compiler, jobs)
+    media = work / "input.ts"
+    create_fixture(host_ffmpeg / "ffmpeg", media)
 
     downloader = {}
     ffmpeg = {}
@@ -260,14 +279,6 @@ def main():
     packaged = build_xcframework(work, downloader)
     binaries = {name: build_consumer(work, name, paths[name], compiler, packaged[name]) for name in SDK_NAMES}
 
-    host = work / "host"
-    (host / "logs").mkdir(parents=True, exist_ok=True)
-    archive = work / "ffmpeg-9.0.tar.xz"
-    shutil.copyfile(archive, host / archive.name)
-    linker = relocatable_linker(host, compiler, "darwin")
-    host_ffmpeg = build_ffmpeg(host, "9.0", VERSIONS["9.0"], compiler, linker, jobs, "darwin") / "bin"
-    media = work / "input.ts"
-    create_fixture(host_ffmpeg / "ffmpeg", media)
     device = available_simulator()
     udid = device["udid"]
     run("xcrun", "simctl", "bootstatus", udid, "-b", log=work / "logs" / "bootstatus.log")
