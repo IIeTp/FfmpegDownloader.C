@@ -1,9 +1,8 @@
 #ifndef FMD_FFMPEG_API_H
 #define FMD_FFMPEG_API_H
 
-#include "ffmpeg_downloader.h"
+#include "ffmpeg_loader.h"
 
-#ifdef _WIN32
 #include <libavcodec/avcodec.h>
 #include <libavcodec/codec_desc.h>
 #include <libavformat/avformat.h>
@@ -47,15 +46,14 @@ extern struct FMD_BACKEND_NAME(fmd_ffmpeg_native_api) FMD_BACKEND_NAME(fmd_ffmpe
 
 #define FMD_RESOLVE_FF_SYMBOL(destination, module, symbol) \
     do { \
-        FARPROC address = GetProcAddress(module, symbol); \
+        fmd_ffmpeg_symbol address = fmd_ffmpeg_find_symbol(module, symbol); \
         if (address == NULL) { \
-            return fmd_fail(error, FMD_RUNTIME_ERROR, "FFmpeg DLL is missing the export " symbol "."); \
+            return fmd_fail(error, FMD_RUNTIME_ERROR, "FFmpeg library is missing the export " symbol "."); \
         } \
         static_assert(sizeof(*(destination)) == sizeof(address)); \
         memcpy(destination, &address, sizeof(address)); \
     } while (0)
 
 #include "ffmpeg_aliases.h"
-#endif
 
 #endif

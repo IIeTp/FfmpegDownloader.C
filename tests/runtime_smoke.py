@@ -1,4 +1,4 @@
-"""Load a DLL-only FFmpeg runtime through the public Windows API and remux a TS."""
+"""Select an isolated FFmpeg runtime through the public API and remux a TS."""
 
 import argparse
 import hashlib
@@ -8,18 +8,33 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
-def runtime_dlls(source):
-    dlls = sorted(path for path in source.iterdir() if path.is_file() and path.suffix.lower() == ".dll")
+def library_pattern(library):
+    if os.name == "nt":
+        return rf"{library}-[0-9]+\.dll"
+    if sys.platform == "darwin":
+        return rf"lib{library}\.[0-9]+\.dylib"
+    return rf"lib{library}\.so\.[0-9]+"
+
+
+def runtime_libraries(source):
+    required = ("avformat", "avcodec", "avutil")
+    if os.name == "nt":
+        libraries = sorted(path for path in source.iterdir() if path.is_file() and path.suffix.lower() == ".dll")
+    else:
+        optional = ("avdevice", "avfilter", "postproc", "swresample", "swscale")
+        pattern = re.compile("|".join(library_pattern(library) for library in (*required, *optional)))
+        libraries = sorted(path for path in source.iterdir() if path.is_file() and pattern.fullmatch(path.name))
     names = []
-    for library in ("avformat", "avcodec", "avutil"):
-        matches = [path for path in dlls if re.fullmatch(rf"{library}-[0-9]+\.dll", path.name, re.IGNORECASE)]
+    for library in required:
+        matches = [path for path in libraries if re.fullmatch(library_pattern(library), path.name, re.IGNORECASE)]
         if len(matches) != 1:
-            raise AssertionError(f"Expected one versioned {library} DLL in {source}, found {matches}")
+            raise AssertionError(f"Expected one major-versioned {library} library in {source}, found {matches}")
         names.append(matches[0].name)
-    return dlls, names
+    return libraries, names
 
 
 def link_or_copy(source, destination):
@@ -29,14 +44,23 @@ def link_or_copy(source, destination):
         shutil.copyfile(source, destination)
 
 
-def stage_runtime(source, selected, alternate, incomplete):
-    dlls, names = runtime_dlls(source)
-    for directory in (selected, alternate, incomplete):
-        directory.mkdir()
-    for dll in dlls:
-        staged = selected / dll.name
-        shutil.copyfile(dll, staged)
-        link_or_copy(staged, alternate / dll.name)
+def stage_runtime(source, selected, alternate, incomplete, copy_runtime):
+    libraries, names = runtime_libraries(source)
+    stage_selected = os.name == "nt" or copy_runtime
+    if stage_selected:
+        selected.mkdir()
+    else:
+        selected.symlink_to(source, target_is_directory=True)
+    alternate.mkdir()
+    incomplete.mkdir()
+    for library in libraries:
+        staged = selected / library.name
+        if stage_selected:
+            shutil.copyfile(library, staged)
+        if os.name == "nt":
+            link_or_copy(staged, alternate / library.name)
+        else:
+            shutil.copyfile(staged, alternate / library.name)
     shutil.copyfile(selected / names[-1], incomplete / names[-1])
     return names
 
@@ -44,21 +68,21 @@ def stage_runtime(source, selected, alternate, incomplete):
 def rejected_runtimes(options, folder, selected, modules):
     arguments = []
     if options.incompatible_runtime_dir is not None:
-        dlls, names = runtime_dlls(options.incompatible_runtime_dir)
+        libraries, names = runtime_libraries(options.incompatible_runtime_dir)
         directory = folder / "Несовместимый runtime"
         directory.mkdir()
-        for dll in dlls:
-            link_or_copy(dll, directory / dll.name)
+        for library in libraries:
+            link_or_copy(library, directory / library.name)
         arguments.extend((directory, *names))
     if options.mixed_runtime_dir is not None:
-        _, donor = runtime_dlls(options.mixed_runtime_dir)
+        _, donor = runtime_libraries(options.mixed_runtime_dir)
         if donor[1].casefold() == modules[1].casefold():
-            raise AssertionError("Mixed runtime fixture requires a different avcodec DLL major")
+            raise AssertionError("Mixed runtime fixture requires a different avcodec major")
         directory = folder / "Смешанный runtime"
         directory.mkdir()
-        for dll in selected.iterdir():
-            if dll.name.casefold() != modules[1].casefold():
-                link_or_copy(dll, directory / dll.name)
+        for library in selected.iterdir():
+            if library.name.casefold() != modules[1].casefold():
+                link_or_copy(library, directory / library.name)
         link_or_copy(options.mixed_runtime_dir / donor[1], directory / donor[1])
         arguments.extend((directory, modules[0], donor[1], modules[2]))
     return arguments
@@ -77,15 +101,15 @@ def exercise(options, folder):
     alternate = folder / "Другой runtime"
     incomplete = folder / "Неполный runtime"
     absent = folder / "Отсутствующий runtime"
-    modules = stage_runtime(options.runtime_dir, selected, alternate, incomplete)
+    modules = stage_runtime(options.runtime_dir, selected, alternate, incomplete, options.stage_runtime)
     rejected = rejected_runtimes(options, folder, selected, modules)
 
     runner_directory = folder / "Runner"
     runner_directory.mkdir()
-    runner = runner_directory / "runtime-contract.exe"
-    shutil.copyfile(options.cli, runner)
-    if options.downloader_dll is not None:
-        shutil.copyfile(options.downloader_dll, runner_directory / options.downloader_dll.name)
+    runner = runner_directory / options.cli.name
+    shutil.copy2(options.cli, runner)
+    if options.downloader_library is not None:
+        shutil.copyfile(options.downloader_library, runner_directory / options.downloader_library.name)
     media = folder / "Исходное видео.ts"
     output = folder / "Готовое видео.mkv"
     subprocess.run(
@@ -96,7 +120,8 @@ def exercise(options, folder):
     )
 
     isolated_env = dict(os.environ)
-    for name in ("FFMPEG_ROOT", "FFMPEG_RUNTIME_ROOT"):
+    for name in ("FFMPEG_ROOT", "FFMPEG_RUNTIME_ROOT", "FMD_TEST_FFMPEG_DIR", "LD_LIBRARY_PATH", "LD_PRELOAD",
+                 "LD_AUDIT", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
         isolated_env.pop(name, None)
     isolated_env["PATH"] = str(options.sanitizer_dir) if options.sanitizer_dir is not None else ""
     subprocess.run([runner, selected, absent, incomplete, alternate, output, media, *modules, *rejected],
@@ -118,8 +143,8 @@ def exercise(options, folder):
     if [chapter["tags"]["title"] for chapter in metadata["chapters"]] != ["Runtime chapter"]:
         raise AssertionError("The runtime-selected mux lost the chapter")
     print(f"Contract executable SHA-256 {hashlib.sha256(runner.read_bytes()).hexdigest()} loaded {', '.join(modules)}")
-    if options.downloader_dll is not None:
-        print(f"Downloader DLL SHA-256 {hashlib.sha256(options.downloader_dll.read_bytes()).hexdigest()}")
+    if options.downloader_library is not None:
+        print(f"Downloader library SHA-256 {hashlib.sha256(options.downloader_library.read_bytes()).hexdigest()}")
 
 
 def main():
@@ -128,13 +153,12 @@ def main():
     parser.add_argument("--runtime-dir", type=Path, required=True)
     parser.add_argument("--ffmpeg", type=Path, required=True)
     parser.add_argument("--ffprobe", type=Path, required=True)
-    parser.add_argument("--downloader-dll", type=Path)
-    parser.add_argument("--incompatible-runtime-dir", type=Path, help="Complete FFmpeg DLL set expected to be rejected")
-    parser.add_argument("--mixed-runtime-dir", type=Path, help="FFmpeg DLL set with a different avcodec major for a mixed fixture")
+    parser.add_argument("--downloader-library", "--downloader-dll", type=Path)
+    parser.add_argument("--incompatible-runtime-dir", type=Path, help="FFmpeg library set expected to be rejected")
+    parser.add_argument("--mixed-runtime-dir", type=Path, help="FFmpeg library set with a different avcodec major")
     parser.add_argument("--sanitizer-dir", type=Path)
+    parser.add_argument("--stage-runtime", action="store_true", help="Copy a relocatable Unix runtime into the fixture")
     options = parser.parse_args()
-    if os.name != "nt":
-        parser.error("The runtime loader contract requires Windows")
     for argument in ("cli", "runtime_dir", "ffmpeg", "ffprobe", "incompatible_runtime_dir", "mixed_runtime_dir"):
         value = getattr(options, argument)
         if value is not None:

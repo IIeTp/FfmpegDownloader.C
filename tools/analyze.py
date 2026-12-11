@@ -94,8 +94,8 @@ def main():
     root = Path(__file__).resolve().parents[1]
     main_source = root / "src" / "main.c"
     expected = set((root / "src").glob("*.c")) - {main_source}
-    if os.name != "nt":
-        expected.remove(root / "src" / "ffmpeg_bind.c")
+    other_loader = "ffmpeg_loader_posix.c" if os.name == "nt" else "ffmpeg_loader_win.c"
+    expected.remove(root / "src" / other_loader)
     cache = (options.build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
     testing = cmake_option(cache, "BUILD_TESTING")
     curl_tests = cmake_option(cache, "FMD_BUILD_CURL_TESTS")
@@ -104,8 +104,7 @@ def main():
         expected.update(root / "tests" / name for name in (
             "core_contract.c", "scheduler_contract.c", "retry_contract.c", "naming_contract.c", "preset_contract.c",
         ))
-        if os.name == "nt":
-            expected.add(root / "tests" / "ffmpeg_runtime_contract.c")
+        expected.add(root / "tests" / "ffmpeg_runtime_contract.c")
     if manifest_adapter:
         expected.update((root / "adapters" / "manifest").glob("*.c"))
         if testing:

@@ -115,17 +115,17 @@ Both APIs configure packet flushing, `avoid_negative_ts=make_zero`, and `max_int
 | Download settings | Slots, bandwidth, session retry policy and independent input retry overrides, HTTP metadata and `http_options` |
 | Live settings, fallback and progress | Runtime snapshot and notifications, retry resolver and progress callbacks |
 | Prepared DRM response | Supply content keys and optional KID/track identifiers, or a resolved key per input |
-| FFmpeg installation and log sink | On Windows, the application passes a DLL directory to `fmd_load_ffmpeg`. On other platforms it chooses linked FFmpeg libraries. The application controls the stock process-wide FFmpeg logger. |
+| FFmpeg installation and log sink | The application passes the shared library directory to `fmd_load_ffmpeg` and controls the stock process-wide FFmpeg logger. |
 
 ### Apply a C# JSON preset to a prepared plan
 
 Include [`ffmpeg_downloader_preset.h`](include/ffmpeg_downloader_preset.h). Pass the UTF-8 bytes of a C# streaming configuration to `fmd_preset_parse`. The loader requires `schemaVersion: 2` and validates the settings. Use `fmd_preset_apply` with the prepared physical inputs and logical tracks. Assign `fmd_track.track_id` for any track referenced by preset selection or overrides. The applied plan is available via `fmd_preset_plan_get` and goes directly to `fmd_run`.
 
-Keep the parsed preset, the applied plan and the caller-owned input descriptors alive through the run. Release the applied plan with `fmd_preset_plan_release` and then the preset with `fmd_preset_release`. The application can parse `Ffmpeg.Root` before loading FFmpeg and pass that directory to `fmd_load_ffmpeg` on Windows.
+Keep the parsed preset, the applied plan and the caller-owned input descriptors alive through the run. Release the applied plan with `fmd_preset_plan_release` and then the preset with `fmd_preset_release`. The application can parse `Ffmpeg.Root` before loading FFmpeg and pass that directory to `fmd_load_ffmpeg`.
 
-## FFmpeg runtime on Windows
+## FFmpeg runtime
 
-Pass the absolute UTF-8 path to the directory containing the stock FFmpeg DLLs and their DLL dependencies. The directory can come from an application setting or file picker.
+Pass the absolute UTF-8 path to the directory containing the stock FFmpeg shared libraries. For example, use the `bin` directory of a Windows shared build, a `lib` directory on Linux or a Homebrew formula's `lib` directory on macOS. The directory can come from an application setting or file picker.
 
 ```c
 #include "ffmpeg_downloader.h"
@@ -136,11 +136,9 @@ enum fmd_status status = fmd_load_ffmpeg("D:/FFmpeg/bin", &error);
 
 Check the result before calling `fmd_validate_plan`, `fmd_preset_apply`, `fmd_run` or `fmd_run_manifest`. An unsuccessful load can be retried. After the first successful load, the same directory can be passed again and the DLLs stay loaded for the life of the process. Selecting a different directory requires restarting the process.
 
-A single `ffmpeg_downloader.dll` can contain support for several FFmpeg ABI families. The loader chooses the corresponding demux/mux implementation after checking the library majors, minimum minor versions and required function exports. Use stock, same-architecture DLLs from one FFmpeg build. FFmpeg guarantees compatibility for subsequent versions within each library major. A new, unsupported major requires an updated downloader DLL. The application can keep its existing C API binding when updating that DLL. See [FFmpeg's API and ABI policy](https://ffmpeg.org/developer.html#Library-public-interfaces).
+A single downloader binary for the operating system and architecture can contain support for several FFmpeg ABI families. The loader chooses the corresponding demux/mux implementation after checking the library majors, minimum minor versions and required function exports. Supply matching libraries from one FFmpeg build. When FFmpeg introduces a new incompatible ABI, update the downloader library to a build that supports it. The application keeps the same C API. [FFmpeg API and ABI policy](https://ffmpeg.org/developer.html#Library-public-interfaces)
 
-The [Windows runtime matrix](docs/windows-runtime-compatibility.md) lists the SDK baselines and verified Windows x64 versions.
-
-The application needs only the DLLs at runtime. `ffmpeg.exe`, `ffprobe.exe` and FFmpeg import libraries are used by tests. The loader leaves `PATH` as supplied by the application. Linux and macOS continue to use their linked FFmpeg libraries.
+The [runtime matrix](docs/runtime-compatibility.md) lists the SDK baselines and CI runtime versions. The application uses the shared libraries directly. The `ffmpeg` and `ffprobe` command-line tools and FFmpeg import libraries are used by the test suite.
 
 ## Build and test
 
@@ -151,15 +149,15 @@ cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-For Windows SDK builds, pass `-DFMD_FFMPEG_ROOT=<ffmpeg-sdk>` and list the additional SDK roots in `FMD_FFMPEG_COMPAT_ROOTS` separated by semicolons. Use the oldest supported SDK per ABI family. A library-only Windows build needs the SDK headers. The Windows build emits `ffmpeg_downloader.dll` and an import library for the public C API. After building, `cmake --install build --prefix package` stages the DLL, import library and public headers. Use `-DFMD_BUILD_WINDOWS_DLL=OFF` for a static-library-only build.
+Pass `-DFMD_FFMPEG_ROOT=<ffmpeg-sdk>` for the primary SDK and list the additional SDK roots in `FMD_FFMPEG_COMPAT_ROOTS` separated by semicolons. Use the oldest supported SDK per ABI family. Building the downloader requires FFmpeg SDK headers. After building, `cmake --install build --prefix package` stages the shared library and public headers, with the import library on Windows. Use `-DFMD_BUILD_SHARED_LIBRARY=OFF` for a static-library-only build.
 
 Build the optional `ffmpeg_downloader_manifest` target with `-DFMD_BUILD_MANIFEST_ADAPTER=ON`. For DASH in that target, set `FMD_MPD_INCLUDE` to the directory containing `mpd-dash-plan.h` and `FMD_MPD_LIBRARY` to the library or import library. On Windows, `FMD_MPD_RUNTIME_DIR` adds the MPDParser.C DLL directory to adapter tests.
 
 With `BUILD_TESTING=ON`, CTest runs the custom-transport, scheduler and retry contract checks. Tests use Python and `ffmpeg`.
 
-Pass `-DFMD_BUILD_CURL_TESTS=ON` to build the manifest adapter, test CLI and HLS/DASH loopback tests. The CLI requires libcurl 7.85+ and `ffprobe`. For a Windows curl SDK, pass `-DFMD_CURL_ROOT=<libcurl-sdk>`. When running the test CLI directly on Windows, set `FMD_TEST_FFMPEG_DIR` to the FFmpeg DLL directory before invoking it. CTest supplies this setting for the loopback tests.
+Pass `-DFMD_BUILD_CURL_TESTS=ON` to build the manifest adapter, test CLI and HLS/DASH loopback tests. The CLI requires libcurl 7.85+ and `ffprobe`. For a Windows curl SDK, pass `-DFMD_CURL_ROOT=<libcurl-sdk>`. Set `FMD_TEST_FFMPEG_DIR` to the FFmpeg shared library directory when running the test CLI directly. CTest supplies this setting for the loopback tests.
 
-On Windows, list additional directories containing FFmpeg DLLs and fixture tools in `FMD_FFMPEG_TEST_RUNTIME_DIRS`. CTest runs the same downloader DLL and test executable against every directory and logs their SHA-256 hashes.
+List additional test runtimes in `FMD_FFMPEG_TEST_RUNTIME_DIRS`, using `bin` directories on Windows and SDK prefixes with `bin` and `lib` on Linux and macOS. CTest runs the same downloader shared library and test executable against every runtime and logs their SHA-256 hashes.
 
 On Windows, [build-lean-curl.ps1](tools/build-lean-curl.ps1) builds the optional HTTP/1.1 test SDK with Schannel and the OS certificate store. It accepts unpacked [curl 8.24.0 source](https://github.com/curl/curl/releases/tag/curl-8_24_0) and paths to the MinGW Clang, Make and windres executables. Use its install directory as `FMD_CURL_ROOT`.
 
@@ -169,4 +167,4 @@ ffmpeg-downloader output.mkv --dash https://example.com/stream.mpd --video-id v1
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) runs media tests on Linux and macOS and checks the core and analyzers on Linux x64. [Windows CI](.github/workflows/windows-ci.yml) tests the universal x64 DLL with the FFmpeg runtime matrix and builds the release archive.
+The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) runs media and multi-ABI runtime tests on Linux and macOS and checks the core and analyzers on Linux x64. [Windows CI](.github/workflows/windows-ci.yml) tests the universal x64 DLL with the FFmpeg runtime matrix and builds the release archive.

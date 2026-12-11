@@ -1,25 +1,48 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "ffmpeg_downloader.h"
 #include "ffmpeg_downloader_preset.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <wchar.h>
+typedef wchar_t path_char;
+#else
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#else
+#include <link.h>
+#endif
+typedef char path_char;
+#endif
 
 struct fixture {
-    const wchar_t *input_path;
+    const path_char *input_path;
     size_t requests;
 };
 
 struct load_probe {
     const char *directory;
+#ifdef _WIN32
     HANDLE gate;
+#else
+    pthread_mutex_t *gate;
+#endif
     struct fmd_error error;
     enum fmd_status status;
 };
 
+#ifdef _WIN32
 static char *utf8(const wchar_t *value)
 {
     int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, NULL, 0, NULL, NULL);
@@ -33,6 +56,16 @@ static char *utf8(const wchar_t *value)
         return NULL;
     }
     return result;
+}
+#endif
+
+static bool file_exists(const path_char *path)
+{
+#ifdef _WIN32
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    return access(path, F_OK) == 0;
+#endif
 }
 
 static bool expect_status(const char *operation, enum fmd_status status, enum fmd_status expected,
@@ -66,7 +99,8 @@ static bool check_preset_before_load(void)
     return ok;
 }
 
-static bool check_modules(const wchar_t *const *names, const wchar_t *directory)
+#ifdef _WIN32
+static bool check_modules(const path_char *const *names, const path_char *directory)
 {
     for (size_t i = 0; i < 3; ++i) {
         HMODULE module = GetModuleHandleW(names[i]);
@@ -132,6 +166,120 @@ static bool load_concurrently(const char *directory)
     }
     return ok;
 }
+#else
+struct module_check {
+    const char *const *names;
+    const char *directory;
+    bool found[3];
+    bool mismatch;
+};
+
+static bool matching_library_name(const char *name, const char *major_name)
+{
+    size_t prefix = strlen(major_name);
+#ifdef __APPLE__
+    const char *extension = strrchr(major_name, '.');
+    if (extension != NULL) {
+        prefix = (size_t)(extension - major_name);
+    }
+#endif
+    return strcmp(name, major_name) == 0 || (strncmp(name, major_name, prefix) == 0 && name[prefix] == '.');
+}
+
+static void check_image(struct module_check *check, const char *path)
+{
+    const char *separator = strrchr(path, '/');
+    const char *name = separator == NULL ? path : separator + 1;
+    for (size_t i = 0; i < sizeof(check->found) / sizeof(*check->found); ++i) {
+        if (!matching_library_name(name, check->names[i])) {
+            continue;
+        }
+        char *canonical = check->directory == NULL ? NULL : realpath(path, NULL);
+        const char *directory_end = canonical == NULL ? NULL : strrchr(canonical, '/');
+        if (directory_end == NULL || (size_t)(directory_end - canonical) != strlen(check->directory) ||
+            strncmp(canonical, check->directory, (size_t)(directory_end - canonical)) != 0) {
+            fprintf(stderr, "Unexpected FFmpeg module path %s\n", path);
+            check->mismatch = true;
+        }
+        free(canonical);
+        check->found[i] = true;
+        return;
+    }
+}
+
+#ifndef __APPLE__
+/* dl_iterate_phdr requires its callback to receive a non-const image pointer. */
+// cppcheck-suppress constParameterCallback
+static int check_loaded_image(struct dl_phdr_info *image, size_t size, void *opaque)
+{
+    (void)size;
+    check_image(opaque, image->dlpi_name);
+    return 0;
+}
+#endif
+
+static bool check_modules(const path_char *const *names, const path_char *directory)
+{
+    char *canonical = directory == NULL ? NULL : realpath(directory, NULL);
+    if (directory != NULL && canonical == NULL) {
+        fprintf(stderr, "Could not resolve runtime directory %s\n", directory);
+        return false;
+    }
+    struct module_check check = {.names = names, .directory = canonical};
+#ifdef __APPLE__
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *image = _dyld_get_image_name(i);
+        if (image != NULL) {
+            check_image(&check, image);
+        }
+    }
+#else
+    (void)dl_iterate_phdr(check_loaded_image, &check);
+#endif
+    free(canonical);
+    if (directory != NULL) {
+        for (size_t i = 0; i < sizeof(check.found) / sizeof(*check.found); ++i) {
+            if (!check.found[i]) {
+                fprintf(stderr, "FFmpeg module %s was not loaded from the selected directory\n", names[i]);
+                return false;
+            }
+        }
+    }
+    return !check.mismatch;
+}
+
+static void *load_on_thread(void *opaque)
+{
+    struct load_probe *probe = opaque;
+    probe->status = pthread_mutex_lock(probe->gate) == 0 && pthread_mutex_unlock(probe->gate) == 0 ?
+        fmd_load_ffmpeg(probe->directory, &probe->error) : FMD_SYSTEM_ERROR;
+    return NULL;
+}
+
+static bool load_concurrently(const char *directory)
+{
+    pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_lock(&gate) != 0) {
+        return false;
+    }
+    struct load_probe probes[] = {{.directory = directory, .gate = &gate}, {.directory = directory, .gate = &gate}};
+    pthread_t threads[sizeof(probes) / sizeof(*probes)];
+    bool started[sizeof(probes) / sizeof(*probes)];
+    for (size_t i = 0; i < sizeof(threads) / sizeof(*threads); ++i) {
+        started[i] = pthread_create(&threads[i], NULL, load_on_thread, &probes[i]) == 0;
+    }
+    bool ok = pthread_mutex_unlock(&gate) == 0;
+    for (size_t i = 0; i < sizeof(threads) / sizeof(*threads); ++i) {
+        bool joined = started[i] && pthread_join(threads[i], NULL) == 0;
+        ok = joined && expect_status("concurrent runtime load", probes[i].status, FMD_OK, &probes[i].error) && ok;
+    }
+    if (pthread_mutex_destroy(&gate) != 0 || !ok) {
+        fputs("Concurrent runtime initialization failed\n", stderr);
+        return false;
+    }
+    return true;
+}
+#endif
 
 static enum fmd_status fetch_local(void *opaque, const struct fmd_request *request,
                                   const struct fmd_receiver *receiver, struct fmd_error *error)
@@ -141,8 +289,13 @@ static enum fmd_status fetch_local(void *opaque, const struct fmd_request *reque
     if (++fixture->requests != 1 || request->input_index != 0 || request->segment_index != 0) {
         return FMD_INVALID_ARGUMENT;
     }
+#ifdef _WIN32
     FILE *file = NULL;
     if (_wfopen_s(&file, fixture->input_path, L"rb") != 0 || file == NULL) {
+#else
+    FILE *file = fopen(fixture->input_path, "rb");
+    if (file == NULL) {
+#endif
         return FMD_HTTP_ERROR;
     }
     enum fmd_status status = FMD_OK;
@@ -158,22 +311,29 @@ static enum fmd_status fetch_local(void *opaque, const struct fmd_request *reque
     return fclose(file) != 0 || failed ? FMD_HTTP_ERROR : status;
 }
 
-static bool reject_runtime(wchar_t *const arguments[4], struct fmd_error *error)
+static bool reject_runtime(const path_char *directory_path, const path_char *const modules[3],
+                           struct fmd_error *error)
 {
-    char *directory = utf8(arguments[0]);
+#ifdef _WIN32
+    char *directory = utf8(directory_path);
     if (directory == NULL) {
         return false;
     }
-    const wchar_t *const modules[] = {arguments[1], arguments[2], arguments[3]};
+#else
+    const char *directory = directory_path;
+#endif
     bool rejected = expect_status("incompatible runtime directory", fmd_load_ffmpeg(directory, error),
                                   FMD_RUNTIME_ERROR, error);
+#ifdef _WIN32
     free(directory);
+#endif
     return rejected && check_modules(modules, NULL);
 }
 
-static bool reject_foreign_avutil(const wchar_t *directory, const wchar_t *library_name,
+static bool reject_foreign_avutil(const path_char *directory, const path_char *library_name,
                                   const char *selected_directory, struct fmd_error *error)
 {
+#ifdef _WIN32
     wchar_t path[32768];
     const size_t capacity = sizeof(path) / sizeof(*path);
     int length = swprintf(path, capacity, L"%ls\\%ls", directory, library_name);
@@ -194,16 +354,37 @@ static bool reject_foreign_avutil(const wchar_t *directory, const wchar_t *libra
         return false;
     }
     return rejected;
+#else
+    size_t capacity = strlen(directory) + strlen(library_name) + 2;
+    char *path = malloc(capacity);
+    if (path == NULL) {
+        return false;
+    }
+    (void)snprintf(path, capacity, "%s/%s", directory, library_name);
+    void *foreign = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    free(path);
+    if (foreign == NULL) {
+        fprintf(stderr, "Could not load the foreign avutil fixture: %s\n", dlerror());
+        return false;
+    }
+    bool rejected = expect_status("already-loaded avutil from another directory",
+                                  fmd_load_ffmpeg(selected_directory, error), FMD_RUNTIME_ERROR, error);
+    if (dlclose(foreign) != 0) {
+        fprintf(stderr, "Could not unload the foreign avutil fixture: %s\n", dlerror());
+        return false;
+    }
+    return rejected;
+#endif
 }
 
-static bool check_runtime(const char *const paths[5], int argc, wchar_t *const *args)
+static bool check_runtime(const char *const paths[5], int argc, path_char *const *args)
 {
     const char *runtime = paths[0];
     const char *missing = paths[1];
     const char *incomplete = paths[2];
     const char *alternate = paths[3];
     const char *output = paths[4];
-    const wchar_t *const modules[] = {args[7], args[8], args[9]};
+    const path_char *const modules[] = {args[7], args[8], args[9]};
     struct fixture fixture = {.input_path = args[6]};
     const struct fmd_transport transport = {.context = &fixture, .fetch = fetch_local};
     const struct fmd_segment segment = {.request = {.url = "http://fixture/runtime.ts"}};
@@ -224,12 +405,17 @@ static bool check_runtime(const char *const paths[5], int argc, wchar_t *const *
     if (!check_modules(modules, NULL) || !check_preset_before_load() || !check_modules(modules, NULL) ||
         !expect_status("validate before runtime selection", fmd_validate_plan(&plan, &error), FMD_RUNTIME_ERROR, &error) ||
         !expect_status("run before runtime selection", fmd_run(&plan, &result, &error), FMD_RUNTIME_ERROR, &error) ||
-        result.output_path != NULL || fixture.requests != 0 || GetFileAttributesW(args[5]) != INVALID_FILE_ATTRIBUTES) {
+        result.output_path != NULL || fixture.requests != 0 || file_exists(args[5])) {
         fputs("An uninitialized run reached FFmpeg, transport or publication\n", stderr);
         return false;
     }
 
-    static const char *const invalid[] = {NULL, "", "relative-runtime", "C:\\broken-\xff"};
+#ifdef _WIN32
+    static const char *const malformed = "C:\\broken-\xff";
+#else
+    static const char *const malformed = "/broken-\xff";
+#endif
+    const char *const invalid[] = {NULL, "", "relative-runtime", malformed};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
         if (!expect_status("invalid runtime argument", fmd_load_ffmpeg(invalid[i], &error), FMD_INVALID_ARGUMENT, &error)) {
             return false;
@@ -241,7 +427,8 @@ static bool check_runtime(const char *const paths[5], int argc, wchar_t *const *
         return false;
     }
     for (int i = 10; i < argc; i += 4) {
-        if (!reject_runtime(args + i, &error)) {
+        const path_char *const rejected_modules[] = {args[i + 1], args[i + 2], args[i + 3]};
+        if (!reject_runtime(args[i], rejected_modules, &error)) {
             return false;
         }
     }
@@ -259,13 +446,18 @@ static bool check_runtime(const char *const paths[5], int argc, wchar_t *const *
     return ok;
 }
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t **argv)
+#else
+int main(int argc, char **argv)
+#endif
 {
     if (argc < 10 || (argc - 10) % 4 != 0) {
         fputs("Expected runtime, missing, incomplete, alternate, output, input and three module names, "
               "then any rejected directories with their three module names\n", stderr);
         return 2;
     }
+#ifdef _WIN32
     char *paths[5];
     bool valid = true;
     for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
@@ -278,4 +470,8 @@ int wmain(int argc, wchar_t **argv)
         free(paths[i]);
     }
     return ok ? 0 : 1;
+#else
+    const char *const runtime_paths[] = {argv[1], argv[2], argv[3], argv[4], argv[5]};
+    return check_runtime(runtime_paths, argc, argv) ? 0 : 1;
+#endif
 }

@@ -5,6 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(FMD_BUILDING_LIBRARY) && !defined(_WIN32)
+#define FMD_API __attribute__((visibility("default")))
+#else
+#define FMD_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -407,7 +413,7 @@ enum fmd_mux_option {
 
 /* Returns the option name for a known ID, or NULL for an unknown ID.
  * faststart and use_metadata_tags take boolean strings and modify movflags. */
-const char *fmd_mux_option_name(enum fmd_mux_option option);
+FMD_API const char *fmd_mux_option_name(enum fmd_mux_option option);
 
 /* Presentation values resolved by the application before muxing. The default
  * name is title (or media_id), year, quality, range, title suffix and tag. */
@@ -497,15 +503,14 @@ struct fmd_plan {
 
 /* Checks the prepared plan without starting downloads or creating output.
  * The application owns the plan and all nested storage. */
-enum fmd_status fmd_validate_plan(const struct fmd_plan *plan, struct fmd_error *error);
+FMD_API enum fmd_status fmd_validate_plan(const struct fmd_plan *plan, struct fmd_error *error);
 
-/* On Windows, load FFmpeg from an absolute UTF-8 DLL directory before plan
+/* Load FFmpeg from an absolute UTF-8 shared library directory before plan
  * validation or execution. The loader selects a built-in FFmpeg ABI using
- * the DLL versions and checks its required symbols. The first successful load pins that runtime for
- * the lifetime of the process. Repeating the same directory is safe. A failed
- * load can be retried. Other platforms use their linked FFmpeg and return
- * FMD_UNSUPPORTED from this function. */
-enum fmd_status fmd_load_ffmpeg(const char *directory, struct fmd_error *error);
+ * the shared library versions and checks its required symbols. The first successful
+ * load pins that runtime for the lifetime of the process. Repeating the same
+ * directory is safe. A failed load can be retried. */
+FMD_API enum fmd_status fmd_load_ffmpeg(const char *directory, struct fmd_error *error);
 
 struct fmd_result {
     char *output_path; /* Owned UTF-8 path, set only after successful publication. */
@@ -515,8 +520,8 @@ struct fmd_result {
  * cancellation callback runs on the calling thread. Transport fetches run on
  * download threads and are joined before return. Independent calls may overlap.
  * The optional result is initialized by this call. Release it before reusing it. */
-enum fmd_status fmd_run(const struct fmd_plan *plan, struct fmd_result *result, struct fmd_error *error);
-void fmd_result_release(struct fmd_result *result);
+FMD_API enum fmd_status fmd_run(const struct fmd_plan *plan, struct fmd_result *result, struct fmd_error *error);
+FMD_API void fmd_result_release(struct fmd_result *result);
 
 #ifdef __cplusplus
 }

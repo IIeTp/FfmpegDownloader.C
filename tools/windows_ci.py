@@ -87,7 +87,7 @@ def package_release(work, cmake, build, llvm_bin):
     exports = (ROOT / "src/ffmpeg_downloader.def").read_text(encoding="utf-8")
     definition.write_text(f"LIBRARY {dll.name}\n{exports}", encoding="utf-8", newline="\n")
     run(llvm_bin / "llvm-lib.exe", f"/def:{definition}", "/machine:x64", f"/out:{msvc_lib}")
-    docs = {"README.md": "docs/windows-runtime-compatibility.md",
+    docs = {"README.md": "docs/runtime-compatibility.md",
             "docs/matroska-mux-options.md": "docs/matroska-mux-options.md"}
     files = {
         "bin/ffmpeg_downloader.dll": dll.read_bytes(),
@@ -166,7 +166,7 @@ def main():
     run(cmake, "-S", ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         f"-DCMAKE_MAKE_PROGRAM={sdk['ninja'] / 'ninja.exe'}", f"-DCMAKE_C_COMPILER={compiler}",
         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp", "-DBUILD_TESTING=ON",
-        "-DFMD_BUILD_WINDOWS_DLL=ON", "-DFMD_BUILD_MANIFEST_ADAPTER=ON", "-DFMD_BUILD_CURL_TESTS=ON",
+        "-DFMD_BUILD_SHARED_LIBRARY=ON", "-DFMD_BUILD_MANIFEST_ADAPTER=ON", "-DFMD_BUILD_CURL_TESTS=ON",
         f"-DPython3_EXECUTABLE={sys.executable}", f"-DFMD_FFMPEG_ROOT={primary}",
         f"-DFMD_FFMPEG_COMPAT_ROOTS={sdk['7.0'].as_posix()};{sdk['8.0.1'].as_posix()}",
         f"-DFFMPEG_EXECUTABLE={primary / 'bin/ffmpeg.exe'}", f"-DFFPROBE_EXECUTABLE={primary / 'bin/ffprobe.exe'}",

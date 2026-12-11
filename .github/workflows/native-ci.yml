@@ -136,3 +136,43 @@ jobs:
             artifacts/ci-media/results.xml
             artifacts/ci-media/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  runtime-selection:
+    name: ${{ matrix.runner }} FFmpeg 7, 8 and 9 runtime selection
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 ninja-build
+          echo 'FMD_CI_CC=clang-22' >> "$GITHUB_ENV"
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@22
+          echo "FMD_CI_CC=$(brew --prefix llvm@22)/bin/clang" >> "$GITHUB_ENV"
+      - name: Test one consumer and one library with all three FFmpeg ABIs
+        run: python3 tools/unix_runtime_ci.py --work artifacts/ci-runtime --cc "$FMD_CI_CC"
+      - name: Upload the tested library and public headers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FfmpegDownloader.C-${{ matrix.runner }}-runtime
+          path: artifacts/ci-runtime/package/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ffmpeg-runtime-diagnostics-${{ matrix.runner }}
+          path: |
+            artifacts/ci-runtime/logs/
+            artifacts/ci-runtime/build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

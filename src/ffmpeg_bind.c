@@ -7,9 +7,15 @@
 
 #define FMD_STRING_VALUE(value) #value
 #define FMD_STRING(value) FMD_STRING_VALUE(value)
+#ifdef _WIN32
 #define FMD_WIDE_VALUE(value) L##value
 #define FMD_WIDE(value) FMD_WIDE_VALUE(value)
-#define FMD_DLL(name, major) L##name L"-" FMD_WIDE(FMD_STRING(major)) L".dll"
+#define FMD_FFMPEG_FILENAME(name, major) L##name L"-" FMD_WIDE(FMD_STRING(major)) L".dll"
+#elif defined(__APPLE__)
+#define FMD_FFMPEG_FILENAME(name, major) "lib" name "." FMD_STRING(major) ".dylib"
+#else
+#define FMD_FFMPEG_FILENAME(name, major) "lib" name ".so." FMD_STRING(major)
+#endif
 
 struct FMD_BACKEND_NAME(fmd_ffmpeg_native_api) FMD_BACKEND_NAME(fmd_ffmpeg_native);
 
@@ -19,7 +25,7 @@ static bool compatible_version(unsigned int actual, unsigned int baseline)
     return (actual >> 16) == (baseline >> 16) && (actual >> 8) >= (baseline >> 8);
 }
 
-static enum fmd_status bind(const HMODULE modules[component_count], struct fmd_error *error)
+static enum fmd_status bind_backend(const fmd_ffmpeg_handle modules[component_count], struct fmd_error *error)
 {
     struct FMD_BACKEND_NAME(fmd_ffmpeg_native_api) api = {0};
 #define FMD_FF_COMMON(name)
@@ -30,7 +36,7 @@ static enum fmd_status bind(const HMODULE modules[component_count], struct fmd_e
     if (!compatible_version(api.p_avutil_version(), LIBAVUTIL_VERSION_INT) ||
         !compatible_version(api.p_avcodec_version(), LIBAVCODEC_VERSION_INT) ||
         !compatible_version(api.p_avformat_version(), LIBAVFORMAT_VERSION_INT)) {
-        return fmd_fail(error, FMD_RUNTIME_ERROR, "FFmpeg DLLs are older than this ABI's supported version or have mismatched majors.");
+        return fmd_fail(error, FMD_RUNTIME_ERROR, "FFmpeg libraries are older than this ABI's supported version or have mismatched majors.");
     }
     FMD_BACKEND_NAME(fmd_ffmpeg_native) = api;
     return FMD_OK;
@@ -38,12 +44,12 @@ static enum fmd_status bind(const HMODULE modules[component_count], struct fmd_e
 
 const struct fmd_ffmpeg_backend FMD_BACKEND_NAME(fmd_ffmpeg_backend) = {
     .filenames = {
-        [avutil] = FMD_DLL("avutil", LIBAVUTIL_VERSION_MAJOR),
-        [avcodec] = FMD_DLL("avcodec", LIBAVCODEC_VERSION_MAJOR),
-        [avformat] = FMD_DLL("avformat", LIBAVFORMAT_VERSION_MAJOR),
-        [swresample] = FMD_DLL("swresample", LIBSWRESAMPLE_VERSION_MAJOR)
+        [avutil] = FMD_FFMPEG_FILENAME("avutil", LIBAVUTIL_VERSION_MAJOR),
+        [avcodec] = FMD_FFMPEG_FILENAME("avcodec", LIBAVCODEC_VERSION_MAJOR),
+        [avformat] = FMD_FFMPEG_FILENAME("avformat", LIBAVFORMAT_VERSION_MAJOR),
+        [swresample] = FMD_FFMPEG_FILENAME("swresample", LIBSWRESAMPLE_VERSION_MAJOR)
     },
-    .bind = bind,
+    .bind = bind_backend,
     .mux = fmd_mux,
     .check_output_options = fmd_check_output_options,
     .check_subtitle_output = fmd_check_subtitle_output,
