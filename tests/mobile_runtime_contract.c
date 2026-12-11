@@ -2,7 +2,30 @@
 #include "ffmpeg_downloader.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef __ANDROID__
+static unsigned char *read_output(const char *path, size_t *size)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
+    unsigned char *bytes = NULL;
+    if (length > 0 && fseek(file, 0, SEEK_SET) == 0) {
+        *size = (size_t)length;
+        bytes = malloc(*size);
+        if (bytes != NULL && fread(bytes, 1, *size, file) != *size) {
+            free(bytes);
+            bytes = NULL;
+        }
+    }
+    (void)fclose(file);
+    return bytes;
+}
+#endif
 
 struct fixture {
     const char *input;
@@ -79,5 +102,25 @@ bool fmd_mobile_runtime_contract(const char *runtime, const char *input, const c
         expect_status("remux mobile fixture", fmd_run(&plan, &result, &error), FMD_OK, &error) &&
         fixture.requests == 1 && result.output_path != NULL && strcmp(result.output_path, output) == 0;
     fmd_result_release(&result);
+#ifdef __ANDROID__
+    if (ok) {
+        /* Verify that atomic Android publication preserves an existing target. */
+        size_t before_size = 0;
+        unsigned char *before = read_output(output, &before_size);
+        fixture.requests = 0;
+        ok = before != NULL &&
+            expect_status("publish over existing output", fmd_run(&plan, &result, &error), FMD_OUTPUT_ERROR, &error) &&
+            result.output_path == NULL;
+        size_t after_size = 0;
+        unsigned char *after = read_output(output, &after_size);
+        if (before == NULL || after == NULL || before_size != after_size || memcmp(before, after, before_size) != 0) {
+            fputs("The rejected publication changed the original output file.\n", stderr);
+            ok = false;
+        }
+        free(after);
+        free(before);
+        fmd_result_release(&result);
+    }
+#endif
     return ok;
 }

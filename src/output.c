@@ -133,6 +133,11 @@ static char *default_output_directory(void)
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
+
 typedef char path_char;
 #define STAGE_SUFFIX ".part.XXXXXX"
 
@@ -159,7 +164,16 @@ static int create_stage(path_char *path, size_t count)
 
 static bool publish(const path_char *stage, const path_char *dest, bool overwrite)
 {
-    return overwrite ? rename(stage, dest) == 0 : link(stage, dest) == 0;
+    if (overwrite) {
+        return rename(stage, dest) == 0;
+    }
+#ifdef __ANDROID__
+    /* Android apps cannot create hard links. The Bionic renameat2 wrapper
+     * was added in API 30, later than the minimum SDK we target. */
+    return syscall(SYS_renameat2, AT_FDCWD, stage, AT_FDCWD, dest, RENAME_NOREPLACE) == 0;
+#else
+    return link(stage, dest) == 0;
+#endif
 }
 
 static bool is_directory(const path_char *path)
