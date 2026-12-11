@@ -711,7 +711,7 @@ static int test_output_naming(const char *directory, const char *media)
         .type = FMD_VIDEO, .output_naming = &track_naming,
         .coded_width = 1920, .coded_height = 1080
     };
-    struct fmd_output_naming naming = {
+    const struct fmd_output_naming naming = {
         .media_title = " Test Film S01E02 ", .year = "2026", .video_quality = "1080p", .video_range = "HDR10"
     };
     const struct fmd_header metadata[] = {
@@ -768,7 +768,8 @@ static int test_output_naming(const char *directory, const char *media)
     }
     fixture.requests[0] = 0;
     plan.output_file_name = NULL;
-    naming = (struct fmd_output_naming){.media_title = "  S01E02  ", .media_id = "Fallback ID"};
+    const struct fmd_output_naming episode_naming = {.media_title = "  S01E02  ", .media_id = "Fallback ID"};
+    plan.output_naming = &episode_naming;
     plan.metadata_count = 0;
     if (fmd_run(&plan, NULL, &error) != FMD_OK) {
         fprintf(stderr, "Episode-only filename failed: %s\n", error.message);
@@ -785,7 +786,7 @@ static int test_output_naming(const char *directory, const char *media)
     fixture.requests[0] = 0;
     const struct fmd_header series_metadata[] = {{"studio", "Local Studio"}};
     const struct fmd_header series_fields[] = {{"release.edition", "Restored"}};
-    naming = (struct fmd_output_naming){
+    const struct fmd_output_naming series_naming = {
         .media_title = "Pilot", .year = "2026", .omit_year = true, .media_kind = "Episode",
         .series_title = "Our Series", .series_original_title = "Original Series", .episode_title = "First Story",
         .has_season_number = true, .has_episode_number = true,
@@ -804,6 +805,7 @@ static int test_output_naming(const char *directory, const char *media)
     };
     plan.output_directory = directory;
     plan.output_file_name = NULL;
+    plan.output_naming = &series_naming;
     plan.title = "Display title";
     plan.metadata = prepared_tags;
     plan.metadata_count = sizeof(prepared_tags) / sizeof(*prepared_tags);
@@ -1042,7 +1044,7 @@ static int test_webm_text_roles(const char *output, const char *audio, const cha
         {.segments = &segments[2], .segment_count = 1, .format = FMD_INPUT_WEBVTT},
         {.segments = &segments[3], .segment_count = 1, .format = FMD_INPUT_WEBVTT}
     };
-    struct fmd_track tracks[] = {
+    const struct fmd_track tracks[] = {
         {.type = FMD_AUDIO},
         {.input_index = 1, .type = FMD_SUBTITLE, .flags = FMD_TRACK_CAPTIONS},
         {.input_index = 2, .type = FMD_SUBTITLE, .flags = FMD_TRACK_TEXT_DESCRIPTIONS},
@@ -1054,12 +1056,14 @@ static int test_webm_text_roles(const char *output, const char *audio, const cha
         .tracks = tracks, .track_count = sizeof(tracks) / sizeof(*tracks)
     };
     struct fmd_error error = {0};
-    tracks[1].flags |= FMD_TRACK_TIMED_METADATA;
-    if (fmd_validate_plan(&plan, &error) != FMD_INVALID_ARGUMENT) {
+    struct fmd_track invalid_subtitle = tracks[1];
+    invalid_subtitle.flags |= FMD_TRACK_TIMED_METADATA;
+    struct fmd_plan invalid_plan = plan;
+    invalid_plan.tracks = (const struct fmd_track[]){tracks[0], invalid_subtitle, tracks[2], tracks[3]};
+    if (fmd_validate_plan(&invalid_plan, &error) != FMD_INVALID_ARGUMENT) {
         fputs("Mutually exclusive WebM text roles were accepted\n", stderr);
         return 1;
     }
-    tracks[1].flags = FMD_TRACK_CAPTIONS;
     if (fmd_run(&plan, NULL, &error) != FMD_OK) {
         fprintf(stderr, "WebM text roles failed: %s\n", error.message);
         return 1;
@@ -1159,7 +1163,7 @@ static int test_native_stream_parameters(const char *output, const char *media, 
         {.segments = &segments[0], .segment_count = 1, .format = FMD_INPUT_FMP4},
         {.segments = &segments[1], .segment_count = 1, .format = FMD_INPUT_WEBVTT}
     };
-    struct fmd_track tracks[] = {
+    const struct fmd_track tracks[] = {
         {.type = FMD_VIDEO, .has_stream_index = true, .sample_aspect_ratio = {2, 1},
          .frame_rate = {50, 1}, .codec_parameters = video},
         {.type = FMD_AUDIO, .has_stream_index = true, .stream_index = 2,
@@ -1173,18 +1177,23 @@ static int test_native_stream_parameters(const char *output, const char *media, 
         .tags = mux_tags, .tag_count = 1
     };
     struct fmd_error error = {0};
-    tracks[0].sample_aspect_ratio.denominator = 0;
-    enum fmd_status invalid_ratio = fmd_validate_plan(&plan, &error);
-    tracks[0].sample_aspect_ratio.denominator = 1;
-    tracks[1].flags |= FMD_TRACK_ORIGINAL;
-    enum fmd_status invalid_flags = fmd_validate_plan(&plan, &error);
-    tracks[1].flags = FMD_TRACK_DUBBED;
-    tracks[2].flags = FMD_TRACK_TIMED_METADATA;
-    enum fmd_status invalid_role = fmd_validate_plan(&plan, &error);
-    tracks[2].flags = FMD_TRACK_TEXT_DESCRIPTIONS;
-    tracks[1].codec_parameters = video;
-    enum fmd_status invalid_parameters = fmd_validate_plan(&plan, &error);
-    tracks[1].codec_parameters = audio;
+    struct fmd_plan invalid_plan = plan;
+    struct fmd_track invalid_track = tracks[0];
+    invalid_track.sample_aspect_ratio.denominator = 0;
+    invalid_plan.tracks = (const struct fmd_track[]){invalid_track, tracks[1], tracks[2]};
+    enum fmd_status invalid_ratio = fmd_validate_plan(&invalid_plan, &error);
+    invalid_track = tracks[1];
+    invalid_track.flags |= FMD_TRACK_ORIGINAL;
+    invalid_plan.tracks = (const struct fmd_track[]){tracks[0], invalid_track, tracks[2]};
+    enum fmd_status invalid_flags = fmd_validate_plan(&invalid_plan, &error);
+    invalid_track = tracks[2];
+    invalid_track.flags = FMD_TRACK_TIMED_METADATA;
+    invalid_plan.tracks = (const struct fmd_track[]){tracks[0], tracks[1], invalid_track};
+    enum fmd_status invalid_role = fmd_validate_plan(&invalid_plan, &error);
+    invalid_track = tracks[1];
+    invalid_track.codec_parameters = video;
+    invalid_plan.tracks = (const struct fmd_track[]){tracks[0], invalid_track, tracks[2]};
+    enum fmd_status invalid_parameters = fmd_validate_plan(&invalid_plan, &error);
     enum AVCodecID codec = video->codec_id;
     video->codec_id = AV_CODEC_ID_H264;
     enum fmd_status mismatched_codec = fmd_run(&plan, NULL, &error);
@@ -1207,9 +1216,7 @@ cleanup:
 
 int main(int argc, char **argv)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     if (argc == 7 && strcmp(argv[1], "webm-text") == 0) {
         return test_webm_text_roles(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }

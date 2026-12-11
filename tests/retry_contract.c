@@ -237,9 +237,7 @@ static void check_http_urls(void)
 
 int main(void)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     check_scenario(GATEWAY, FMD_OK, 7, 1, 0);
     check_scenario(EXHAUSTED, FMD_RETRY_EXHAUSTED, 2, 0, 0);
     check_scenario(RESUME, FMD_OK, 2, 1, 0);

@@ -201,9 +201,7 @@ static int test_manifest_diagnostics(const char *output)
 
 int main(int argc, char **argv)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     if (argc != 6) {
         return 2;
     }

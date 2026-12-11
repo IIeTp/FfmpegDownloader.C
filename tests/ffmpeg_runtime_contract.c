@@ -196,7 +196,7 @@ static bool reject_foreign_avutil(const wchar_t *directory, const wchar_t *libra
     return rejected;
 }
 
-static bool check_runtime(char *const paths[5], int argc, wchar_t *const *args)
+static bool check_runtime(const char *const paths[5], int argc, wchar_t *const *args)
 {
     const char *runtime = paths[0];
     const char *missing = paths[1];
@@ -272,7 +272,8 @@ int wmain(int argc, wchar_t **argv)
         paths[i] = utf8(argv[i + 1]);
         valid = paths[i] != NULL && valid;
     }
-    bool ok = valid && check_runtime(paths, argc, argv);
+    const char *const runtime_paths[] = {paths[0], paths[1], paths[2], paths[3], paths[4]};
+    bool ok = valid && check_runtime(runtime_paths, argc, argv);
     for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
         free(paths[i]);
     }

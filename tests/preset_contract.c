@@ -217,8 +217,6 @@ static bool subtitle_mode(void)
 
 int main(void)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     return invalid_presets() && defaults() && apply_settings() && shared_input() && subtitle_mode() ? 0 : 1;
 }

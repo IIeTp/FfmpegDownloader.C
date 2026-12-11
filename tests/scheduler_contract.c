@@ -652,9 +652,7 @@ static bool validates_runtime_before_startup(void)
 
 int main(void)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     bool demand = demand_precedes_initialization_and_window(false);
     bool subtitle_tail = demand_precedes_initialization_and_window(true);
     bool balance = balance_counts_assigned_media(false);

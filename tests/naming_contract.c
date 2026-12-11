@@ -99,9 +99,7 @@ static bool check_formatter(void)
 
 int main(void)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     const struct fmd_output_naming naming = {.media_title = " Test Film S01E02 ", .year = "2026"};
     const struct fmd_header metadata[] = {{"output.tag", "Group"}, {"output.titleSuffix", "New Cut"}};
     const struct fmd_plan basic_plan = {.output_directory = "downloads", .output_naming = &naming};

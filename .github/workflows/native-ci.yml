@@ -2,7 +2,7 @@ name: Native CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/release-*']
   pull_request:
     branches: [main]
 
@@ -22,10 +22,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang-22 clang-tidy-22 cppcheck ninja-build pkg-config libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev ffmpeg
-      - name: Test core with the curl package disabled
+      - name: Test core without the manifest adapter or curl
         run: |
-          cmake -S . -B artifacts/ci-core -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFMD_BUILD_CURL_TESTS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_CURL=ON
+          cmake -S . -B artifacts/ci-core -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFMD_BUILD_MANIFEST_ADAPTER=OFF -DFMD_BUILD_CURL_TESTS=OFF
           cmake --build artifacts/ci-core
+          nm -g artifacts/ci-core/libffmpeg_downloader.a > artifacts/ci-core/core-symbols.txt
+          readelf -d artifacts/ci-core/core-contract > artifacts/ci-core/core-dependencies.txt
+          if grep -E 'fmd_run_manifest|fmd_(hls|dash)_build|mpdparser|libcurl' artifacts/ci-core/core-symbols.txt artifacts/ci-core/core-dependencies.txt; then
+            exit 1
+          fi
           ctest --test-dir artifacts/ci-core --output-on-failure --no-tests=error
       - name: Check out MPDParser.C v0.0.2
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,7 +46,7 @@ jobs:
       - name: Configure C23 with sanitizers
         run: |
           cmake -S . -B artifacts/ci -G Ninja -DCMAKE_C_COMPILER=clang-22 -DCMAKE_BUILD_TYPE=Debug \
-            -DFMD_SANITIZE=ON -DFMD_BUILD_CURL_TESTS=ON \
+            -DFMD_SANITIZE=ON -DFMD_BUILD_MANIFEST_ADAPTER=ON -DFMD_BUILD_CURL_TESTS=ON \
             -DFMD_MPD_INCLUDE="$PWD/artifacts/mpd-source/native/MPDParser.C" \
             -DFMD_MPD_LIBRARY="$PWD/artifacts/ci-mpd/libmpdparser_c.so"
       - name: Build
@@ -60,4 +65,74 @@ jobs:
             artifacts/ci/static-analysis.log
             artifacts/ci/cppcheck.xml
             artifacts/ci/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  portable:
+    name: ${{ matrix.name }} Release media tests
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux ARM64
+            runner: ubuntu-26.04-arm
+            parser_library: libmpdparser_c.so
+          - name: macOS ARM64
+            runner: macos-15
+            parser_library: libmpdparser_c.dylib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 ninja-build pkg-config libcurl4-openssl-dev libavformat-dev libavcodec-dev libavutil-dev ffmpeg
+          echo 'FMD_CI_CC=clang-22' >> "$GITHUB_ENV"
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@22 ffmpeg@8 curl
+          ffmpeg_prefix=$(brew --prefix ffmpeg@8)
+          echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
+          {
+            echo "FMD_CI_CC=$(brew --prefix llvm@22)/bin/clang"
+            echo "PKG_CONFIG_PATH=$ffmpeg_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            echo "CMAKE_PREFIX_PATH=$(brew --prefix curl)"
+          } >> "$GITHUB_ENV"
+      - name: Check out MPDParser.C v0.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: IIeTp/MPDParser.C
+          ref: 66e203f41c2c76d57342cfe36c842a6cb5f87368
+          path: artifacts/mpd-source
+          persist-credentials: false
+      - name: Build DASH parser SDK
+        run: |
+          uname -sm
+          "$FMD_CI_CC" --version
+          ffmpeg -version
+          cmake -S artifacts/mpd-source/native/MPDParser.C -B artifacts/ci-mpd -G Ninja \
+            -DCMAKE_C_COMPILER="$FMD_CI_CC" -DCMAKE_BUILD_TYPE=Release
+          cmake --build artifacts/ci-mpd --target mpdparser_c
+      - name: Build media and contract tests
+        env:
+          FMD_CI_PARSER: ${{ matrix.parser_library }}
+        run: |
+          cmake -S . -B artifacts/ci-media -G Ninja -DCMAKE_C_COMPILER="$FMD_CI_CC" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DFMD_BUILD_MANIFEST_ADAPTER=ON -DFMD_BUILD_CURL_TESTS=ON \
+            -DFMD_MPD_INCLUDE="$PWD/artifacts/mpd-source/native/MPDParser.C" \
+            -DFMD_MPD_LIBRARY="$PWD/artifacts/ci-mpd/$FMD_CI_PARSER"
+          cmake --build artifacts/ci-media
+      - name: Run media and contract tests
+        run: ctest --test-dir artifacts/ci-media --output-on-failure --no-tests=error --output-junit "$PWD/artifacts/ci-media/results.xml"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: native-diagnostics-${{ matrix.runner }}
+          path: |
+            artifacts/ci-media/results.xml
+            artifacts/ci-media/Testing/Temporary/LastTest.log
           if-no-files-found: ignore

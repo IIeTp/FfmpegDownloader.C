@@ -56,9 +56,7 @@ static void usage(FILE *output)
 
 static int run_cli(int argc, char **argv)
 {
-    if (!fmd_test_load_ffmpeg()) {
-        return 1;
-    }
+    fmd_test_load_ffmpeg();
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         usage(stdout);
         return 0;

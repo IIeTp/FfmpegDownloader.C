@@ -1,0 +1,183 @@
+"""Build and verify the Windows x64 release from fixed dependency archives."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.request import urlopen
+from zipfile import ZipFile, ZipInfo
+
+
+ROOT = Path(__file__).resolve().parents[1]
+GITHUB = "https://github.com"
+GYAN = f"{GITHUB}/GyanD/codexffmpeg/releases/download"
+GYAN_RELEASES = {
+    # 7.0 and 7.1 use the SHA-256 from the WinGet Gyan.FFmpeg.Shared manifests.
+    "7.0": "944fb604a062dc5439fa4b8aa6369947378b3254239c79c38e361420cae14298",
+    "7.1": "fedf38dbdd00fa189da06afb0abba69a19312412e05fa2e8e89b3c06aafebcdc",
+    "8.0.1": "e4a40b46e3a3f3e5f2ed28352bd1fd6c733ae3808a8743682ef7f0d4e20c7d51",
+    "9.0": "18c9aa44ae38749eb59596ff5a0474144cafe20726001123956cd7e6f5c6af35",
+    "9.1": "d010a19b78d5eae62dca8d4c7f195acd56dae8ed6fb85f72821edd9437da2898",
+}
+ARCHIVES = {
+    "llvm": (f"{GITHUB}/mstorsjo/llvm-mingw/releases/download/20260922/llvm-mingw-20260922-ucrt-x86_64.zip",
+             "e3ad77d117a4bea19a7a3b333341824d79a5a371004a10e25b8504e7b3047666"),
+    "cmake": (f"{GITHUB}/Kitware/CMake/releases/download/v4.4.3/cmake-4.4.3-windows-x86_64.zip",
+              "4d52ebab7193a698651639ed80d8d04fd903358843572cf44c7fd234cb7c26ab"),
+    "ninja": (f"{GITHUB}/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+              "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65"),
+    "curl": ("https://curl.se/windows/dl-8.24.0_1/curl-8.24.0_1-win64-mingw.zip",
+             "12ebcfb9d525207a0857bebbaa06e7d5864cce0c862ea8b26aaa58ee70698d4a"),
+    "8.1.4": (f"{GITHUB}/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-03-12-48/"
+              "ffmpeg-n8.1.4-win64-lgpl-shared-8.1.zip",
+              "9b5b520180e6b356a4b8d56ec350fb48d6bb648caaedc5a156dfdbba8a0b5f1f"),
+    **{version: (f"{GYAN}/{version}/ffmpeg-{version}-full_build-shared.zip", checksum)
+       for version, checksum in GYAN_RELEASES.items()},
+}
+MPD_REVISION = "66e203f41c2c76d57342cfe36c842a6cb5f87368"
+RUNTIMES = ("7.0", "7.1", "8.0.1", "8.1.4", "9.0", "9.1")
+
+
+def sha256(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def fetch_sdk(work, name, url, expected):
+    archive = work / "downloads" / url.rsplit("/", 1)[-1]
+    if not archive.exists():
+        partial = archive.with_suffix(".partial")
+        with urlopen(url, timeout=60) as response, partial.open("wb") as file:
+            shutil.copyfileobj(response, file, 1024 * 1024)
+        partial.replace(archive)
+    if sha256(archive) != expected:
+        raise ValueError(f"SHA-256 mismatch for {archive.name}")
+    destination = work / "sdk" / name
+    with ZipFile(archive) as package:
+        package.extractall(destination)
+    print(f"Verified {archive.name}", flush=True)
+    return destination if name == "ninja" else destination / archive.stem
+
+
+def run(*arguments, capture=False, cwd=ROOT):
+    command = [str(argument) for argument in arguments]
+    print(subprocess.list2cmdline(command), flush=True)
+    return subprocess.run(command, cwd=cwd, check=True, text=True, capture_output=capture).stdout
+
+
+def package_release(work, cmake, build, llvm_bin):
+    stage = work / "package"
+    dist = work / "dist"
+    dist.mkdir(exist_ok=True)
+    run(cmake, "--install", build, "--prefix", stage)
+    dll = stage / "bin/ffmpeg_downloader.dll"
+    imports = run(llvm_bin / "llvm-readobj.exe", "--coff-imports", dll, capture=True)
+    (work / "dll-imports.txt").write_text(imports, encoding="utf-8")
+    if re.search(r"^\s*Name: (?:avcodec|avformat|avutil|swresample|libcurl|mpdparser)", imports, re.M | re.I):
+        raise ValueError("The distributed DLL has a direct dependency on FFmpeg, curl or MPDParser.C")
+
+    gnu_lib = stage / "lib/libffmpeg_downloader_import.dll.a"
+    msvc_lib = stage / "lib/ffmpeg_downloader.lib"
+    definition = work / "import.def"
+    exports = (ROOT / "src/ffmpeg_downloader.def").read_text(encoding="utf-8")
+    definition.write_text(f"LIBRARY {dll.name}\n{exports}", encoding="utf-8", newline="\n")
+    run(llvm_bin / "llvm-lib.exe", f"/def:{definition}", "/machine:x64", f"/out:{msvc_lib}")
+    docs = {"README.md": "docs/windows-runtime-compatibility.md",
+            "docs/matroska-mux-options.md": "docs/matroska-mux-options.md"}
+    files = {
+        "bin/ffmpeg_downloader.dll": dll.read_bytes(),
+        "lib/libffmpeg_downloader_import.dll.a": gnu_lib.read_bytes(),
+        "lib/ffmpeg_downloader.lib": msvc_lib.read_bytes(),
+        **{f"include/{name}": (stage / "include" / name).read_bytes()
+           for name in ("ffmpeg_downloader.h", "ffmpeg_downloader_preset.h")},
+        **{name: (ROOT / source).read_text(encoding="utf-8").encode() for name, source in docs.items()},
+        "BUILD-INFO.json": (json.dumps({
+            "source_commit": run("git", "rev-parse", "HEAD", capture=True).strip(),
+            "ffmpeg_baselines": ["7.0", "8.0.1", "9.0"],
+            "ffmpeg_runtime_tests": RUNTIMES,
+            "mpd_parser_test_commit": MPD_REVISION,
+            "archives": {name: {"url": url, "sha256": checksum} for name, (url, checksum) in ARCHIVES.items()},
+        }, indent=2, sort_keys=True) + "\n").encode(),
+    }
+    files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                                 for name, data in sorted(files.items())).encode()
+    archive = dist / "FfmpegDownloader.C-win-x64.zip"
+    with ZipFile(archive, "w") as package:
+        for name, data in sorted(files.items()):
+            package.writestr(ZipInfo(name), data)
+    (dist / (archive.name + ".sha256")).write_text(f"{sha256(archive)}  {archive.name}\n", encoding="ascii", newline="\n")
+    return archive
+
+
+def verify_package(work, archive, compiler, sdk):
+    installed = work / "installed"
+    with ZipFile(archive) as package:
+        package.extractall(installed)
+    for entry in (installed / "SHA256SUMS").read_text().splitlines():
+        expected, name = entry.split("  ", 1)
+        if sha256(installed / name) != expected:
+            raise ValueError(f"Invalid packaged SHA-256 for {name}")
+    consumer = installed / "runtime-consumer.exe"
+    run(compiler, "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic-errors", "-municode",
+        "-I", installed / "include", ROOT / "tests/ffmpeg_runtime_contract.c",
+        installed / "lib/ffmpeg_downloader.lib", "-o", consumer)
+    for version in RUNTIMES:
+        runtime = sdk[version] / "bin"
+        print(f"Testing packaged consumer with stock FFmpeg {version}", flush=True)
+        run(sys.executable, "-B", ROOT / "tests/runtime_smoke.py", "--cli", consumer,
+            "--downloader-dll", installed / "bin/ffmpeg_downloader.dll", "--runtime-dir", runtime,
+            "--ffmpeg", runtime / "ffmpeg.exe", "--ffprobe", runtime / "ffprobe.exe")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, default=ROOT / "_artifacts/ci-windows")
+    args = parser.parse_args()
+    if sys.platform != "win32":
+        parser.error("The Windows x64 verification requires a Windows runner")
+    work = args.work.resolve()
+    mpd_source = work / "mpd-source"
+    revision = run("git", "rev-parse", "HEAD", cwd=mpd_source, capture=True).strip()
+    if revision != MPD_REVISION:
+        raise ValueError(f"Check out MPDParser.C at {MPD_REVISION} in {mpd_source}")
+    (work / "downloads").mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {name: pool.submit(fetch_sdk, work, name, *source) for name, source in ARCHIVES.items()}
+        sdk = {name: task.result() for name, task in futures.items()}
+
+    llvm_bin = sdk["llvm"] / "bin"
+    cmake = sdk["cmake"] / "bin/cmake.exe"
+    ctest = sdk["cmake"] / "bin/ctest.exe"
+    compiler = llvm_bin / "x86_64-w64-mingw32-clang.exe"
+    mpd_headers = mpd_source / "native/MPDParser.C"
+    mpd_bin = work / "mpd-bin"
+    # This LLVM-MinGW archive ships the LLD driver under its GNU linker name.
+    if not (llvm_bin / "lld-link.exe").exists():
+        shutil.copyfile(llvm_bin / "ld.lld.exe", llvm_bin / "lld-link.exe")
+    run("pwsh", "-NoProfile", "-File", mpd_headers / "Build-Native.ps1",
+        "-LlvmBin", llvm_bin, "-OutputDirectory", mpd_bin)
+    build = work / "build"
+    primary = sdk["9.0"]
+    run(cmake, "-S", ROOT, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_MAKE_PROGRAM={sdk['ninja'] / 'ninja.exe'}", f"-DCMAKE_C_COMPILER={compiler}",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-insert-timestamp", "-DBUILD_TESTING=ON",
+        "-DFMD_BUILD_WINDOWS_DLL=ON", "-DFMD_BUILD_MANIFEST_ADAPTER=ON", "-DFMD_BUILD_CURL_TESTS=ON",
+        f"-DPython3_EXECUTABLE={sys.executable}", f"-DFMD_FFMPEG_ROOT={primary}",
+        f"-DFMD_FFMPEG_COMPAT_ROOTS={sdk['7.0'].as_posix()};{sdk['8.0.1'].as_posix()}",
+        f"-DFFMPEG_EXECUTABLE={primary / 'bin/ffmpeg.exe'}", f"-DFFPROBE_EXECUTABLE={primary / 'bin/ffprobe.exe'}",
+        f"-DFMD_CURL_ROOT={sdk['curl']}", f"-DFMD_CURL_LIBRARY={sdk['curl'] / 'lib/libcurl.dll.a'}",
+        f"-DFMD_MPD_INCLUDE={mpd_headers}", f"-DFMD_MPD_LIBRARY={mpd_bin / 'mpdparser.lib'}",
+        f"-DFMD_MPD_RUNTIME_DIR={mpd_bin}")
+    run(cmake, "--build", build)
+    run(ctest, "--test-dir", build, "--output-on-failure", "--no-tests=error")
+    archive = package_release(work, cmake, build, llvm_bin)
+    verify_package(work, archive, compiler, sdk)
+
+
+if __name__ == "__main__":
+    main()
