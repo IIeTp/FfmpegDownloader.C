@@ -1,28 +1,146 @@
 # FfmpegDownloader.C
 
-C23 library for downloading media segments into RAM and remuxing them into Matroska with stock FFmpeg. The application supplies the HTTP transport. Build and CI can opt into a separate libcurl test runner.
+C23 library for downloading prepared media plans into RAM and remuxing them with stock FFmpeg. The application prepares the plan and supplies the HTTP transport.
 
 ## Download and mux
 
-- `fmd_run` accepts physical inputs in segment order, an optional leading initialization resource, and selected logical audio and video tracks. A single physical input can supply both tracks.
-- `fmd_run_manifest` uses the caller's transport to fetch playlists or an MPD and turns them into the same plan.
-- FFmpeg consumes complete segments as they become available while other segments are downloading. The reader releases RAM blocks after copying their data into AVIO. A physical input uses one continuous demux context.
-- The scheduler prioritizes the current FFmpeg request and its predecessors, then initialization, then the least advanced assigned A/V input. It uses projected media time when every input provides durations and assigned percentages otherwise. The rolling window from the C# scheduler is tied to configured parallelism. FFmpeg demand bypasses the window. Active transfers keep their slots.
-- A unique staging file holds muxed output. The final name is published after all downloads, the FFmpeg trailer, and file close succeed. An existing destination is preserved.
+- Parse HLS or DASH in the application, select and order tracks, then submit an `fmd_plan` to `fmd_run`. The core accepts resolved segment URLs and byte ranges, timescales and presentation offsets, and continuous groups with their initialization resources. One physical input can supply multiple selected logical tracks.
+- An independent FFmpeg reader per physical input keeps a single pending packet. The mux loop writes eligible packets by DTS and uses FFmpeg's interleaver. Initialization changes start a new demux context. Ranged fMP4 media with absolute offsets is mapped into the demuxer's virtual byte positions.
+- Subtitle tracks default to SubRip, matching the C# streaming options. Set `subtitle_codec` to `"copy"` to preserve the source packets, or choose a stock FFmpeg text encoder such as `webvtt` or `ass`. Use a codec supported by the selected container. For example, MP4 accepts `mov_text`, while SubRip and ASS are available in Matroska. Prepared raw SubRip inputs can use `FMD_INPUT_SRT`.
+- The scheduler compares pending demands by their original queue positions, including requested predecessors. It then selects initialization and regular work. Regular A/V work uses the projected end of assigned segments in the manifest timeline and the accepted A/V clock as a tie-break. With no usable timeline it uses the completed fraction and catch-up budget. The rolling window is tied to parallelism and the consumed prefix. Demand can bypass it. Active transfers keep their slots.
+- A unique staging file holds muxed output. The final name is published after all downloads, the FFmpeg trailer, and file close succeed. The plan selects overwrite policy, Matroska/WebM/MP4/MOV, and output metadata.
+
+The optional progress callback receives ordered events with a session ID and sequence number. Input snapshots include the active demand and generation, ready and consumed prefixes, assigned and completed counts and retained payload bytes. Track snapshots include the mux-accepted time and EOF. Snapshot pointers are borrowed for the callback. Reading bytes from AVIO and accepting a packet in the interleaver are separate from publishing the result.
+
+`fmd_progress` also reports transferred bytes, total bytes when known, percent, average and current download speed, and the resolved output path. Use the availability flags for optional metrics. `FMD_COMPLETED` confirms the file was published.
+
+An empty optional subtitle track is omitted before execution. Progress snapshots use `input_indices` and `track_indices` to map compacted or reordered arrays back to the supplied plan. A null mapping means the corresponding array keeps its original indices. Request and dispatch indices still refer to the supplied plan.
 
 ## Supply the transport
 
-Set `plan.transport` or `options.transport` to an `fmd_transport` with your own synchronous `fetch` function and context. Each session schedules up to `parallelism` overlapping calls. A zero value selects four slots. Manifest fetches also use this callback.
+Set `plan.transport` to an `fmd_transport` with your own synchronous `fetch` function and context. It may use any C downloader that meets the URL, byte range and cancellation contract. Calls can overlap up to the configured parallelism. A zero plan value selects four slots. Supply a runtime snapshot callback for live slot and bandwidth changes and optionally subscribe/unsubscribe callbacks for immediate notification.
 
-For each call, validate the HTTP status and requested range, send body chunks through `receiver.write`, propagate its error, and poll `receiver.is_cancelled` when a server stalls. Keep the receiver and request pointers within the call. A successful fetch means the whole response has arrived. A transport that performs retries must avoid sending bytes for a discarded attempt or replaying already accepted bytes.
+For a complete buffered response, the transport can verify it and deliver the bytes through `receiver.write`. To enable early reading and validated resume, report the status, range, effective URL, length, ETag and Retry-After through `receiver.begin` before writing. Propagate receiver failures and poll `receiver.is_cancelled` when a server stalls. Keep all request and receiver pointers within the call. A successful fetch means the response body has arrived in full. An open-ended request has `has_range=true` and `range_length=0`. A `probe_range` request may try `Range: bytes=0-` and use a 200 response from that same request.
 
-The execution call borrows the plan, strings, transport, and context until return. It joins all workers before returning, including after failure or cancellation. The application owns the transport's initialization and disposal. See [the C API](include/ffmpeg_downloader.h) and [the libcurl-free transport test](tests/core_contract.c).
+The core retries ordinary transient segment failures within the configured budget. Gateway statuses 429, 502, 503 and 504 hold the same slot until recovery or cancellation. Retry-After can increase the delay. After publication, a retry continues from the exact offset only with a verified strong ETag and matching effective resource and response range. Validated MPEG-TS and fMP4 ranges can be read before the response completes. The fMP4 reader relocates offsets with a bounded header buffer. Equivalent initialization requests within an input share the same immutable blocks. A fallback resolver runs on a download worker and receives the source error, zero-based attempt and cancellation check. It returns a replacement request or a null URL to decline. Keep replacement URL and metadata alive until the segment operation ends.
 
-## Manifest formats
+Session, input and segment HTTP metadata is merged in that order. Header names are case-insensitive and cookie names are case-sensitive. Cross-origin fallback drops inherited metadata and applies explicit replacement credentials. Custom transports must scope credentials on redirects they follow.
 
-- **HLS VOD** accepts `ENDLIST` media playlists or a master with the selected variant and optional audio rendition. It handles shared or separate A/V, MPEG-TS, fMP4 with one initialization map, and explicit or adjacent implicit byte ranges. Select only video or audio for a direct playlist containing a single type.
-- **Static DASH** accepts one Period with selected A/V representations, SegmentTemplate including Timeline, SegmentList, and SegmentBase SIDX. Enable it by supplying the [MPDParser.C v0.0.2 SDK](https://github.com/IIeTp/MPDParser.C/tree/66e203f41c2c76d57342cfe36c842a6cb5f87368/native/MPDParser.C). Without the SDK, a DASH request returns `FMD_UNSUPPORTED`.
-- Live manifests, encryption, subtitles, HLS discontinuities and initialization changes, and multi-period DASH are outside the current port.
+Set `plan.http_options` for the HTTP proxy, User-Agent and TLS verification policy. The request exposes those settings to the selected transport. Defaults are no configured proxy, `aria2` and TLS verification enabled. An explicit `runtime_override` can set concurrency and bandwidth independently of live settings for this invocation. Standard errors omit transport diagnostics. The caller can opt in with `enable_sensitive_diagnostics`.
+
+A contradictory successful response returns `FMD_RESPONSE_DATA_ERROR`. A valid response that ends early remains eligible for transport retry. An invalid initial runtime snapshot is reported before staging the output.
+
+Use `fmd_validate_plan` to check a prepared plan before any network or output I/O. The execution call borrows the plan, strings, transport, and context until return. It joins all workers before returning, including after failure or cancellation. The application owns the transport's initialization and disposal. See [the C API](include/ffmpeg_downloader.h) and [the libcurl-free transport test](tests/core_contract.c).
+
+Adjacent segments with the same `sequence` share a demux group. Put any initialization segment first in its group. The first segment can override the input's default format with `has_group_format` and `group_format`. An explicit `FMD_INPUT_AUTO` probes the group's bytes. Alternatively, set `group_demuxer` to an exact lowercase stock FFmpeg name supported for direct media input through custom AVIO (`mov`, `mp4`, `mpegts`, `webvtt`, `srt`, `ass`, `matroska`, `webm`, `aac`, `mp3`, `flac` or `wav`). FFmpeg receives the group's bytes from RAM. Nested URL opens are rejected.
+
+## Configure tracks in a prepared plan
+
+`fmd_plan.tracks` selects streams and sets their order within each media type. The muxer writes video tracks first, then audio tracks, subtitles and attachments (including cover art). Preset-selected tracks follow the same rule. Several tracks can refer to the same physical input. The zero-initialized selector uses FFmpeg's automatic stream selection for the requested media type. Set `has_stream_index=true` to select a specific `stream_index`, including index zero. Set `title` and `language` on each track. An omitted language keeps the source value or uses `und` when the source has none.
+
+`fmd_track.output_naming` can carry the manifest label, resolution, codec, channels and other presentation values for an automatic title. Its `title_template` overrides `fmd_plan.track_title_template`. When both are omitted, `LW_PROGRESS_TRACK_TEMPLATE` supplies the template or the default uses the track's primary display and detail suffix. An explicit title or output title tag takes precedence over automatic naming. Template indices `track.index` and `track.indexByType` are one-based in the emitted media track order.
+Set both `coded_width` and `coded_height` to supply the selected video representation's dimensions. Video tracks also accept `sample_aspect_ratio` and `frame_rate` as positive numerator/denominator pairs. A zero pair inherits the source. These fields describe the output without re-encoding or retiming the media.
+
+For advanced stream-copy settings, allocate an `AVCodecParameters` with `avcodec_parameters_alloc()` from the same FFmpeg runtime used by the downloader, copy the source parameters into it, and pass it as `fmd_track.codec_parameters`. Keep it alive until `fmd_run` returns. It must match the source media type and codec. The muxer copies the descriptor and its coded side data, then applies explicit dimensions, aspect ratio and frame rate. See [Matroska capabilities](docs/matroska-capabilities.md).
+
+The C subtitle default follows C# `MediaStreamingOptions`. A hand-built C# `TrackDownloadPlan` uses a null `SubtitleCodec` for passthrough. Set `fmd_plan.subtitle_codec` to choose a codec for all subtitles. A track's own `subtitle_codec` overrides it, and `"copy"` selects passthrough at either level. The optional manifest adapter forwards its `subtitle_codec` to the prepared plan.
+
+For a single raw SubRip or WebVTT track, the muxer can write the declared SubRip or WebVTT header before the first subtitle segment arrives. Formats that need source parameters, such as ASS styles, use the actual first segment. A segmented WebVTT reader prioritizes the tail and its predecessors, and suppresses repeated cues across segment boundaries.
+
+`flags` can combine default, forced, hearing-impaired, audio description, commentary, and original or dubbed. Set `FMD_TRACK_TEXT_DESCRIPTIONS` on a Matroska subtitle for the text description flag. On WebM, select one WebVTT role using `FMD_TRACK_CAPTIONS`, `FMD_TRACK_TEXT_DESCRIPTIONS` or `FMD_TRACK_TIMED_METADATA`. `clear_flags` can remove any supported disposition, including an inherited default. Setting and clearing the same flag is an invalid plan.
+
+`metadata` accepts the prepared C# track fields. `label.api` takes precedence over `displayName` and `title` when resolving the track name. The six flag keys (`default`, `forced`, `hearing_impaired`, `audio_description`, `commentary`, `original`) accept case-insensitive `true` and `false`. A typed flag wins over these values. `mux_metadata` supplies fallback flag values when `metadata` has no valid boolean for the key.
+
+The muxer copies source tags, removes the source `vendor_id`, and applies the prepared name and language. It then applies `title`, `artist` and `creation_time` from `metadata`, followed by explicit `tags`. Put arbitrary user-supplied output tags in `tags`. This keeps internal manifest fields out of the output. FFmpeg writes the flags and tags supported by the selected container.
+
+```c
+const struct fmd_header audio_tags[] = {{"VOICE_ACTOR", "Example"}};
+const struct fmd_track tracks[] = {
+    {.input_index = 0, .type = FMD_AUDIO, .stream_index = 1, .has_stream_index = true,
+     .title = "Audio description", .language = "eng",
+     .flags = FMD_TRACK_AUDIO_DESCRIPTION, .clear_flags = FMD_TRACK_DEFAULT,
+     .tags = audio_tags, .tag_count = 1},
+    {.input_index = 0, .type = FMD_VIDEO, .stream_index = 0, .has_stream_index = true}
+};
+```
+
+## Configure the output muxer
+
+Set either `output_path` or `output_directory` and `output_file_name`. The latter accepts a basename whose extension matches the chosen muxer. An omitted name is rendered from `output_naming.output_template`, `LW_OUTPUT_FILE_TEMPLATE`, or the default in that order. The default combines the media title and year with the highest selected video quality. The renderer applies the video range, output title suffix and output tag before ensuring the container extension. Set `output_naming.series_folder_template` to create a named subdirectory for series, seasons and episodes. The default directory is `widevine-lightweight/outputs` under the system temp directory. The operation creates missing parents. Pass an optional `fmd_result` to `fmd_run(&plan, &result, &error)` to get the published path, and call `fmd_result_release` when done.
+
+Filename templates can use fields such as `{media.title}`, `{media.episodeCode}`, `{plan.videoQuality.label}`, `{plan.metadata.output.tag}` and `{media.metadata.rating}`. Track templates can use `{track.indexByType}`, `{track.language.normalized}`, `{track.metadata.displayName}` and `{track.infoSuffix}`. Use `{media.episodeCode?{media.episodeCode}:Movie}` for a conditional and `{track.indexByType.pad(2)}` for a transform. The renderer accepts quoted arguments, nested branches, and the C# comparison operators `==`, `!=`, `~=`, `^=` and `$=`. String, padding, slicing, case, language, channel, resolution, HDR and codec transforms run when preparing names. Casing uses Unicode 15 simple mappings, and slicing keeps the UTF-8 output on a code point boundary.
+
+Use the naming descriptor's `template_fields` for values supplied by the host, such as a custom session ID or DRM scheme. The fields are borrowed and used by custom templates.
+
+The plan's `metadata` uses the C# filter for `title`, `artist` and `creation_time`. Put arbitrary container tags in `fmd_plan.tags`, which is applied last.
+
+Use `attachments` to place files such as an MP3, an MP4, a subtitle font or a PDF inside Matroska. Supply either a local UTF-8 `path` or `data` and `size`, plus `mime_type`. The path provides the default filename. Inline attachments require a filename. `description` is optional. Missing or unreadable requested attachments fail the operation.
+
+Matroska also accepts JPEG and PNG cover art via `cover_arts`. Each entry supplies a UTF-8 local path or bytes, with an optional filename override for a path. Unreadable or unsupported cover paths are skipped. WebM omits covers. Generic attachments are Matroska-only.
+
+Set `container`, `mux_options` and `mux_option_count` on `fmd_plan`. The library passes option names and string values to the selected FFmpeg muxer. Unknown options and invalid values fail preflight. FFmpeg checks stream-dependent combinations when it writes the header. `fmd_mux_option_name` covers [all 11 Matroska/WebM private options in the pinned SDK](docs/matroska-mux-options.md), plus three MP4/MOV options.
+
+Use `fmd_chapter.end_us = -1` for an unspecified end. The muxer records the chapter at its start time. Matroska and WebM accept a positive `uid` up to `INT64_MAX`. Use zero to generate the UID from the chapter's one-based position. Explicit UIDs must be unique and cannot collide with generated UIDs. Matroska forwards chapter `tags` to FFmpeg and gives the required `title` precedence over a tag of that name.
+
+A signed presentation time offset is used to calculate the input timeline, and only a positive offset adjusts packet timestamps.
+
+The C and C# APIs default to Matroska and pass no private muxer options unless supplied by the caller. With stock FFmpeg 8.1.2, the effective defaults are:
+
+| Output | Defaults |
+|---|---|
+| Matroska / WebM | `reserve_index_space=0`, `cues_to_front=0`, `cluster_size_limit=-1`, `cluster_time_limit=-1`, `write_crc32=1`, `default_mode=passthrough`, `live=0`, `dash=0`, `dash_track_number=1`, `allow_raw_vfw=0`, `flipped_raw_rgb=0` |
+| MP4 / MOV | `movflags=0` (`faststart` and `use_metadata_tags` off), `write_tmcd=auto` (`-1`) |
+
+Both APIs configure packet flushing, `avoid_negative_ts=make_zero`, and `max_interleave_delta=10000000` microseconds on the output context before applying caller options.
+
+`faststart` and `use_metadata_tags` accept boolean strings. They set or clear the corresponding MP4/MOV flags after any explicit `movflags` value. The raw `movflags` syntax is also available.
+
+## Manifest parsing outside the core
+
+[MPDParser.C](https://github.com/IIeTp/MPDParser.C) accepts DASH and HLS data and can supply the track and segment information from which the application builds its plan. The optional [manifest adapter](adapters/manifest/include/ffmpeg_downloader_manifest.h) is available for URL-based tests and examples. It resolves a finite manifest through the supplied transport and submits an `fmd_plan` to the same core. Its manifest credentials are scoped to the original manifest origin. The adapter exposes `container` and `mux_options` for these runs.
+
+- **HLS VOD** accepts `ENDLIST` media playlists and nested masters, playlist variables, multiple audio and WebVTT selections, discontinuities and initialization changes. It handles shared or separate MPEG-TS and fMP4, and explicit or adjacent implicit byte ranges. Select only video or audio for a direct playlist containing a single type.
+- **Static DASH** supports SegmentTemplate including Timeline, SegmentList, SegmentBase SIDX or an open media range, presentation time offsets, selected audio or text representations and compatible consecutive Periods. Enable it with the [MPDParser.C v0.0.2 SDK](https://github.com/IIeTp/MPDParser.C/tree/66e203f41c2c76d57342cfe36c842a6cb5f87368/native/MPDParser.C). Consecutive Periods must provide compatible stream parameters and an exactly representable common timeline.
+- Prepared MP4 inputs can receive an explicit AES-128 CENC key in `fmd_input.decryption_key`, or the application can supply `fmd_plan.content_keys`. The library resolves a track's KID first and its case-insensitive `track_id` second. An input marked `requires_decryption` can fall back to the first supplied key. Several different keys in one physical input require identifiable KIDs and stock FFmpeg support for its `decryption_keys` option. Key acquisition belongs to the application. The optional manifest adapter covers clear VOD.
+
+### Mapping C# application settings
+
+| C# setting | Prepared C plan |
+|---|---|
+| Output path, container, replacement | `output_path` or directory and basename, `container`, `overwrite` |
+| Media naming, custom template result | `output_naming` for default components, `output_file_name` for the rendered name |
+| Selected IDs, track order and presentation | `tracks` ordered within each media type, each referencing a physical input and stream, with title, language, flags and tags |
+| Subtitle format and transcode mode | Plan `subtitle_codec` with optional per-track overrides |
+| Content settings | Container metadata, cover art, attachments, chapters and muxer dictionary |
+| Download settings | Slots, bandwidth, session retry policy and independent input retry overrides, HTTP metadata and `http_options` |
+| Live settings, fallback and progress | Runtime snapshot and notifications, retry resolver and progress callbacks |
+| Prepared DRM response | Supply content keys and optional KID/track identifiers, or a resolved key per input |
+| FFmpeg installation and log sink | On Windows, the application passes a DLL directory to `fmd_load_ffmpeg`. On other platforms it chooses linked FFmpeg libraries. The application controls the stock process-wide FFmpeg logger. |
+
+### Apply a C# JSON preset to a prepared plan
+
+Include [`ffmpeg_downloader_preset.h`](include/ffmpeg_downloader_preset.h). Pass the UTF-8 bytes of a C# streaming configuration to `fmd_preset_parse`. The loader requires `schemaVersion: 2` and validates the settings. Use `fmd_preset_apply` with the prepared physical inputs and logical tracks. Assign `fmd_track.track_id` for any track referenced by preset selection or overrides. The applied plan is available via `fmd_preset_plan_get` and goes directly to `fmd_run`.
+
+Keep the parsed preset, the applied plan and the caller-owned input descriptors alive through the run. Release the applied plan with `fmd_preset_plan_release` and then the preset with `fmd_preset_release`. The application can parse `Ffmpeg.Root` before loading FFmpeg and pass that directory to `fmd_load_ffmpeg` on Windows.
+
+## FFmpeg runtime on Windows
+
+Pass the absolute UTF-8 path to the directory containing the stock FFmpeg DLLs and their DLL dependencies. The directory can come from an application setting or file picker.
+
+```c
+#include "ffmpeg_downloader.h"
+
+struct fmd_error error = {0};
+enum fmd_status status = fmd_load_ffmpeg("D:/FFmpeg/bin", &error);
+```
+
+Check the result before calling `fmd_validate_plan`, `fmd_preset_apply`, `fmd_run` or `fmd_run_manifest`. An unsuccessful load can be retried. After the first successful load, the same directory can be passed again and the DLLs stay loaded for the life of the process. Selecting a different directory requires restarting the process.
+
+A single `ffmpeg_downloader.dll` can contain support for several FFmpeg ABI families. The loader chooses the corresponding demux/mux implementation after checking the library majors, minimum minor versions and required function exports. Use stock, same-architecture DLLs from one FFmpeg build. FFmpeg guarantees compatibility for subsequent versions within each library major. A new, unsupported major requires an updated downloader DLL. The application can keep its existing C API binding when updating that DLL. See [FFmpeg's API and ABI policy](https://ffmpeg.org/developer.html#Library-public-interfaces).
+
+The [Windows runtime matrix](docs/windows-runtime-compatibility.md) lists the SDK baselines and verified Windows x64 versions.
+
+The application needs only the DLLs at runtime. `ffmpeg.exe`, `ffprobe.exe` and FFmpeg import libraries are used by tests. The loader leaves `PATH` as supplied by the application. Linux and macOS continue to use their linked FFmpeg libraries.
 
 ## Build and test
 
@@ -33,18 +151,22 @@ cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-For Windows SDK builds, pass `-DFMD_FFMPEG_ROOT=<ffmpeg-sdk>`. Add its `bin` directory to `PATH` for direct use. To enable DASH, also set `FMD_MPD_INCLUDE` to the directory containing `mpd-dash-plan.h` and `FMD_MPD_LIBRARY` to the library or import library. On Windows, `FMD_MPD_RUNTIME_DIR` adds the MPDParser.C DLL directory to the CTest environment.
+For Windows SDK builds, pass `-DFMD_FFMPEG_ROOT=<ffmpeg-sdk>` and list the additional SDK roots in `FMD_FFMPEG_COMPAT_ROOTS` separated by semicolons. Use the oldest supported SDK per ABI family. A library-only Windows build needs the SDK headers. The Windows build emits `ffmpeg_downloader.dll` and an import library for the public C API. After building, `cmake --install build --prefix package` stages the DLL, import library and public headers. Use `-DFMD_BUILD_WINDOWS_DLL=OFF` for a static-library-only build.
 
-With `BUILD_TESTING=ON`, CTest runs the custom-transport and scheduler contract checks. The custom-transport test blocks the final segment until it sees media bytes in the open MKV, checks cancellation and failure cleanup, and decodes the finished file. Tests use Python and `ffmpeg`.
+Build the optional `ffmpeg_downloader_manifest` target with `-DFMD_BUILD_MANIFEST_ADAPTER=ON`. For DASH in that target, set `FMD_MPD_INCLUDE` to the directory containing `mpd-dash-plan.h` and `FMD_MPD_LIBRARY` to the library or import library. On Windows, `FMD_MPD_RUNTIME_DIR` adds the MPDParser.C DLL directory to adapter tests.
 
-Pass `-DFMD_BUILD_CURL_TESTS=ON` to add the test CLI and HLS/DASH loopback tests. This requires libcurl 7.85+ and `ffprobe`. The core target has no curl headers or link dependency. For a Windows curl SDK, pass `-DFMD_CURL_ROOT=<libcurl-sdk>`.
+With `BUILD_TESTING=ON`, CTest runs the custom-transport, scheduler and retry contract checks. Tests use Python and `ffmpeg`.
+
+Pass `-DFMD_BUILD_CURL_TESTS=ON` to build the manifest adapter, test CLI and HLS/DASH loopback tests. The CLI requires libcurl 7.85+ and `ffprobe`. For a Windows curl SDK, pass `-DFMD_CURL_ROOT=<libcurl-sdk>`. When running the test CLI directly on Windows, set `FMD_TEST_FFMPEG_DIR` to the FFmpeg DLL directory before invoking it. CTest supplies this setting for the loopback tests.
+
+On Windows, list additional directories containing FFmpeg DLLs and fixture tools in `FMD_FFMPEG_TEST_RUNTIME_DIRS`. CTest runs the same downloader DLL and test executable against every directory and logs their SHA-256 hashes.
 
 On Windows, [build-lean-curl.ps1](tools/build-lean-curl.ps1) builds the optional HTTP/1.1 test SDK with Schannel and the OS certificate store. It accepts unpacked [curl 8.24.0 source](https://github.com/curl/curl/releases/tag/curl-8_24_0) and paths to the MinGW Clang, Make and windres executables. Use its install directory as `FMD_CURL_ROOT`.
 
 ```sh
-ffmpeg-downloader output.mkv --hls https://example.com/master.m3u8 --parallel 4
+ffmpeg-downloader output.mkv --hls https://example.com/master.m3u8 --mux-option reserve_index_space=65536
 ffmpeg-downloader output.mkv --dash https://example.com/stream.mpd --video-id v1 --audio-id a1
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) checks a core build without curl and a sanitizer-enabled media build. It runs Clang Static Analyzer, clang-tidy and Cppcheck in C23 mode.
+The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) runs media tests on Linux and macOS and checks the core and analyzers on Linux x64. [Windows CI](.github/workflows/windows-ci.yml) tests the universal x64 DLL with the FFmpeg runtime matrix and builds the release archive.

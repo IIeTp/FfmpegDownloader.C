@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def run(*args, cwd=None, env=None, expect_success=True):
+def run(*args, cwd=None, env=None, expect_success=True, expected_status=None):
     result = subprocess.run(
         args, cwd=cwd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60
     )
@@ -19,6 +19,10 @@ def run(*args, cwd=None, env=None, expect_success=True):
         raise AssertionError(
             f"{args!r} exited with {result.returncode}\n{result.stdout}{result.stderr}"
         )
+    if expected_status is not None:
+        diagnostics = [line for line in result.stderr.splitlines() if line.startswith("ffmpeg-downloader: ")]
+        if result.returncode != 1 or len(diagnostics) != 1 or not diagnostics[0].endswith(f"({expected_status})"):
+            raise AssertionError(f"{args!r}: expected ({expected_status}), got {result.returncode}\n{result.stderr}")
     return result.stdout
 
 
@@ -165,12 +169,12 @@ def check_downloads(options, folder):
         try:
             base_url = f"http://127.0.0.1:{server.server_port}"
 
-            def download(name, *args, succeeds=True):
+            def download(name, *args, succeeds=True, expected_status=None):
                 output = output_dir / name
                 before = set(output_dir.iterdir())
                 run(
                     options.cli, output, *args, cwd=output_dir, env=env,
-                    expect_success=succeeds,
+                    expect_success=succeeds, expected_status=expected_status,
                 )
                 expected = before | {output} if succeeds else before
                 after = set(output_dir.iterdir())
@@ -198,16 +202,16 @@ def check_downloads(options, folder):
             compare_remux(options.ffprobe, separate_output, reference_separate)
 
             published = shared_output.read_bytes()
-            download("видео.mkv", *playlist, "--video", "0", "--audio", "0", succeeds=False)
+            download("видео.mkv", *playlist, "--video", "0", "--audio", "0", succeeds=False, expected_status=6)
             if shared_output.read_bytes() != published:
                 raise AssertionError("An output collision modified the existing file")
             download(
                 "missing.mkv", *playlist, "--segment", base_url + "/missing.m4s",
-                "--video", "0", "--audio", "0", succeeds=False,
+                "--video", "0", "--audio", "0", succeeds=False, expected_status=3,
             )
             download(
                 "invalid.mkv", "--input", base_url + "/invalid.mp4",
-                "--video", "0", "--audio", "0", succeeds=False,
+                "--video", "0", "--audio", "0", succeeds=False, expected_status=5,
             )
         finally:
             server.shutdown()

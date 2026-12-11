@@ -2,6 +2,7 @@
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import struct
 import tempfile
 import threading
 
+from hls_smoke import expect_status, packet_hashes
 from smoke import compare_remux, run
 
 
@@ -20,6 +22,35 @@ def boxes(data):
             raise AssertionError("Unexpected box size in generated MP4 fixture")
         yield kind, offset, offset + size
         offset += size
+
+
+def children(data, start, end):
+    payload = start + 8
+    return ((kind, payload + left, payload + right) for kind, left, right in boxes(memoryview(data)[payload:end]))
+
+
+def video_timescale(data):
+    (_, moov, moov_end), = [box for box in boxes(data) if box[0] == b"moov"]
+    (_, trak, trak_end), = [box for box in children(data, moov, moov_end) if box[0] == b"trak"]
+    (_, mdia, mdia_end), = [box for box in children(data, trak, trak_end) if box[0] == b"mdia"]
+    (_, mdhd, _), = [box for box in children(data, mdia, mdia_end) if box[0] == b"mdhd"]
+    width = 8 if data[mdhd + 8] == 1 else 4
+    return struct.unpack_from(">I", data, mdhd + 12 + width * 2)[0]
+
+
+def shift_decode_time(fragment, ticks):
+    data = bytearray(fragment)
+    for kind, start, end in boxes(fragment):
+        if kind != b"moof":
+            continue
+        for kind, start, end in children(fragment, start, end):
+            if kind != b"traf":
+                continue
+            (_, tfdt, _), = [box for box in children(fragment, start, end) if box[0] == b"tfdt"]
+            field = ">Q" if data[tfdt + 8] == 1 else ">I"
+            origin = struct.unpack_from(field, data, tfdt + 12)[0]
+            struct.pack_into(field, data, tfdt + 12, origin + ticks)
+    return bytes(data)
 
 
 def make_sources(ffmpeg, folder):
@@ -79,6 +110,10 @@ def make_routes(video, audio):
               <Initialization range="0-{index_start - 1}"/>
             </SegmentBase>
           </Representation>
+          <Representation id="open" bandwidth="10000">
+            <BaseURL>indexed.mp4</BaseURL>
+            <SegmentBase><Initialization range="0-{index_start - 1}"/></SegmentBase>
+          </Representation>
         </AdaptationSet>
         <AdaptationSet mimeType="audio/mp4">
           <Representation id="ranged" bandwidth="64000">
@@ -88,11 +123,29 @@ def make_routes(video, audio):
               {audio_rows}
             </SegmentList>
           </Representation>
+          <Representation id="alternate" bandwidth="64000">
+            <BaseURL>b.m4a</BaseURL>
+            <SegmentList>
+              <Initialization range="0-{audio_boundaries[0] - 1}"/>
+              {audio_rows}
+            </SegmentList>
+          </Representation>
+        </AdaptationSet>
+        <AdaptationSet mimeType="text/vtt">
+          <Representation id="caption-one" bandwidth="256"><BaseURL>one.vtt</BaseURL></Representation>
+          <Representation id="caption-two" bandwidth="256"><BaseURL>two.vtt</BaseURL></Representation>
+        </AdaptationSet>
+        <AdaptationSet mimeType="application/x-subrip" contentType="text">
+          <Representation id="caption-srt" bandwidth="256"><BaseURL>raw.srt</BaseURL></Representation>
         </AdaptationSet>
       </Period>
     </MPD>"""
     routes = {
         "/asset/static.mpd": static.encode(),
+        "/redirect.mpd": "/asset/offset.mpd",
+        "/asset/offset.mpd": static.replace('<SegmentTemplate timescale="25" startNumber="7"',
+                                            '<SegmentTemplate timescale="25" startNumber="7" presentationTimeOffset="25"'
+                                            ).replace('<S t="0" d="4" r="-1"/>', '<S t="25" d="4" r="-1"/>').encode(),
         "/asset/live.mpd": static.replace('type="static"', 'type="dynamic"').encode(),
         "/asset/protected.mpd": static.replace(
             '<Representation id="templated" bandwidth="10000">',
@@ -102,10 +155,25 @@ def make_routes(video, audio):
         "/asset/content/v/templated-init.mp4": video[:index_start],
         "/asset/content/v/indexed.mp4": video,
         "/asset/content/a.m4a": audio,
+        "/asset/content/b.m4a": audio,
+        "/asset/content/one.vtt": b"WEBVTT\n\n00:00:00.050 --> 00:00:00.350\nFirst caption\n",
+        "/asset/content/two.vtt": b"WEBVTT\n\n00:00:00.080 --> 00:00:00.380\nSecond caption\n",
+        "/asset/content/raw.srt": b"1\n00:00:00,080 --> 00:00:00,380\nRaw SubRip caption\n",
     }
+    first_period = static[static.index("<Period>") + len("<Period>"):static.index("</Period>")]
+    second_period = first_period.replace('<SegmentTemplate timescale="25" startNumber="7"',
+                                         '<SegmentTemplate timescale="50" startNumber="7"'
+                                         ).replace('<S t="0" d="4" r="-1"/>', '<S t="0" d="8" r="-1"/>')
+    routes["/asset/periods.mpd"] = static.replace('mediaPresentationDuration="PT0.48S"', 'mediaPresentationDuration="PT0.96S"').replace(
+        "<Period>", '<Period start="PT0S" duration="PT0.48S">').replace(
+        "</Period>", '</Period><Period start="PT0.48S" duration="PT0.48S">' + second_period + '</Period>').encode()
+    offset_ticks = video_timescale(video)
     for ordinal, (start, end) in enumerate(zip(video_fragments, video_fragments[1:] + [len(video)])):
         fragment = video[start:end]
         routes[f"/asset/content/v/{7 + ordinal:03d}-{4 * ordinal}.m4s"] = fragment
+        routes[f"/asset/content/v/{7 + ordinal:03d}-{8 * ordinal}.m4s"] = fragment
+        # MPD time/PTO and the underlying fMP4 decode clock all declare the same 1s origin.
+        routes[f"/asset/content/v/{7 + ordinal:03d}-{25 + 4 * ordinal}.m4s"] = shift_decode_time(fragment, offset_ticks)
         routes[f"/asset/content/v/{7 + ordinal:03d}.m4s"] = fragment
     return routes
 
@@ -113,7 +181,7 @@ def make_routes(video, audio):
 def check_dash(options, folder):
     video, audio, reference = make_sources(options.ffmpeg, folder)
     routes = make_routes(video, audio)
-    ranged_paths = {"/asset/content/v/indexed.mp4", "/asset/content/a.m4a"}
+    ranged_paths = {"/asset/content/v/indexed.mp4", "/asset/content/a.m4a", "/asset/content/b.m4a"}
     requested_media = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -122,7 +190,18 @@ def check_dash(options, folder):
             if body is None:
                 self.send_error(404)
                 return
+            if isinstance(body, str):
+                self.send_response(302)
+                self.send_header("Location", body)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             range_header = self.headers.get("Range")
+            if range_header == "bytes=0-" and self.path not in ranged_paths:
+                # The origin can ignore a discovery probe and send the same full resource.
+                range_header = None
+            if range_header == "bytes=0-":
+                range_header = None  # The fixture ignores optional whole-resource range probes.
             if not self.path.endswith(".mpd"):
                 requested_media.append(self.path)
             if range_header is None:
@@ -131,11 +210,12 @@ def check_dash(options, folder):
                     return
                 self.send_response(200)
             else:
-                match = re.fullmatch(r"bytes=(\d+)-(\d+)", range_header)
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", range_header)
                 if match is None:
                     self.send_error(416)
                     return
-                first, last = map(int, match.groups())
+                first = int(match[1])
+                last = int(match[2]) if match[2] else len(body) - 1
                 if not 0 <= first <= last < len(body):
                     self.send_error(416)
                     return
@@ -155,17 +235,65 @@ def check_dash(options, folder):
         thread.start()
         try:
             base_url = f"http://127.0.0.1:{server.server_port}/asset"
-            for video_id in ("templated", "numbered", "indexed"):
+            for video_id in ("templated", "numbered", "indexed", "open"):
                 output = folder / f"{video_id}.mkv"
                 run(
                     options.cli, output, "--dash", f"{base_url}/static.mpd",
                     "--video-id", video_id, "--audio-id", "ranged", env=env,
                 )
                 compare_remux(options.ffprobe, output, reference)
+            custom_output = folder / "custom-timescale.mp4"
+            run(options.cli, custom_output, "--dash", f"{base_url}/static.mpd", "--video-only",
+                "--video-id", "templated", "--container", "mp4",
+                "--mux-option", "video_track_timescale=25000", env=env)
+            time_base = run(options.ffprobe, "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=time_base", "-of", "csv=p=0", custom_output).strip()
+            if time_base != "1/25000":
+                raise AssertionError(f"DASH muxer option did not set the MP4 time base: {time_base}")
+            if packet_hashes(options.ffprobe, custom_output, "v:0") != packet_hashes(options.ffprobe, reference, "v:0"):
+                raise AssertionError("DASH muxer option changed video packet content")
+            multitrack = folder / "multitrack.mkv"
+            run(options.cli, multitrack, "--dash", f"{base_url}/static.mpd", "--video-id", "templated",
+                "--audio-id", "ranged", "--audio-id", "alternate", "--subtitle-id", "caption-one",
+                "--subtitle-id", "caption-two", env=env)
+            expected_audio = packet_hashes(options.ffprobe, reference, "a:0")
+            for stream in ("a:0", "a:1"):
+                if packet_hashes(options.ffprobe, multitrack, stream) != expected_audio:
+                    raise AssertionError(f"DASH explicit selection changed {stream} packet content")
+            subtitles = [packet_hashes(options.ffprobe, multitrack, stream) for stream in ("s:0", "s:1")]
+            if any(len(packets) != 1 for packets in subtitles) or subtitles[0] == subtitles[1]:
+                raise AssertionError("DASH WebVTT selections did not produce two distinct subtitle tracks")
+            raw_subtitles = folder / "dash-srt.mkv"
+            run(options.cli, raw_subtitles, "--dash", f"{base_url}/static.mpd", "--video-only",
+                "--video-id", "templated", "--subtitle-id", "caption-srt", env=env)
+            codec = run(options.ffprobe, "-v", "error", "-select_streams", "s:0",
+                        "-show_entries", "stream=codec_name", "-of", "csv=p=0", raw_subtitles).strip()
+            if codec != "subrip" or len(packet_hashes(options.ffprobe, raw_subtitles, "s:0")) != 1:
+                raise AssertionError("DASH did not write the raw SubRip representation")
+            offset = folder / "offset.mkv"
+            run(options.cli, offset, "--dash", base_url.removesuffix("/asset") + "/redirect.mpd",
+                "--video-id", "templated", "--audio-id", "ranged", env=env)
+            compare_remux(options.ffprobe, offset, reference)
+
+            periods = folder / "periods.mkv"
+            run(options.cli, periods, "--dash", f"{base_url}/periods.mpd", "--video-only", "--video-id", "templated", env=env)
+
+            def packets(path):
+                return json.loads(run(options.ffprobe, "-v", "error", "-select_streams", "v:0",
+                                      "-show_packets", "-show_entries", "packet=pts,data_hash",
+                                      "-show_data_hash", "sha256", "-of", "json", path))["packets"]
+
+            original = packets(reference)
+            joined = packets(periods)
+            if [packet["data_hash"] for packet in joined] != [packet["data_hash"] for packet in original] * 2:
+                raise AssertionError("DASH Periods changed the selected video packet payload sequence")
+            if joined[len(original)]["pts"] <= joined[len(original) - 1]["pts"]:
+                raise AssertionError("DASH Periods reset the output packet timeline")
+
             media_count = len(requested_media)
             for manifest in ("live", "protected"):
                 output = folder / f"{manifest}.mkv"
-                run(options.cli, output, "--dash", f"{base_url}/{manifest}.mpd", env=env, expect_success=False)
+                expect_status(8, options.cli, output, "--dash", f"{base_url}/{manifest}.mpd", env=env)
                 if output.exists() or len(requested_media) != media_count:
                     raise AssertionError(f"Unsupported {manifest} manifest reached media download or output")
         finally:

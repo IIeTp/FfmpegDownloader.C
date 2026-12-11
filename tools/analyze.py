@@ -60,14 +60,20 @@ def cmake_option(cache, key):
 
 def analyze_sources(entries, options):
     failed = False
+    tidied = set()
     for entry in entries:
         command = command_arguments(entry)
         analyzer = [
             options.clang or command[0], "--analyze", "-Xclang", "-analyzer-checker=" + CHECKERS,
             "-Xclang", "-analyzer-output=text", *analysis_arguments(command),
         ]
-        tidy = [options.clang_tidy, "-p", str(options.build_dir), entry["file"]]
-        for label, args in (("Clang Static Analyzer", analyzer), ("clang-tidy", tidy)):
+        checks = [("Clang Static Analyzer", analyzer)]
+        source = (Path(entry["directory"]) / entry["file"]).resolve()
+        if source not in tidied:
+            # clang-tidy visits every compile command for this source in the database.
+            checks.append(("clang-tidy", [options.clang_tidy, "-p", str(options.build_dir), entry["file"]]))
+            tidied.add(source)
+        for label, args in checks:
             result = run(args, entry["directory"])
             print(f"{label}: {Path(entry['file']).name}", flush=True)
             print(result.stdout + result.stderr, end="")
@@ -88,10 +94,23 @@ def main():
     root = Path(__file__).resolve().parents[1]
     main_source = root / "src" / "main.c"
     expected = set((root / "src").glob("*.c")) - {main_source}
+    if os.name != "nt":
+        expected.remove(root / "src" / "ffmpeg_bind.c")
     cache = (options.build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
-    if cmake_option(cache, "BUILD_TESTING"):
-        expected.update((root / "tests" / "core_contract.c", root / "tests" / "scheduler_contract.c"))
-    if cmake_option(cache, "FMD_BUILD_CURL_TESTS"):
+    testing = cmake_option(cache, "BUILD_TESTING")
+    curl_tests = cmake_option(cache, "FMD_BUILD_CURL_TESTS")
+    manifest_adapter = cmake_option(cache, "FMD_BUILD_MANIFEST_ADAPTER") or curl_tests
+    if testing:
+        expected.update(root / "tests" / name for name in (
+            "core_contract.c", "scheduler_contract.c", "retry_contract.c", "naming_contract.c", "preset_contract.c",
+        ))
+        if os.name == "nt":
+            expected.add(root / "tests" / "ffmpeg_runtime_contract.c")
+    if manifest_adapter:
+        expected.update((root / "adapters" / "manifest").glob("*.c"))
+        if testing:
+            expected.add(root / "tests" / "manifest_contract.c")
+    if curl_tests:
         expected.update((main_source, root / "tests" / "curl_transport.c"))
     observed = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in entries}
     if not expected or expected != observed:

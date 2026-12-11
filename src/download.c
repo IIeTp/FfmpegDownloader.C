@@ -1,13 +1,45 @@
 #include "fmd_internal.h"
-
 #include <stdlib.h>
 #include <string.h>
 
+static const uint64_t progress_interval_us = 250000;
+
+enum fmd_status fmd_wait_for_mux_media(struct fmd_session *session, struct fmd_error *error)
+{
+    while (!fmd_cancelled(session->plan)) {
+        fmd_lock(&session->mutex);
+        if (fmd_session_cancelled(session)) {
+            fmd_unlock(&session->mutex);
+            break;
+        }
+        if (session->has_mux_media) {
+            fmd_unlock(&session->mutex);
+            return FMD_OK;
+        }
+        if (session->plan->is_cancelled == NULL) {
+            fmd_wait(&session->changed, &session->mutex);
+        } else {
+            fmd_poll_wait(&session->changed, &session->mutex);
+        }
+        fmd_unlock(&session->mutex);
+    }
+    return fmd_fail(error, FMD_CANCELLED, "Download cancelled before mux startup");
+}
+
 struct transfer_sink {
     struct fmd_session *session;
+    size_t input_index;
+    struct fmd_ready_segment *segment;
     struct fmd_buffer buffer;
     enum fmd_status error;
     uint64_t expected_length;
+    uint64_t received;
+    uint64_t body_length;
+    uint64_t progress_received;
+    uint64_t progress_updated_us;
+    bool can_stream;
+    bool streaming;
+    bool published;
 };
 
 // fmd_receiver.is_cancelled shares the mutable write context.
@@ -15,16 +47,174 @@ struct transfer_sink {
 static bool stopped(void *opaque)
 {
     const struct transfer_sink *sink = opaque;
-    return atomic_load_explicit(&sink->session->stopped, memory_order_acquire);
+    return fmd_session_cancelled(sink->session);
+}
+
+static bool release_reference(struct fmd_block *block)
+{
+    // The download worker sets shared counts before publication. One reader per
+    // physical input releases them, then the joined session releases leftovers.
+    if (block->references > 1) {
+        --block->references;
+        return false;
+    }
+    return true;
 }
 
 void fmd_release_blocks(struct fmd_block *block)
 {
     while (block != NULL) {
         struct fmd_block *next = block->next;
-        free(block);
+        if (release_reference(block)) {
+            free(block);
+        }
         block = next;
     }
+}
+
+void fmd_release_payload_block(struct fmd_session *session, size_t input, struct fmd_block *block)
+{
+    if (release_reference(block)) {
+        if (session->plan->progress != NULL && block->length != 0) {
+            (void)atomic_fetch_sub_explicit(&session->inputs[input].retained_bytes, block->length,
+                                            memory_order_relaxed);
+        }
+        free(block);
+    }
+}
+
+void fmd_release_payload(struct fmd_session *session, size_t input, struct fmd_block *block)
+{
+    while (block != NULL) {
+        struct fmd_block *next = block->next;
+        fmd_release_payload_block(session, input, block);
+        block = next;
+    }
+}
+
+static void publish(struct transfer_sink *sink, struct fmd_buffer *buffer)
+{
+    if (buffer->head == NULL) {
+        return;
+    }
+    struct fmd_buffer *destination = &sink->segment->published;
+    if (destination->tail == NULL) {
+        destination->head = buffer->head;
+    } else {
+        destination->tail->next = buffer->head;
+    }
+    destination->tail = buffer->tail;
+    sink->segment->body_length = sink->body_length;
+    *buffer = (struct fmd_buffer){0};
+    sink->published = true;
+}
+
+static bool has_input_media(const struct fmd_input_data *input)
+{
+    // The first complete media segment or open media stream must follow any initial map.
+    return input->ready_prefix > input->first_media ||
+        (input->ready_prefix == input->first_media && input->first_media_started);
+}
+
+static void update_transfer_progress(struct transfer_sink *sink, uint64_t now)
+{
+    struct fmd_session *session = sink->session;
+    session->progress_bytes = session->progress_bytes - sink->progress_received + sink->received;
+    sink->progress_received = sink->received;
+    sink->progress_updated_us = now;
+    if (!session->progress_pending && now >= session->progress_reported_us &&
+        now - session->progress_reported_us >= progress_interval_us) {
+        session->progress_pending = true;
+        fmd_signal(&session->changed);
+    }
+}
+
+static enum fmd_status begin_body(void *opaque, const struct fmd_response *response)
+{
+    struct transfer_sink *sink = opaque;
+    if (sink->received == 0) {
+        /* Transfer validation forwards an ETag only for a verified range. */
+        sink->streaming = sink->can_stream && response->etag != NULL;
+        if (sink->streaming) {
+            sink->body_length = response->range_end - response->range_start + 1;
+            struct fmd_session *session = sink->session;
+            struct fmd_input_data *input = &session->inputs[sink->input_index];
+            if (sink->segment == &input->segments[input->first_media]) {
+                fmd_lock(&session->mutex);
+                input->first_media_started = true;
+                if (!session->has_mux_media && has_input_media(input)) {
+                    session->has_mux_media = true;
+                    fmd_signal(&session->changed);
+                }
+                fmd_unlock(&session->mutex);
+            }
+        }
+    }
+    return FMD_OK;
+}
+
+static bool reset_sink(void *opaque)
+{
+    struct transfer_sink *sink = opaque;
+    if (sink->published) {
+        return false;
+    }
+    fmd_release_payload(sink->session, sink->input_index, sink->buffer.head);
+    sink->buffer = (struct fmd_buffer){0};
+    sink->received = 0;
+    if (sink->session->plan->progress != NULL) {
+        fmd_lock(&sink->session->mutex);
+        update_transfer_progress(sink, fmd_clock_us());
+        fmd_unlock(&sink->session->mutex);
+    }
+    sink->body_length = 0;
+    sink->error = FMD_OK;
+    sink->streaming = false;
+    return true;
+}
+
+static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
+{
+    uint64_t bandwidth = atomic_load_explicit(&session->bandwidth, memory_order_relaxed);
+    if (bandwidth == 0 || bytes == 0) {
+        return true;
+    }
+    fmd_lock(&session->mutex);
+    uint64_t generation = session->bandwidth_generation;
+    uint64_t due = 0;
+    while (!fmd_session_cancelled(session)) {
+        bandwidth = atomic_load_explicit(&session->bandwidth, memory_order_relaxed);
+        if (bandwidth == 0) {
+            fmd_unlock(&session->mutex);
+            return true;
+        }
+        uint64_t now = fmd_clock_us();
+        if (session->bandwidth_rate != bandwidth) {
+            session->bandwidth_rate = bandwidth;
+            session->bandwidth_next_us = now;
+        }
+        if (generation != session->bandwidth_generation) {
+            generation = session->bandwidth_generation;
+            due = 0;
+        }
+        if (due == 0) {
+            unsigned _BitInt(128) total = (unsigned _BitInt(128))bytes * 1000000 + bandwidth - 1;
+            unsigned _BitInt(128) duration = total / bandwidth;
+            uint64_t credit = 65536U * UINT64_C(1000000) / bandwidth;
+            uint64_t earliest = now > credit ? now - credit : 0;
+            uint64_t start = session->bandwidth_next_us > earliest ? session->bandwidth_next_us : earliest;
+            due = duration > UINT64_MAX - start ? UINT64_MAX : start + (uint64_t)duration;
+            session->bandwidth_next_us = due;
+        }
+        if (due <= now) {
+            fmd_unlock(&session->mutex);
+            return true;
+        }
+        uint64_t wait = due - now;
+        fmd_wait_ms(&session->changed, &session->mutex, wait > 50000 ? 50 : (uint32_t)((wait + 999) / 1000));
+    }
+    fmd_unlock(&session->mutex);
+    return false;
 }
 
 static enum fmd_status append_body(void *opaque, const void *data, size_t length)
@@ -37,12 +227,13 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
     if (stopped(sink)) {
         return sink->error = FMD_CANCELLED;
     }
-    if (length > SIZE_MAX - buffer->length) {
-        return sink->error = FMD_OUT_OF_MEMORY;
-    }
-    if ((length != 0 && data == NULL) ||
-        (sink->expected_length != 0 && length > sink->expected_length - buffer->length)) {
+    if (length > UINT64_MAX - sink->received ||
+        (sink->expected_length != 0 && length > sink->expected_length - sink->received) ||
+        (length != 0 && data == NULL)) {
         return sink->error = FMD_HTTP_ERROR;
+    }
+    if (!consume_bandwidth(sink->session, length)) {
+        return sink->error = FMD_CANCELLED;
     }
 
     const unsigned char *source = data;
@@ -55,6 +246,7 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
             }
             block->next = NULL;
             block->length = 0;
+            block->references = 1;
             if (tail != NULL) {
                 tail->next = block;
             } else {
@@ -67,118 +259,112 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         size_t chunk = length < available ? length : available;
         memcpy(tail->data + tail->length, source, chunk);
         tail->length += chunk;
-        buffer->length += chunk;
+        sink->received += chunk;
+        if (sink->session->plan->progress != NULL) {
+            (void)atomic_fetch_add_explicit(&sink->session->inputs[sink->input_index].retained_bytes, chunk,
+                                            memory_order_relaxed);
+        }
         source += chunk;
         length -= chunk;
+        if (sink->streaming && tail->length == sizeof(tail->data)) {
+            fmd_lock(&sink->session->mutex);
+            publish(sink, buffer);
+            fmd_signal(&sink->session->changed);
+            fmd_unlock(&sink->session->mutex);
+        }
+    }
+    if (sink->session->plan->progress != NULL) {
+        uint64_t now = fmd_clock_us();
+        if (now - sink->progress_updated_us >= progress_interval_us) {
+            fmd_lock(&sink->session->mutex);
+            update_transfer_progress(sink, now);
+            fmd_unlock(&sink->session->mutex);
+        }
     }
     return FMD_OK;
 }
 
-struct work_item {
-    size_t input;
-    size_t ordinal;
-};
-
-static long double projected(const struct fmd_session *session, size_t input)
+static void share_initialization(struct fmd_input_data *input, const struct fmd_ready_segment *original)
 {
-    const struct fmd_input_data *state = &session->inputs[input];
-    if (state->assigned <= state->first_media) {
-        return 0;
+    if (original->next_initialization_alias == 0) {
+        return;
     }
-    if (session->has_timeline) {
-        return state->segments[state->assigned - 1].end_us;
+    size_t references = 1;
+    for (size_t i = original->next_initialization_alias; i != 0; i = input->segments[i].next_initialization_alias) {
+        struct fmd_ready_segment *alias = &input->segments[i];
+        alias->published = original->published;
+        alias->body_length = original->body_length;
+        alias->ready = true;
+        ++references;
     }
-    size_t media_count = session->plan->inputs[input].segment_count - state->first_media;
-    return (long double)(state->assigned - state->first_media) / media_count;
+    for (struct fmd_block *block = original->published.head; block != NULL; block = block->next) {
+        block->references = references;
+    }
 }
 
-static size_t choose_input(const struct fmd_session *session)
-{
-    size_t initialization = SIZE_MAX;
-    size_t best = SIZE_MAX;
-    long double best_projected = 0;
-    int64_t best_consumed = 0;
-    size_t best_ordinal = 0;
-    for (size_t index = 0; index < session->plan->input_count; ++index) {
-        const struct fmd_input_data *input = &session->inputs[index];
-        if (input->assigned == session->plan->inputs[index].segment_count) {
-            continue;
-        }
-        if (input->demand != SIZE_MAX && input->assigned <= input->demand) {
-            return index;
-        }
-        if (input->assigned < input->first_media) {
-            if (initialization == SIZE_MAX) {
-                initialization = index;
-            }
-            continue;
-        }
-        if (session->outstanding_media >= session->dispatch_window) {
-            continue;
-        }
-        long double prediction = projected(session, index);
-        int64_t consumed = session->has_timeline ? fmd_demand_clock(session, index) : 0;
-        size_t ordinal = input->assigned - input->first_media;
-        if (best == SIZE_MAX || prediction < best_projected ||
-            (prediction == best_projected && (consumed < best_consumed ||
-             (consumed == best_consumed && ordinal < best_ordinal)))) {
-            best = index;
-            best_projected = prediction;
-            best_consumed = consumed;
-            best_ordinal = ordinal;
-        }
-    }
-    return initialization == SIZE_MAX ? best : initialization;
-}
-
-static bool take_work(struct fmd_session *session, struct work_item *work)
-{
-    fmd_lock(&session->mutex);
-    while (session->remaining_to_assign != 0 && !atomic_load_explicit(&session->stopped, memory_order_relaxed)) {
-        size_t index = choose_input(session);
-        if (index == SIZE_MAX) {
-            fmd_wait(&session->changed, &session->mutex);
-            continue;
-        }
-        struct fmd_input_data *input = &session->inputs[index];
-        *work = (struct work_item){ .input = index, .ordinal = input->assigned++ };
-        --session->remaining_to_assign;
-        if (work->ordinal >= input->first_media) {
-            ++session->outstanding_media;
-        }
-        fmd_unlock(&session->mutex);
-        return true;
-    }
-    fmd_unlock(&session->mutex);
-    return false;
-}
-
-static void download_worker(void *opaque)
+void fmd_download_worker(void *opaque)
 {
     struct fmd_session *session = opaque;
-    struct work_item work;
-    while (take_work(session, &work)) {
-        const struct fmd_request *request = &session->plan->inputs[work.input].segments[work.ordinal].request;
-        struct transfer_sink sink = { .session = session,
-                                      .expected_length = request->has_range ? request->range_length : 0 };
-        struct fmd_receiver receiver = { .context = &sink, .write = append_body, .is_cancelled = stopped };
+    struct fmd_work work;
+    while (fmd_take_work(session, &work)) {
+        const struct fmd_input *input = &session->plan->inputs[work.input];
+        const struct fmd_segment *segment = &input->segments[work.ordinal];
+        struct fmd_request request = segment->request;
+        request.input_index = session->input_indices == NULL ? work.input : session->input_indices[work.input];
+        request.segment_index = segment->has_segment_id ? segment->segment_id : work.ordinal;
+        request.http_options = session->plan->http_options;
+        struct fmd_ready_segment *ready = &session->inputs[work.input].segments[work.ordinal];
+        bool can_stream = !segment->initialization && session->inputs[work.input].cenc.key == NULL &&
+            (ready->input_format == FMD_INPUT_MPEGTS ||
+            ready->input_format == FMD_INPUT_FMP4);
+        if (can_stream && !request.has_range) {
+            request.probe_range = true;
+        }
+        struct transfer_sink sink = {
+            .session = session, .input_index = work.input, .segment = ready, .can_stream = can_stream,
+            .expected_length = request.has_range && request.range_length != 0 ? request.range_length :
+                request.expected_length
+        };
+        if (session->plan->progress != NULL) {
+            sink.progress_updated_us = fmd_clock_us();
+        }
+        struct fmd_receiver receiver = { .context = &sink, .begin = begin_body, .write = append_body,
+                                         .is_cancelled = stopped, .reset = reset_sink };
         struct fmd_error error = {0};
-        const struct fmd_transport *transport = session->plan->transport;
-        enum fmd_status status = transport->fetch(transport->context, request, &receiver, &error);
+        struct fmd_header *owned = NULL;
+        enum fmd_status status = fmd_prepare_request(&request, &session->plan->http, &input->http, &owned) ?
+            fmd_fetch_segment(session, work.input, &request, &receiver, &error) :
+            fmd_fail(&error, FMD_OUT_OF_MEMORY, "Could not merge HTTP request metadata");
+        free(owned);
         if (sink.error != FMD_OK) {
             status = fmd_fail(&error, sink.error, "Could not receive segment body");
-        } else if (status == FMD_OK && (sink.buffer.length == 0 ||
-                   (request->has_range && sink.buffer.length != request->range_length))) {
+        } else if (status == FMD_OK && (sink.received == 0 ||
+                   (sink.expected_length != 0 && sink.received != sink.expected_length))) {
             status = fmd_fail(&error, FMD_HTTP_ERROR, "Segment body length does not match the request");
         }
         fmd_lock(&session->mutex);
-        if (!atomic_load_explicit(&session->stopped, memory_order_relaxed)) {
+        if (!fmd_session_cancelled(session)) {
             if (status == FMD_OK) {
-                struct fmd_ready_segment *segment = &session->inputs[work.input].segments[work.ordinal];
-                segment->head = sink.buffer.head;
-                segment->ready = true;
-                sink.buffer.head = NULL;
+                if (session->plan->progress != NULL) {
+                    update_transfer_progress(&sink, fmd_clock_us());
+                }
+                sink.body_length = sink.received;
+                publish(&sink, &sink.buffer);
+                sink.segment->body_length = sink.received;
+                sink.segment->ready = true;
+                struct fmd_input_data *state = &session->inputs[work.input];
+                share_initialization(state, sink.segment);
+                ++state->completed;
+                while (state->ready_prefix < input->segment_count && state->segments[state->ready_prefix].ready) {
+                    if (!input->segments[state->ready_prefix].initialization) {
+                        ++state->ready_media;
+                    }
+                    ++state->ready_prefix;
+                }
+                session->has_mux_media |= has_input_media(state);
                 ++session->completed;
+                session->finished_work[session->finished_count++] = work;
+                fmd_signal(&session->changed);
             } else {
                 session->failure = error;
                 session->failure.message[sizeof(session->failure.message) - 1] = '\0';
@@ -186,106 +372,77 @@ static void download_worker(void *opaque)
                 if (session->failure.message[0] == '\0') {
                     (void)fmd_fail(&session->failure, status, "Segment transport failed");
                 }
-                atomic_store_explicit(&session->stopped, true, memory_order_release);
+                fmd_stop_session_locked(session);
             }
         }
-        fmd_signal(&session->changed);
         fmd_unlock(&session->mutex);
-        fmd_release_blocks(sink.buffer.head);
+        fmd_release_payload(session, work.input, sink.buffer.head);
     }
 }
 
-enum fmd_status fmd_start_downloads(struct fmd_session *session, struct fmd_error *error)
-{
-    size_t slots = session->plan->parallelism == 0 ? 4 : session->plan->parallelism;
-    if (slots > session->work_count) {
-        slots = session->work_count;
-    }
-    session->dispatch_window = slots < 2 ? 2 : slots;
-    if (slots > SIZE_MAX / sizeof(*session->workers)) {
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Too many download workers");
-    }
-    session->workers = calloc(slots, sizeof(*session->workers));
-    if (session->workers == NULL) {
-        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate download workers");
-    }
-    session->download_call = (struct fmd_thread_call){ .run = download_worker, .context = session };
-    for (size_t index = 0; index < slots; ++index) {
-        if (!fmd_thread_start(&session->workers[index], &session->download_call)) {
-            return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not start download worker");
-        }
-        ++session->worker_count;
-    }
-    return FMD_OK;
-}
-
-enum fmd_status fmd_finish_downloads(struct fmd_session *session, enum fmd_status status,
-                                     struct fmd_error *error)
-{
-    fmd_lock(&session->mutex);
-    if (session->failure.code != FMD_OK) {
-        if (error != NULL) {
-            *error = session->failure;
-        }
-        status = session->failure.code;
-    } else if (status == FMD_OK && session->completed != session->work_count) {
-        status = fmd_fail(error, FMD_MEDIA_ERROR, "Demux ended before all segments were supplied");
-    }
-    atomic_store_explicit(&session->stopped, true, memory_order_release);
-    fmd_signal(&session->changed);
-    fmd_unlock(&session->mutex);
-
-    for (size_t index = 0; index < session->worker_count; ++index) {
-        fmd_thread_join(session->workers[index]);
-    }
-    session->worker_count = 0;
-    free(session->workers);
-    session->workers = NULL;
-    return status;
-}
-
-int fmd_take_segment(struct fmd_session *session, size_t input_index, size_t ordinal,
-                     bool wait, struct fmd_block **blocks)
+static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
+                bool wait, bool allow_partial, struct fmd_block **blocks, bool *complete, uint64_t *total_length)
 {
     struct fmd_input_data *input = &session->inputs[input_index];
+    const struct fmd_input *descriptor = &session->plan->inputs[input_index];
+    size_t demand = input->segments[ordinal].input_format == FMD_INPUT_WEBVTT ?
+        descriptor->segment_count - 1 : ordinal;
     fmd_lock(&session->mutex);
-    while (!atomic_load_explicit(&session->stopped, memory_order_relaxed)) {
+    while (!fmd_session_cancelled(session)) {
         struct fmd_ready_segment *segment = &input->segments[ordinal];
-        if (segment->ready) {
-            *blocks = segment->head;
-            segment->head = NULL;
-            segment->ready = false;
+        if (segment->ready || (allow_partial && segment->published.head != NULL)) {
+            *blocks = segment->published.head;
+            *complete = segment->ready;
+            if (total_length != NULL) {
+                *total_length = segment->body_length;
+            }
+            segment->published = (struct fmd_buffer){0};
             if (input->demand == ordinal) {
                 input->demand = SIZE_MAX;
+                ++input->demand_generation;
+                fmd_signal(&session->changed);
             }
             fmd_unlock(&session->mutex);
             return 1;
         }
-        if (input->demand != ordinal) {
-            input->demand = ordinal;
+        if (input->demand != demand) {
+            input->demand = demand;
+            ++input->demand_generation;
             fmd_signal(&session->changed);
         }
         if (!wait) {
             fmd_unlock(&session->mutex);
             return 0;
         }
-        fmd_poll_wait(&session->changed, &session->mutex);
-        fmd_unlock(&session->mutex);
-        if (fmd_cancelled(session->plan)) {
-            return -1;
-        }
-        fmd_lock(&session->mutex);
+        fmd_wait(&session->changed, &session->mutex);
     }
     fmd_unlock(&session->mutex);
     return -1;
 }
 
+int fmd_take_segment(struct fmd_session *session, size_t input_index, size_t ordinal,
+                     bool wait, struct fmd_block **blocks)
+{
+    bool complete;
+    return take(session, input_index, ordinal, wait, false, blocks, &complete, NULL);
+}
+
+int fmd_read_segment_blocks(struct fmd_session *session, size_t input, size_t ordinal,
+                             bool wait, struct fmd_block **blocks, bool *complete, uint64_t *total_length)
+{
+    return take(session, input, ordinal, wait, true, blocks, complete, total_length);
+}
+
 void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_t ordinal)
 {
     fmd_lock(&session->mutex);
-    const struct fmd_input_data *input = &session->inputs[input_index];
-    if (ordinal >= input->first_media) {
-        --session->outstanding_media;
+    struct fmd_input_data *input = &session->inputs[input_index];
+    const struct fmd_input *descriptor = &session->plan->inputs[input_index];
+    input->segments[ordinal].consumed = true;
+    while (input->consumed_prefix < descriptor->segment_count && input->segments[input->consumed_prefix].consumed) {
+        if (!descriptor->segments[input->consumed_prefix++].initialization) {
+            --session->outstanding_media;
+        }
     }
     fmd_signal(&session->changed);
     fmd_unlock(&session->mutex);

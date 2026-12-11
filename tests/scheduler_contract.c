@@ -1,18 +1,28 @@
 #include "fmd_internal.h"
+#include "test_ffmpeg.h"
 
 #include <string.h>
 
 struct scheduler_fixture {
     struct fmd_session session;
     struct fmd_input_data inputs[2];
-    struct fmd_ready_segment ready[2][4];
+    struct fmd_ready_segment ready[2][8];
     struct fmd_plan plan;
     struct fmd_transport transport;
-    char requests[7];
+    char requests[12];
     size_t count;
     bool hold_long_request;
     bool long_started;
     char projected_choice;
+    bool hold_startup_payload;
+    bool startup_polled;
+    bool release_startup_payload;
+    bool hold_progress_payload;
+    bool observed_partial_progress;
+    struct fmd_input_progress progress_inputs[2];
+    atomic_size_t runtime_parallelism;
+    fmd_runtime_notification notify;
+    void *session_context;
 };
 
 static enum fmd_status fetch_marker(void *opaque, const struct fmd_request *request,
@@ -28,6 +38,7 @@ static enum fmd_status fetch_marker(void *opaque, const struct fmd_request *requ
         return fmd_fail(error, FMD_HTTP_ERROR, "Unexpected additional request");
     }
     fixture->requests[fixture->count++] = marker;
+    fmd_signal(&session->changed);
     if (fixture->hold_long_request) {
         if (marker == 'L') {
             fixture->long_started = true;
@@ -45,6 +56,47 @@ static enum fmd_status fetch_marker(void *opaque, const struct fmd_request *requ
         }
     }
     fmd_unlock(&session->mutex);
+    if (fixture->hold_startup_payload && marker == 'a') {
+        fmd_lock(&session->mutex);
+        while (!fixture->startup_polled && !receiver->is_cancelled(receiver->context)) {
+            fmd_wait(&session->changed, &session->mutex);
+        }
+        fmd_unlock(&session->mutex);
+        if (receiver->is_cancelled(receiver->context)) {
+            return FMD_CANCELLED;
+        }
+        const struct fmd_response response = {
+            .effective_url = request->url, .etag = "\"fixture\"", .http_status = 206,
+            .has_range = true, .has_resource_length = true, .resource_length = 1, .identity_encoding = true
+        };
+        enum fmd_status status = receiver->begin(receiver->context, &response);
+        if (status != FMD_OK) {
+            return status;
+        }
+        fmd_lock(&session->mutex);
+        while (!fixture->release_startup_payload && !receiver->is_cancelled(receiver->context)) {
+            fmd_wait(&session->changed, &session->mutex);
+        }
+        fmd_unlock(&session->mutex);
+    }
+    if (fixture->hold_progress_payload && marker == 'a') {
+        uint64_t start = fmd_clock_us();
+        fmd_lock(&session->mutex);
+        while (fmd_clock_us() - start < 260000 && !receiver->is_cancelled(receiver->context)) {
+            fmd_wait_ms(&session->changed, &session->mutex, 260);
+        }
+        fmd_unlock(&session->mutex);
+        enum fmd_status status = receiver->write(receiver->context, &marker, sizeof(marker));
+        if (status != FMD_OK) {
+            return status;
+        }
+        fmd_lock(&session->mutex);
+        while (!fixture->observed_partial_progress && !receiver->is_cancelled(receiver->context)) {
+            fmd_wait(&session->changed, &session->mutex);
+        }
+        fmd_unlock(&session->mutex);
+        return FMD_OK;
+    }
     return receiver->write(receiver->context, &marker, sizeof(marker));
 }
 
@@ -60,17 +112,15 @@ static bool initialize(struct scheduler_fixture *fixture, const struct fmd_input
     session->inputs = fixture->inputs;
     session->has_timeline = true;
     atomic_init(&session->stopped, false);
+    atomic_init(&session->bandwidth, 0);
+    atomic_init(&fixture->runtime_parallelism, 1);
 
     for (size_t input = 0; input < fixture->plan.input_count; ++input) {
         fixture->inputs[input].segments = fixture->ready[input];
         fixture->inputs[input].demand = SIZE_MAX;
-        fixture->inputs[input].first_media = inputs[input].segments[0].initialization ? 1 : 0;
-        atomic_init(&fixture->inputs[input].mux_end_us, 0);
-        int64_t end_us = 0;
-        for (size_t ordinal = 0; ordinal < inputs[input].segment_count; ++ordinal) {
-            end_us += inputs[input].segments[ordinal].duration_us;
-            fixture->ready[input][ordinal].end_us = end_us;
-        }
+        fixture->inputs[input].av = true;
+        atomic_init(&fixture->inputs[input].retained_bytes, 0);
+        fmd_prepare_input_timing(&fixture->inputs[input], &inputs[input], &session->has_timeline);
         session->work_count += inputs[input].segment_count;
     }
     session->remaining_to_assign = session->work_count;
@@ -112,7 +162,7 @@ static bool finish(struct scheduler_fixture *fixture, enum fmd_status status, st
     fmd_sync_destroy(&fixture->session.mutex, &fixture->session.changed);
     for (size_t input = 0; input < fixture->plan.input_count; ++input) {
         for (size_t ordinal = 0; ordinal < fixture->plan.inputs[input].segment_count; ++ordinal) {
-            fmd_release_blocks(fixture->ready[input][ordinal].head);
+            fmd_release_blocks(fixture->ready[input][ordinal].published.head);
         }
     }
     if (status != FMD_OK) {
@@ -121,7 +171,7 @@ static bool finish(struct scheduler_fixture *fixture, enum fmd_status status, st
     return status == FMD_OK;
 }
 
-static bool demand_precedes_initialization_and_window(void)
+static bool demand_precedes_initialization_and_window(bool subtitles)
 {
     const struct fmd_segment first[] = {
         {.request = {.url = "http://fixture/A"}, .initialization = true},
@@ -129,12 +179,13 @@ static bool demand_precedes_initialization_and_window(void)
     };
     const struct fmd_segment second[] = {
         {.request = {.url = "http://fixture/B"}, .initialization = true},
-        {.request = {.url = "http://fixture/1"}, .duration_us = 5000},
-        {.request = {.url = "http://fixture/2"}, .duration_us = 5000},
-        {.request = {.url = "http://fixture/3"}, .duration_us = 5000}
+        {.request = {.url = "http://fixture/1"}, .duration_us = 5000, .segment_id = 40, .has_segment_id = true},
+        {.request = {.url = "http://fixture/2"}, .duration_us = 5000, .segment_id = 10, .has_segment_id = true},
+        {.request = {.url = "http://fixture/3"}, .duration_us = 5000, .segment_id = 20, .has_segment_id = true}
     };
     const struct fmd_input inputs[] = {
-        {.segments = first, .segment_count = 2}, {.segments = second, .segment_count = 4}
+        {.segments = first, .segment_count = 2},
+        {.segments = second, .segment_count = 4, .format = subtitles ? FMD_INPUT_WEBVTT : FMD_INPUT_AUTO}
     };
     struct scheduler_fixture fixture = {0};
     if (!initialize(&fixture, inputs, 1)) {
@@ -145,7 +196,9 @@ static bool demand_precedes_initialization_and_window(void)
     struct fmd_error error = {0};
     struct fmd_block *unexpected = NULL;
     enum fmd_status status;
-    if (fmd_take_segment(session, 1, 3, false, &unexpected) != 0 || unexpected != NULL) {
+    size_t requested = subtitles ? 1 : 3;
+    if (fmd_take_segment(session, 1, requested, false, &unexpected) != 0 || unexpected != NULL ||
+        session->inputs[1].demand != 3) {
         fmd_release_blocks(unexpected);
         status = fmd_fail(&error, FMD_MEDIA_ERROR, "Far request should wait before the worker starts");
     } else {
@@ -175,18 +228,19 @@ static bool demand_precedes_initialization_and_window(void)
     return true;
 }
 
-static bool balance_counts_assigned_media(void)
+static bool balance_counts_assigned_media(bool overlap)
 {
     const struct fmd_segment first[] = {
-        {.request = {.url = "http://fixture/L"}, .duration_us = 10000},
-        {.request = {.url = "http://fixture/l"}, .duration_us = 10000}
+        {.request = {.url = "http://fixture/L"}, .start_ticks = 2, .duration_ticks = 10},
+        {.request = {.url = "http://fixture/l"}, .start_ticks = overlap ? 6 : 12, .duration_ticks = 10}
     };
     const struct fmd_segment second[] = {
-        {.request = {.url = "http://fixture/S"}, .duration_us = 4000},
-        {.request = {.url = "http://fixture/s"}, .duration_us = 4000}
+        {.request = {.url = "http://fixture/S"}, .duration_ticks = 4},
+        {.request = {.url = "http://fixture/s"}, .start_ticks = 4, .duration_ticks = 4}
     };
     const struct fmd_input inputs[] = {
-        {.segments = first, .segment_count = 2}, {.segments = second, .segment_count = 2}
+        {.segments = first, .segment_count = 2, .timescale = 1000, .presentation_time_offset = 2},
+        {.segments = second, .segment_count = 2, .timescale = 1000}
     };
     struct scheduler_fixture fixture = {.hold_long_request = true};
     if (!initialize(&fixture, inputs, 2)) {
@@ -204,10 +258,393 @@ static bool balance_counts_assigned_media(void)
     if (!finish(&fixture, status, &error)) {
         return false;
     }
-    // S consumed a slot while L was still in fetch. The next assignment must compare 4 ms and 10 ms.
-    if (fixture.projected_choice != 's') {
-        fprintf(stderr, "Projected balance chose '%c' while the longer first request was still active\n",
-                fixture.projected_choice);
+    // S consumed a slot while L was still in fetch. A valid timeline compares
+    // assigned endpoints (4 ms and 10 ms). An overlap falls back to actual completions (1 and 0).
+    char expected = overlap ? 'l' : 's';
+    if (fixture.projected_choice != expected) {
+        fprintf(stderr, "Timeline %s overlap chose '%c' instead of '%c'\n",
+                overlap ? "with" : "without", fixture.projected_choice, expected);
+        return false;
+    }
+    return true;
+}
+
+static bool fallback_counts_completions(void)
+{
+    const struct fmd_segment first[] = {
+        {.request = {.url = "http://fixture/L"}},
+        {.request = {.url = "http://fixture/l"}}
+    };
+    const struct fmd_segment second[] = {
+        {.request = {.url = "http://fixture/S"}}, {.request = {.url = "http://fixture/s"}},
+        {.request = {.url = "http://fixture/2"}}, {.request = {.url = "http://fixture/3"}},
+        {.request = {.url = "http://fixture/4"}}, {.request = {.url = "http://fixture/5"}},
+        {.request = {.url = "http://fixture/6"}}, {.request = {.url = "http://fixture/7"}}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = first, .segment_count = 2}, {.segments = second, .segment_count = 8}
+    };
+    struct scheduler_fixture fixture = {.hold_long_request = true};
+    if (!initialize(&fixture, inputs, 2)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK && (!consume_marker(session, 1, 0, 'S') ||
+        !consume_marker(session, 0, 0, 'L') || !consume_marker(session, 0, 1, 'l') ||
+        !consume_marker(session, 1, 1, 's'))) {
+        status = FMD_MEDIA_ERROR;
+    }
+    for (size_t i = 2; i < 8 && status == FMD_OK; ++i) {
+        if (!consume_marker(session, 1, i, (char)('0' + i))) {
+            status = FMD_MEDIA_ERROR;
+        }
+    }
+    if (!finish(&fixture, status, &error) || fixture.projected_choice != 'l') {
+        fprintf(stderr, "Completed-work fallback chose '%c' instead of 'l'\n", fixture.projected_choice);
+        return false;
+    }
+    return true;
+}
+
+static bool tie_breaks_demand_by_playlist_order(void)
+{
+    const struct fmd_segment first[] = {
+        {.request = {.url = "http://fixture/a"}}, {.request = {.url = "http://fixture/b"}},
+        {.request = {.url = "http://fixture/c"}}
+    };
+    const struct fmd_segment second[] = {
+        {.request = {.url = "http://fixture/d"}}, {.request = {.url = "http://fixture/e"}}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = first, .segment_count = 3}, {.segments = second, .segment_count = 2}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, 1)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    session->has_timeline = false;
+    session->inputs[0].assigned = 2;
+    session->inputs[0].completed = 2;
+    session->completed = 2;
+    session->remaining_to_assign -= 2;
+    session->outstanding_media = 2;
+    struct fmd_block *unused = NULL;
+    struct fmd_error error = {0};
+    enum fmd_status status = FMD_MEDIA_ERROR;
+    if (fmd_take_segment(session, 0, 2, false, &unused) == 0 &&
+        fmd_take_segment(session, 1, 1, false, &unused) == 0) {
+        status = fmd_start_downloads(session, &error);
+    }
+    if (status == FMD_OK) {
+        fmd_lock(&session->mutex);
+        while (fixture.count < 3 && !fmd_session_cancelled(session)) {
+            fmd_wait(&session->changed, &session->mutex);
+        }
+        fmd_unlock(&session->mutex);
+        if (!consume_marker(session, 1, 0, 'd') || !consume_marker(session, 1, 1, 'e') ||
+            !read_marker(session, 0, 2, 'c')) {
+            status = FMD_MEDIA_ERROR;
+        }
+    }
+    if (!finish(&fixture, status, &error) || strcmp(fixture.requests, "dec") != 0) {
+        fprintf(stderr, "Concurrent demands selected '%s' instead of 'dec'\n", fixture.requests);
+        return false;
+    }
+    return true;
+}
+
+// Match fmd_runtime_fn.
+// cppcheck-suppress constParameterCallback
+static struct fmd_runtime_settings runtime_snapshot(void *opaque)
+{
+    const struct scheduler_fixture *fixture = opaque;
+    size_t slots = atomic_load_explicit(&fixture->runtime_parallelism, memory_order_relaxed);
+    return (struct fmd_runtime_settings){
+        .generation = slots, .parallelism = slots, .override_bandwidth = true, .bandwidth_bytes_per_second = 1024
+    };
+}
+
+static enum fmd_status watch_runtime(void *context, fmd_runtime_notification notify, void *session)
+{
+    struct scheduler_fixture *fixture = context;
+    fixture->notify = notify;
+    fixture->session_context = session;
+    return FMD_OK;
+}
+
+static void unwatch_runtime(void *context, void *session)
+{
+    (void)session;
+    struct scheduler_fixture *fixture = context;
+    fixture->notify = NULL;
+}
+
+static bool uses_runtime_overrides(bool override_parallelism)
+{
+    const struct fmd_segment first[] = {
+        {.request = {.url = "http://fixture/L"}}, {.request = {.url = "http://fixture/l"}}
+    };
+    const struct fmd_segment second[] = {
+        {.request = {.url = "http://fixture/S"}}, {.request = {.url = "http://fixture/s"}}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = first, .segment_count = 2}, {.segments = second, .segment_count = 2}
+    };
+    struct scheduler_fixture fixture = {.hold_long_request = true};
+    if (!initialize(&fixture, inputs, 1)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    session->has_timeline = false;
+    fixture.plan.runtime_settings = runtime_snapshot;
+    fixture.plan.runtime_context = &fixture;
+    fixture.plan.watch_runtime = watch_runtime;
+    fixture.plan.unwatch_runtime = unwatch_runtime;
+    const struct fmd_runtime_settings override = {
+        .parallelism = override_parallelism ? 2 : 0, .override_bandwidth = !override_parallelism
+    };
+    fixture.plan.runtime_override = &override;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK) {
+        fmd_lock(&session->mutex);
+        while (!fixture.long_started && !fmd_session_cancelled(session)) {
+            fmd_wait(&session->changed, &session->mutex);
+        }
+        uint64_t cap = atomic_load_explicit(&session->bandwidth, memory_order_relaxed);
+        if (!override_parallelism) {
+            atomic_store_explicit(&fixture.runtime_parallelism, 2, memory_order_relaxed);
+        }
+        fmd_unlock(&session->mutex);
+        if (!override_parallelism) {
+            fixture.notify(fixture.session_context);
+        }
+        if (cap != (override_parallelism ? 1024u : 0u)) {
+            status = fmd_fail(&error, FMD_RUNTIME_ERROR, "Incorrect runtime bandwidth precedence");
+        } else if (!consume_marker(session, 1, 0, 'S') || !consume_marker(session, 0, 0, 'L') ||
+            !consume_marker(session, 0, 1, 'l') || !consume_marker(session, 1, 1, 's')) {
+            status = FMD_MEDIA_ERROR;
+        }
+    }
+    return finish(&fixture, status, &error) && fixture.notify == NULL;
+}
+
+static bool uses_absolute_timeline(void)
+{
+    const struct fmd_segment first = {.request = {.url = "http://fixture/L"}, .start_ticks = 10000, .duration_ticks = 10};
+    const struct fmd_segment second = {.request = {.url = "http://fixture/S"}, .duration_ticks = 10};
+    const struct fmd_input inputs[] = {
+        {.segments = &first, .segment_count = 1, .timescale = 1000},
+        {.segments = &second, .segment_count = 1, .timescale = 1000}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, 1)) {
+        return false;
+    }
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(&fixture.session, &error);
+    if (status == FMD_OK) {
+        fmd_lock(&fixture.session.mutex);
+        while (fixture.count == 0 && !fmd_session_cancelled(&fixture.session)) {
+            fmd_wait(&fixture.session.changed, &fixture.session.mutex);
+        }
+        bool first_eligible = fixture.requests[0] == 'S';
+        fmd_unlock(&fixture.session.mutex);
+        if (!first_eligible || !consume_marker(&fixture.session, 1, 0, 'S') ||
+            !consume_marker(&fixture.session, 0, 0, 'L')) {
+            status = FMD_MEDIA_ERROR;
+        }
+    }
+    return finish(&fixture, status, &error);
+}
+
+static bool startup_cancel(void *context)
+{
+    struct scheduler_fixture *fixture = context;
+    struct fmd_session *session = &fixture->session;
+    fmd_lock(&session->mutex);
+    fixture->startup_polled = true;
+    fmd_signal(&session->changed);
+    fmd_unlock(&session->mutex);
+    return false;
+}
+
+static bool waits_for_first_media_headers(void)
+{
+    const struct fmd_segment first[] = {
+        {.request = {.url = "http://fixture/A"}, .initialization = true},
+        {.request = {.url = "http://fixture/a"}, .duration_us = 10000}
+    };
+    const struct fmd_segment second[] = {
+        {.request = {.url = "http://fixture/B"}, .initialization = true},
+        {.request = {.url = "http://fixture/b"}, .duration_us = 10000}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = first, .segment_count = 2, .format = FMD_INPUT_FMP4},
+        {.segments = second, .segment_count = 2, .format = FMD_INPUT_FMP4}
+    };
+    struct scheduler_fixture fixture = {.hold_startup_payload = true};
+    if (!initialize(&fixture, inputs, 1)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    const struct fmd_retry_policy no_reconnect = {0};
+    fixture.plan.retry_policy = &no_reconnect;
+    fixture.plan.is_cancelled = startup_cancel;
+    fixture.plan.cancel_context = &fixture;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK) {
+        status = fmd_wait_for_mux_media(session, &error);
+    }
+    if (status == FMD_OK) {
+        fmd_lock(&session->mutex);
+        bool expected = fixture.startup_polled && strcmp(fixture.requests, "ABa") == 0 && !fixture.ready[0][1].ready;
+        fixture.release_startup_payload = true;
+        fmd_signal(&session->changed);
+        fmd_unlock(&session->mutex);
+        if (!expected || !consume_marker(session, 0, 0, 'A') || !consume_marker(session, 0, 1, 'a') ||
+            !consume_marker(session, 1, 0, 'B') || !consume_marker(session, 1, 1, 'b')) {
+            status = fmd_fail(&error, FMD_MEDIA_ERROR, "Mux startup must wait for media headers and permit an open body");
+        }
+    }
+    return finish(&fixture, status, &error);
+}
+
+static void observe_partial_progress(void *opaque, const struct fmd_progress *progress)
+{
+    struct scheduler_fixture *fixture = opaque;
+    if (progress->stage == FMD_DOWNLOADING && progress->input_index == SIZE_MAX &&
+        progress->bytes_downloaded == 1 && progress->completed_segments == 0 &&
+        progress->has_total_bytes && progress->total_bytes == 2 && progress->has_percent && progress->percent == 50.0 &&
+        progress->has_average_speed && progress->average_bytes_per_second > 0.0 &&
+        progress->has_instant_speed && progress->instant_bytes_per_second > 0.0) {
+        fmd_lock(&fixture->session.mutex);
+        fixture->observed_partial_progress = true;
+        fmd_signal(&fixture->session.changed);
+        fmd_unlock(&fixture->session.mutex);
+    }
+}
+
+static bool reports_progress_before_transfer_completes(void)
+{
+    const struct fmd_segment first = {.request = {.url = "http://fixture/a", .expected_length = 1}};
+    const struct fmd_segment second = {.request = {.url = "http://fixture/b", .expected_length = 1}};
+    const struct fmd_input inputs[] = {
+        {.segments = &first, .segment_count = 1}, {.segments = &second, .segment_count = 1}
+    };
+    struct scheduler_fixture fixture = {.hold_progress_payload = true};
+    if (!initialize(&fixture, inputs, 1)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    fixture.plan.progress = observe_partial_progress;
+    fixture.plan.progress_context = &fixture;
+    session->progress_inputs = fixture.progress_inputs;
+    session->progress_expected_bytes = 2;
+    session->progress_started_us = fmd_clock_us();
+    session->progress_reported_us = session->progress_started_us;
+    struct fmd_error error = {0};
+    fmd_report_stage(session, FMD_STARTING);
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK && (!consume_marker(session, 0, 0, 'a') || !consume_marker(session, 1, 0, 'b'))) {
+        status = fmd_fail(&error, FMD_MEDIA_ERROR, "Could not read the progress test segments");
+    }
+    return finish(&fixture, status, &error) && fixture.observed_partial_progress;
+}
+
+struct startup_events {
+    atomic_size_t snapshot_reads;
+    bool conflict_after_preflight;
+    bool watched;
+    bool reported;
+    bool fetched;
+};
+
+static struct fmd_runtime_settings startup_snapshot(void *opaque)
+{
+    struct startup_events *events = opaque;
+    size_t reads = atomic_fetch_add_explicit(&events->snapshot_reads, 1, memory_order_relaxed) + 1;
+    if (events->conflict_after_preflight) {
+        return (struct fmd_runtime_settings){.generation = 1, .parallelism = reads};
+    }
+    return (struct fmd_runtime_settings){.bandwidth_bytes_per_second = 1024};
+}
+
+static enum fmd_status observe_subscription(void *opaque, fmd_runtime_notification notify, void *session)
+{
+    (void)notify;
+    (void)session;
+    struct startup_events *events = opaque;
+    events->watched = true;
+    return FMD_OK;
+}
+
+static void ignore_unsubscribe(void *opaque, void *session)
+{
+    (void)opaque;
+    (void)session;
+}
+
+static void observe_startup(void *opaque, const struct fmd_progress *progress)
+{
+    (void)progress;
+    struct startup_events *events = opaque;
+    events->reported = true;
+}
+
+static enum fmd_status observe_fetch(void *opaque, const struct fmd_request *request,
+                                    const struct fmd_receiver *receiver, struct fmd_error *error)
+{
+    (void)request;
+    (void)receiver;
+    struct startup_events *events = opaque;
+    events->fetched = true;
+    return fmd_fail(error, FMD_HTTP_ERROR, "Invalid settings should fail before fetching");
+}
+
+static bool validates_runtime_before_startup(void)
+{
+    struct startup_events events = {0};
+    atomic_init(&events.snapshot_reads, 0);
+    const struct fmd_transport transport = {.context = &events, .fetch = observe_fetch};
+    const struct fmd_runtime_settings invalid_override = {.bandwidth_bytes_per_second = 1024};
+    const struct fmd_segment segment = {.request = {.url = "http://fixture/a"}};
+    const struct fmd_input input = {.segments = &segment, .segment_count = 1};
+    const struct fmd_track track = {.type = FMD_VIDEO};
+    const struct fmd_retry_policy retry = {0};
+    struct fmd_plan plan = {
+        .inputs = &input, .input_count = 1, .tracks = &track, .track_count = 1, .transport = &transport,
+        .output_path = "runtime-rejected.mkv", .retry_policy = &retry, .runtime_override = &invalid_override,
+        .runtime_settings = startup_snapshot, .runtime_context = &events,
+        .watch_runtime = observe_subscription, .unwatch_runtime = ignore_unsubscribe,
+        .progress = observe_startup, .progress_context = &events
+    };
+    struct fmd_error error = {0};
+    if (fmd_validate_plan(&plan, &error) != FMD_RUNTIME_ERROR || error.code != FMD_RUNTIME_ERROR ||
+        fmd_run(&plan, NULL, &error) != FMD_RUNTIME_ERROR ||
+        atomic_load_explicit(&events.snapshot_reads, memory_order_relaxed) != 0) {
+        fputs("Invalid explicit runtime override passed preflight\n", stderr);
+        return false;
+    }
+    plan.runtime_override = NULL;
+    if (fmd_validate_plan(&plan, &error) != FMD_OK ||
+        atomic_load_explicit(&events.snapshot_reads, memory_order_relaxed) != 0 ||
+        fmd_run(&plan, NULL, &error) != FMD_RUNTIME_ERROR || error.code != FMD_RUNTIME_ERROR ||
+        atomic_load_explicit(&events.snapshot_reads, memory_order_relaxed) != 1 ||
+        events.watched || events.reported || events.fetched) {
+        fputs("Invalid initial live settings passed preflight\n", stderr);
+        return false;
+    }
+    atomic_store_explicit(&events.snapshot_reads, 0, memory_order_relaxed);
+    events.conflict_after_preflight = true;
+    if (fmd_run(&plan, NULL, &error) != FMD_RUNTIME_ERROR || error.code != FMD_RUNTIME_ERROR ||
+        atomic_load_explicit(&events.snapshot_reads, memory_order_relaxed) != 2 ||
+        !events.watched || !events.reported || events.fetched) {
+        fputs("A live conflict was not compared to the preflight generation\n", stderr);
         return false;
     }
     return true;
@@ -215,7 +652,21 @@ static bool balance_counts_assigned_media(void)
 
 int main(void)
 {
-    bool demand = demand_precedes_initialization_and_window();
-    bool balance = balance_counts_assigned_media();
-    return demand && balance ? 0 : 1;
+    if (!fmd_test_load_ffmpeg()) {
+        return 1;
+    }
+    bool demand = demand_precedes_initialization_and_window(false);
+    bool subtitle_tail = demand_precedes_initialization_and_window(true);
+    bool balance = balance_counts_assigned_media(false);
+    bool overlap = balance_counts_assigned_media(true);
+    bool fallback = fallback_counts_completions();
+    bool concurrent_demands = tie_breaks_demand_by_playlist_order();
+    bool live = uses_runtime_overrides(false);
+    bool explicit_slots = uses_runtime_overrides(true);
+    bool timeline = uses_absolute_timeline();
+    bool startup = waits_for_first_media_headers();
+    bool progress = reports_progress_before_transfer_completes();
+    bool runtime_validation = validates_runtime_before_startup();
+    return demand && subtitle_tail && balance && overlap && fallback && concurrent_demands && live && explicit_slots && timeline &&
+        startup && progress && runtime_validation ? 0 : 1;
 }

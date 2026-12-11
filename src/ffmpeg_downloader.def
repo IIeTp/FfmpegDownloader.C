@@ -1,0 +1,12 @@
+EXPORTS
+    fmd_load_ffmpeg
+    fmd_mux_option_name
+    fmd_validate_plan
+    fmd_run
+    fmd_result_release
+    fmd_preset_parse
+    fmd_preset_get_info
+    fmd_preset_release
+    fmd_preset_apply
+    fmd_preset_plan_get
+    fmd_preset_plan_release

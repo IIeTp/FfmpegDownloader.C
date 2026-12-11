@@ -2,6 +2,7 @@
 #define FMD_PLATFORM_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -25,11 +26,17 @@ struct fmd_thread_call {
 
 bool fmd_sync_init(fmd_mutex *mutex, fmd_condition *condition);
 void fmd_sync_destroy(fmd_mutex *mutex, fmd_condition *condition);
+bool fmd_condition_init(fmd_condition *condition);
+void fmd_condition_destroy(fmd_condition *condition);
 void fmd_lock(fmd_mutex *mutex);
 void fmd_unlock(fmd_mutex *mutex);
 void fmd_signal(fmd_condition *condition);
+void fmd_notify_one(fmd_condition *condition);
 void fmd_wait(fmd_condition *condition, fmd_mutex *mutex);
 void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex);
+void fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds);
+uint64_t fmd_clock_us(void);
+bool fmd_ipv6_address(const char *text);
 bool fmd_thread_start(fmd_thread *thread, struct fmd_thread_call *call);
 void fmd_thread_join(fmd_thread thread);
 

@@ -1,5 +1,6 @@
-#include "ffmpeg_downloader.h"
+#include "ffmpeg_downloader_manifest.h"
 #include "curl_transport.h"
+#include "test_ffmpeg.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -45,15 +46,19 @@ static void usage(FILE *output)
 {
     fputs("Usage: ffmpeg-downloader OUTPUT.mkv --input URL [--segment URL] [--input URL ...]\n"
           "                         [--video INPUT] [--audio INPUT] [--parallel N]\n"
-          "       ffmpeg-downloader OUTPUT.mkv --hls URL [--variant N] [--audio-rendition N]\n"
-          "       ffmpeg-downloader OUTPUT.mkv --dash URL [--video-id ID] [--audio-id ID]\n"
-          "       Manifest options: [--audio-only | --video-only] [--parallel N]\n"
-          "Input indices start at zero. Repeat a track option to select several inputs.\n",
+          "       ffmpeg-downloader OUTPUT.mkv --hls URL [--variant N] [--audio-rendition N] [--subtitle-rendition N]\n"
+          "       ffmpeg-downloader OUTPUT.mkv --dash URL [--video-id ID] [--audio-id ID] [--subtitle-id ID]\n"
+          "       Manifest options: [--audio-only | --video-only] [--subtitle-codec NAME|copy] [--parallel N]\n"
+          "       Output options: [--container matroska|webm|mp4|mov] [--mux-option NAME=VALUE ...]\n"
+          "Indices start at zero. Repeat audio or subtitle options to select several tracks.\n",
           output);
 }
 
 static int run_cli(int argc, char **argv)
 {
+    if (!fmd_test_load_ffmpeg()) {
+        return 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         usage(stdout);
         return 0;
@@ -66,8 +71,14 @@ static int run_cli(int argc, char **argv)
     struct fmd_input *inputs = calloc(count, sizeof(*inputs));
     struct fmd_track *tracks = calloc(count, sizeof(*tracks));
     struct fmd_segment *segments = calloc(count, sizeof(*segments));
+    size_t *hls_audio = calloc(count, sizeof(*hls_audio));
+    size_t *hls_subtitles = calloc(count, sizeof(*hls_subtitles));
+    const char **dash_audio = calloc(count, sizeof(*dash_audio));
+    const char **dash_subtitles = calloc(count, sizeof(*dash_subtitles));
+    struct fmd_header *mux_options = calloc(count, sizeof(*mux_options));
     int result = 1;
-    if (inputs == NULL || tracks == NULL || segments == NULL) {
+    if (inputs == NULL || tracks == NULL || segments == NULL || hls_audio == NULL || hls_subtitles == NULL ||
+        dash_audio == NULL || dash_subtitles == NULL || mux_options == NULL) {
         fputs("Could not allocate command-line options\n", stderr);
         goto cleanup;
     }
@@ -76,9 +87,14 @@ static int run_cli(int argc, char **argv)
         .output_path = argv[1],
         .inputs = inputs,
         .tracks = tracks,
+        .mux_options = mux_options,
         .is_cancelled = is_cancelled
     };
-    struct fmd_manifest_options manifest = { .output_path = argv[1], .is_cancelled = is_cancelled };
+    struct fmd_manifest_options manifest = {
+        .output_path = argv[1], .is_cancelled = is_cancelled,
+        .hls_audio_renditions = hls_audio, .hls_subtitle_renditions = hls_subtitles,
+        .dash_audio_ids = dash_audio, .dash_subtitle_ids = dash_subtitles
+    };
     size_t segment_count = 0;
     bool hls_selection = false;
     bool dash_selection = false;
@@ -95,7 +111,7 @@ static int run_cli(int argc, char **argv)
         if (i == argc) {
             goto invalid;
         }
-        const char *value = argv[i++];
+        char *value = argv[i++];
         if (strcmp(option, "--input") == 0) {
             inputs[plan.input_count++] = (struct fmd_input){ .segments = &segments[segment_count], .segment_count = 1 };
             segments[segment_count++].request.url = value;
@@ -110,7 +126,6 @@ static int run_cli(int argc, char **argv)
             tracks[plan.track_count++] = (struct fmd_track){
                 .input_index = index,
                 .type = strcmp(option, "--video") == 0 ? FMD_VIDEO : FMD_AUDIO,
-                .stream_index = -1
             };
         } else if (strcmp(option, "--hls") == 0 || strcmp(option, "--dash") == 0) {
             if (manifest.url != NULL) {
@@ -125,15 +140,36 @@ static int run_cli(int argc, char **argv)
             }
         } else if (strcmp(option, "--audio-rendition") == 0) {
             hls_selection = true;
-            if (!parse_size(value, &manifest.hls_audio_rendition)) {
+            if (!parse_size(value, &hls_audio[manifest.hls_audio_count])) {
                 goto invalid;
             }
+            ++manifest.hls_audio_count;
+        } else if (strcmp(option, "--subtitle-rendition") == 0) {
+            hls_selection = true;
+            if (!parse_size(value, &hls_subtitles[manifest.hls_subtitle_count])) {
+                goto invalid;
+            }
+            ++manifest.hls_subtitle_count;
         } else if (strcmp(option, "--video-id") == 0) {
             manifest.dash_video_id = value;
             dash_selection = true;
         } else if (strcmp(option, "--audio-id") == 0) {
-            manifest.dash_audio_id = value;
+            dash_audio[manifest.dash_audio_count++] = value;
             dash_selection = true;
+        } else if (strcmp(option, "--subtitle-id") == 0) {
+            dash_subtitles[manifest.dash_subtitle_count++] = value;
+            dash_selection = true;
+        } else if (strcmp(option, "--subtitle-codec") == 0) {
+            manifest.subtitle_codec = value;
+        } else if (strcmp(option, "--container") == 0) {
+            plan.container = value;
+        } else if (strcmp(option, "--mux-option") == 0) {
+            char *separator = strchr(value, '=');
+            if (separator == NULL || separator == value) {
+                goto invalid;
+            }
+            *separator = '\0';
+            mux_options[plan.mux_option_count++] = (struct fmd_header){.name = value, .value = separator + 1};
         } else if (strcmp(option, "--parallel") != 0 || !parse_size(value, &plan.parallelism)) {
             goto invalid;
         }
@@ -145,7 +181,7 @@ static int run_cli(int argc, char **argv)
             goto invalid;
         }
     } else if (plan.input_count == 0 || plan.track_count == 0 || manifest.select_audio || manifest.select_video ||
-               hls_selection || dash_selection) {
+               hls_selection || dash_selection || manifest.subtitle_codec != NULL) {
         goto invalid;
     }
 
@@ -156,10 +192,13 @@ static int run_cli(int argc, char **argv)
     if (status == FMD_OK) {
         if (manifest.url == NULL) {
             plan.transport = &transport;
-            status = fmd_run(&plan, &error);
+            status = fmd_run(&plan, NULL, &error);
         } else {
             manifest.transport = &transport;
             manifest.parallelism = plan.parallelism;
+            manifest.container = plan.container;
+            manifest.mux_options = plan.mux_options;
+            manifest.mux_option_count = plan.mux_option_count;
             status = fmd_run_manifest(&manifest, &error);
         }
         fmd_curl_close(&transport);
@@ -176,6 +215,11 @@ invalid:
     result = 2;
 
 cleanup:
+    free(mux_options);
+    free(dash_subtitles);
+    free(dash_audio);
+    free(hls_subtitles);
+    free(hls_audio);
     free(segments);
     free(tracks);
     free(inputs);

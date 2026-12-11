@@ -2,6 +2,7 @@
 #define FMD_MANIFEST_H
 
 #include "fmd_internal.h"
+#include "ffmpeg_downloader_manifest.h"
 
 struct fmd_manifest {
     struct fmd_input *inputs;
@@ -18,10 +19,10 @@ enum fmd_status fmd_manifest_add_input(struct fmd_manifest *manifest, struct fmd
 enum fmd_status fmd_manifest_add_track(struct fmd_manifest *manifest, size_t input,
                                        enum fmd_media_type type, struct fmd_error *error);
 void fmd_manifest_free_segments(struct fmd_segment *segments, size_t count);
-/* Returned data is owned by the caller and has a terminating NUL. */
+/* Returned data and, if requested, effective_url are owned by the caller. */
 enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
                                    const struct fmd_request *request, char **data, size_t *length,
-                                   struct fmd_error *error);
+                                   char **effective_url, struct fmd_error *error);
 /* Returns an owned absolute HTTP(S) URL. */
 char *fmd_resolve_url(const char *base, const char *reference);
 enum fmd_status fmd_hls_build(struct fmd_manifest *manifest, const char *url,
