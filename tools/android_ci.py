@@ -206,6 +206,10 @@ def exercise_android(work, sdk_root, abi, sdk, library, fixture):
             if host_abi != "x86_64" or api != str(TEST_API) or abi not in abi_list:
                 raise ValueError(f"Emulator API {api} ({host_abi}) cannot execute Android ABI {abi}: {abi_list}")
             print(f"Android emulator API {api}: {host_abi} supports {', '.join(abi_list)}", flush=True)
+            try:
+                run(adb, "shell", "setprop", f"debug.ld.app.{SMOKE_PACKAGE}", "dlerror", log=result_log)
+            except subprocess.CalledProcessError:
+                print("Emulator does not permit the optional linker diagnostics property.", flush=True)
             for version, prefix in sdk.items():
                 package = apk_for_runtime(fixture, sdk_root, abi, library, prefix, result_log)
                 run(adb, "install", "-r", "--abi", abi, package, log=result_log)
@@ -219,8 +223,11 @@ def exercise_android(work, sdk_root, abi, sdk, library, fixture):
                 if (f"INSTRUMENTATION_RESULT: nativeAbi={abi}" not in report.splitlines() or
                         "INSTRUMENTATION_RESULT: fmdResult=passed" not in report.splitlines() or
                         "INSTRUMENTATION_CODE: -1" not in report.splitlines()):
-                    diagnostics = adb_output(adb, "logcat", "-d", "-t", "300")
+                    diagnostics = adb_output(adb, "logcat", "-d", "-t", "1000")
                     (work / "logs" / "logcat.txt").write_bytes(diagnostics)
+                    for line in diagnostics.decode("utf-8", errors="replace").splitlines():
+                        if "linker" in line and (SMOKE_PACKAGE in line or "libav" in line):
+                            print(line, flush=True)
                     raise ValueError(f"Android native mux did not pass for {abi} and FFmpeg {version}")
                 output = fixture / f"runtime-{version}.mkv"
                 output.write_bytes(adb_output(adb, "exec-out", "run-as", SMOKE_PACKAGE, "cat", "files/runtime.mkv"))

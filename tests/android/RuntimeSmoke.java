@@ -8,10 +8,12 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 public final class RuntimeSmoke extends Instrumentation {
     private static native String nativeAbi();
-    private static native boolean runNative(String runtime, String input, String output);
+    private static native boolean runNative(String runtime, String input, String output, String diagnostics);
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -25,6 +27,7 @@ public final class RuntimeSmoke extends Instrumentation {
             Context application = getTargetContext();
             File input = new File(application.getFilesDir(), "runtime.ts");
             File output = new File(application.getFilesDir(), "runtime.mkv");
+            File diagnostics = new File(application.getFilesDir(), "runtime.log");
             if (output.exists() && !output.delete()) {
                 throw new IllegalStateException("Could not remove previous test output");
             }
@@ -37,8 +40,11 @@ public final class RuntimeSmoke extends Instrumentation {
             }
             report.putString("nativeAbi", nativeAbi());
             if (!runNative(application.getApplicationInfo().nativeLibraryDir,
-                           input.getAbsolutePath(), output.getAbsolutePath())) {
-                throw new IllegalStateException("Android native runtime contract failed");
+                           input.getAbsolutePath(), output.getAbsolutePath(), diagnostics.getAbsolutePath())) {
+                String detail = diagnostics.isFile()
+                    ? new String(Files.readAllBytes(diagnostics.toPath()), StandardCharsets.UTF_8)
+                    : "Native diagnostics are unavailable.";
+                throw new IllegalStateException("Android native runtime contract failed: " + detail);
             }
             report.putString("fmdResult", "passed");
             finish(Activity.RESULT_OK, report);
