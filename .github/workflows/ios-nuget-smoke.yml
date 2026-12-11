@@ -1,0 +1,68 @@
+name: iOS NuGet smoke
+
+on:
+  push:
+    branches: [main, codex/dotnet-mobile-package-smoke]
+    paths:
+      - .github/workflows/ios-nuget-smoke.yml
+      - tests/dotnet-mobile/NativeMux.cs
+      - tests/dotnet-mobile/check_layout.c
+      - tests/dotnet-mobile/ios/**
+      - tests/runtime_smoke.py
+      - tools/dotnet_ios_smoke.py
+      - tools/ios_ci.py
+      - tools/mobile_nuget_feed.py
+      - tools/unix_runtime_ci.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  ios-simulator:
+    name: Published NuGet package on .NET for iOS ARM64 Simulator
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the published NuGet package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/mobile_nuget_feed.py --feed "$RUNNER_TEMP/published-feed"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/ios-smoke-dotnet
+        with:
+          dotnet-version: 10.0.401
+      - name: Install the matching .NET for iOS workload
+        run: |
+          mkdir -p "$RUNNER_TEMP/ios-nuget"
+          cd "$RUNNER_TEMP/ios-nuget"
+          printf '%s\n' '{"sdk":{"version":"10.0.401","rollForward":"disable"}}' > global.json
+          xcodebuild -version
+          test "$(dotnet --version)" = '10.0.401'
+          dotnet workload install ios --version 10.0.401
+          dotnet workload list
+      - name: Restore, build and run the packaged downloader
+        run: python3 -B tools/dotnet_ios_smoke.py --work "$RUNNER_TEMP/ios-nuget" --feed "$RUNNER_TEMP/published-feed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-nuget-smoke-output
+          path: |
+            ${{ runner.temp }}/ios-nuget/runtime.mkv
+            ${{ runner.temp }}/ios-nuget/BUILD-INFO.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ios-nuget-smoke-diagnostics
+          path: |
+            ${{ runner.temp }}/ios-nuget/logs/
+            ${{ runner.temp }}/ios-nuget/host/logs/
+            ${{ runner.temp }}/ios-nuget/**/ffbuild/config.log
+          if-no-files-found: ignore

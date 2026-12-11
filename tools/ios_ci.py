@@ -174,13 +174,9 @@ def sign(path):
     run("codesign", "--force", "--sign", "-", "--timestamp=none", path)
 
 
-def stage_app(work, binary, media, ffmpeg, version):
-    app = work / "apps" / version / f"{APP_NAME}.app"
+def embed_ffmpeg_frameworks(app, ffmpeg, version):
     framework_root = app / "Frameworks"
-    framework_root.mkdir(parents=True)
-    shutil.copy2(binary, app / APP_NAME)
-    shutil.copyfile(media, app / "input.ts")
-    plist(app, APP_NAME, BUNDLE_ID, "APPL", "1.0")
+    framework_root.mkdir(parents=True, exist_ok=True)
     external = {name: ffmpeg / "lib" / f"{name}.dylib" for name in FRAMEWORKS}
     ids = {capture("xcrun", "otool", "-D", path).splitlines()[-1].strip(): name
            for name, path in external.items()}
@@ -199,6 +195,15 @@ def stage_app(work, binary, media, ffmpeg, version):
         run("xcrun", "install_name_tool", "-id", f"@rpath/{name}.framework/{name}", *changes, target)
         plist(framework, name, f"com.ffmpegdownloader.fixture.{name}", "FMWK", version)
         sign(framework)
+
+
+def stage_app(work, binary, media, ffmpeg, version):
+    app = work / "apps" / version / f"{APP_NAME}.app"
+    app.mkdir(parents=True)
+    shutil.copy2(binary, app / APP_NAME)
+    shutil.copyfile(media, app / "input.ts")
+    plist(app, APP_NAME, BUNDLE_ID, "APPL", "1.0")
+    embed_ffmpeg_frameworks(app, ffmpeg, version)
     sign(app)
     run("codesign", "--verify", "--deep", "--strict", app)
     return app
@@ -212,28 +217,32 @@ def available_simulator():
         for device in devices[runtime]:
             if device["isAvailable"] and device["name"].startswith("iPhone"):
                 print(f"Using {runtime}: {device['name']} {device['udid']}", flush=True)
-                return device
+                return {**device, "runtime": runtime}
     raise RuntimeError("The runner has no installed iPhone Simulator")
 
 
-def exercise_app(work, udid, app, ffprobe, media, version):
+def exercise_app(work, udid, app, ffprobe, media, version, bundle_id=BUNDLE_ID, output=None):
     log = work / "logs" / f"simulator-{version}.log"
     run("xcrun", "simctl", "install", udid, app, log=log)
     try:
         stderr = work / "logs" / f"app-{version}.stderr"
-        run("xcrun", "simctl", "launch", f"--stderr={stderr}", udid, BUNDLE_ID, log=log)
-        data = Path(capture("xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data")) / "Documents"
+        run("xcrun", "simctl", "launch", f"--stderr={stderr}", udid, bundle_id, log=log)
+        data = Path(capture("xcrun", "simctl", "get_app_container", udid, bundle_id, "data")) / "Documents"
         result = data / "result.txt"
         deadline = time.monotonic() + 60
         while not result.is_file() and time.monotonic() < deadline:
             time.sleep(0.25)
-        if not result.is_file() or result.read_text(encoding="utf-8").strip() != "pass":
+        status = result.read_text(encoding="utf-8").strip() if result.is_file() else "No app result received"
+        if status != "pass":
             diagnostic = stderr.read_text(encoding="utf-8", errors="replace") if stderr.exists() else ""
-            raise RuntimeError(f"FFmpeg {version} Simulator mux did not succeed:\n{diagnostic}")
-        check_fixture(ffprobe, media, data / "output.mkv")
+            raise RuntimeError(f"FFmpeg {version} Simulator mux did not succeed: {status}\n{diagnostic}")
+        produced = data / "output.mkv"
+        check_fixture(ffprobe, media, produced)
+        if output is not None:
+            shutil.copyfile(produced, output)
         print(f"FFmpeg {version} Simulator mux verified audio/video payloads, track order and chapter", flush=True)
     finally:
-        run("xcrun", "simctl", "uninstall", udid, BUNDLE_ID, log=log)
+        run("xcrun", "simctl", "uninstall", udid, bundle_id, log=log)
 
 
 def stage_release(work, tested_slices):
