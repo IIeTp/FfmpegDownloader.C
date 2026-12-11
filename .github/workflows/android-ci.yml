@@ -1,0 +1,50 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main, 'codex/release-*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android ${{ matrix.abi }} FFmpeg runtime and mux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64, x86]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools and the Android 11 test image
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg ninja-build
+          sudo chmod a+rw /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;29.0.14206865" "build-tools;35.0.0" "platforms;android-30" \
+            "platform-tools" "emulator" "system-images;android-30;google_apis;x86_64"
+      - name: Verify the app-supplied FFmpeg runtimes and mux output
+        env:
+          FMD_ANDROID_ABI: ${{ matrix.abi }}
+        run: |
+          python3 -B tools/android_ci.py --sdk "$ANDROID_HOME" --abi "$FMD_ANDROID_ABI" --work artifacts/ci-android
+      - name: Upload the tested Android library and headers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FfmpegDownloader.C-android-${{ matrix.abi }}
+          path: artifacts/ci-android/package/
+          if-no-files-found: error
+      - name: Upload Android diagnostics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: android-diagnostics-${{ matrix.abi }}
+          path: artifacts/ci-android/logs/
+          if-no-files-found: ignore

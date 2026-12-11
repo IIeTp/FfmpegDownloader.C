@@ -1,0 +1,6 @@
+<Project>
+  <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">
+    <NativeReference Include="$(MSBuildThisFileDirectory)native/FfmpegDownloader.xcframework"
+                     Kind="Static" ForceLoad="true" />
+  </ItemGroup>
+</Project>

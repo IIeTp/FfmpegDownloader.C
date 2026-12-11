@@ -11,6 +11,10 @@
 #define FMD_WIDE_VALUE(value) L##value
 #define FMD_WIDE(value) FMD_WIDE_VALUE(value)
 #define FMD_FFMPEG_FILENAME(name, major) L##name L"-" FMD_WIDE(FMD_STRING(major)) L".dll"
+#elif defined(__ANDROID__)
+#define FMD_FFMPEG_FILENAME(name, major) "lib" name ".so"
+#elif defined(FMD_FFMPEG_IOS)
+#define FMD_FFMPEG_FILENAME(name, major) "lib" name ".framework/lib" name
 #elif defined(__APPLE__)
 #define FMD_FFMPEG_FILENAME(name, major) "lib" name "." FMD_STRING(major) ".dylib"
 #else
@@ -49,6 +53,9 @@ const struct fmd_ffmpeg_backend FMD_BACKEND_NAME(fmd_ffmpeg_backend) = {
         [avformat] = FMD_FFMPEG_FILENAME("avformat", LIBAVFORMAT_VERSION_MAJOR),
         [swresample] = FMD_FFMPEG_FILENAME("swresample", LIBSWRESAMPLE_VERSION_MAJOR)
     },
+#ifdef FMD_FFMPEG_VERSION_FROM_MODULE
+    .format_major = LIBAVFORMAT_VERSION_MAJOR,
+#endif
     .bind = bind_backend,
     .mux = fmd_mux,
     .check_output_options = fmd_check_output_options,

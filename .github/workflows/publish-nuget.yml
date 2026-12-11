@@ -15,6 +15,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.x'
@@ -24,33 +27,12 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           asset="FfmpegDownloader.C.$version.nupkg"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --pattern SHA256SUMS
-          checksum=$(awk -v asset="$asset" '$2 == asset { print $1 }' SHA256SUMS)
-          [[ "$checksum" =~ ^[0-9a-f]{64}$ ]]
-          printf '%s  %s\n' "$checksum" "$asset" | sha256sum --check
-          python3 - "$asset" "$version" "$GITHUB_SHA" "$GITHUB_REPOSITORY" <<'PY'
-          import sys
-          from xml.etree import ElementTree
-          from zipfile import ZipFile
-
-          package_path, version, commit, repository = sys.argv[1:]
-          with ZipFile(package_path) as package:
-              required = {
-                  "runtimes/win-x64/native/ffmpeg_downloader.dll",
-                  "runtimes/linux-x64/native/libffmpeg_downloader.so",
-                  "runtimes/linux-arm64/native/libffmpeg_downloader.so",
-                  "runtimes/osx-arm64/native/libffmpeg_downloader.dylib",
-              }
-              native = {name for name in package.namelist() if "/native/" in name}
-              assert native == required, native
-              metadata = ElementTree.fromstring(package.read("FfmpegDownloader.C.nuspec")).find("{*}metadata")
-              assert metadata.findtext("{*}id") == "FfmpegDownloader.C"
-              assert metadata.findtext("{*}version") == version
-              source = metadata.find("{*}repository")
-              assert source.attrib["commit"] == commit
-              assert source.attrib["url"] == f"https://github.com/{repository}"
-          PY
-          printf 'NUGET_PACKAGE=%s\n' "$asset" >> "$GITHUB_ENV"
+          release_dir=$(mktemp -d)
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$release_dir" \
+            --pattern 'FfmpegDownloader.C-*.zip' --pattern "$asset" --pattern SHA256SUMS
+          python3 -B tools/release_assets.py verify --release "$release_dir" \
+            --version "$version" --commit "$GITHUB_SHA"
+          printf 'NUGET_PACKAGE=%s/%s\n' "$release_dir" "$asset" >> "$GITHUB_ENV"
       - name: Publish to GitHub Packages
         shell: bash
         run: |

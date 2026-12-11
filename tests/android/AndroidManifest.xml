@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.ffmpegdownloader.smoke">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="30" />
+    <application android:debuggable="true" android:extractNativeLibs="true" />
+    <instrumentation android:name=".RuntimeSmoke" android:targetPackage="org.ffmpegdownloader.smoke" />
+</manifest>

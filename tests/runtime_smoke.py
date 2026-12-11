@@ -96,6 +96,34 @@ def packet_hashes(ffprobe, path, stream):
     return [packet["data_hash"] for packet in json.loads(probe.stdout)["packets"]]
 
 
+def create_fixture(ffmpeg, input_path):
+    subprocess.run(
+        [ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=25",
+         "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000", "-t", "0.48",
+         "-c:v", "mpeg2video", "-g", "6", "-bf", "0", "-threads:v", "1", "-c:a", "mp2", "-f", "mpegts", input_path],
+        check=True, timeout=20,
+    )
+
+
+def check_fixture(ffprobe, input_path, output_path):
+    if not output_path.is_file() or list(output_path.parent.glob(output_path.name + ".part.*")):
+        raise AssertionError("Runtime fixture did not publish a clean MKV output")
+    for stream in ("v:0", "a:0"):
+        original = packet_hashes(ffprobe, input_path, stream)
+        if not original or packet_hashes(ffprobe, output_path, stream) != original:
+            raise AssertionError(f"The runtime-selected remux changed packet bytes for {stream}")
+    probe = subprocess.run(
+        [ffprobe, "-v", "error", "-show_streams", "-show_chapters", "-of", "json", output_path],
+        check=True, capture_output=True, timeout=20,
+    )
+    metadata = json.loads(probe.stdout)
+    tracks = [(stream["codec_type"], stream["tags"]["title"]) for stream in metadata["streams"]]
+    if tracks != [("video", "Runtime video"), ("audio", "Runtime audio")]:
+        raise AssertionError(f"Unexpected stream order or titles: {tracks}")
+    if [chapter["tags"]["title"] for chapter in metadata["chapters"]] != ["Runtime chapter"]:
+        raise AssertionError("The runtime-selected mux lost the chapter")
+
+
 def exercise(options, folder):
     selected = folder / "Библиотеки FFmpeg"
     alternate = folder / "Другой runtime"
@@ -112,12 +140,7 @@ def exercise(options, folder):
         shutil.copyfile(options.downloader_library, runner_directory / options.downloader_library.name)
     media = folder / "Исходное видео.ts"
     output = folder / "Готовое видео.mkv"
-    subprocess.run(
-        [options.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=25",
-         "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000", "-t", "0.48",
-         "-c:v", "mpeg2video", "-g", "6", "-bf", "0", "-threads:v", "1", "-c:a", "mp2", "-f", "mpegts", media],
-        check=True, timeout=20,
-    )
+    create_fixture(options.ffmpeg, media)
 
     isolated_env = dict(os.environ)
     for name in ("FFMPEG_ROOT", "FFMPEG_RUNTIME_ROOT", "FMD_TEST_FFMPEG_DIR", "LD_LIBRARY_PATH", "LD_PRELOAD",
@@ -126,22 +149,7 @@ def exercise(options, folder):
     isolated_env["PATH"] = str(options.sanitizer_dir) if options.sanitizer_dir is not None else ""
     subprocess.run([runner, selected, absent, incomplete, alternate, output, media, *modules, *rejected],
                    cwd=runner_directory, env=isolated_env, check=True, timeout=30)
-    if not output.is_file() or list(folder.glob(output.name + ".part.*")):
-        raise AssertionError("Runtime fixture did not publish a clean MKV output")
-    for stream in ("v:0", "a:0"):
-        original = packet_hashes(options.ffprobe, media, stream)
-        if not original or packet_hashes(options.ffprobe, output, stream) != original:
-            raise AssertionError(f"The runtime-selected remux changed packet bytes for {stream}")
-    probe = subprocess.run(
-        [options.ffprobe, "-v", "error", "-show_streams", "-show_chapters", "-of", "json", output],
-        check=True, capture_output=True, timeout=20,
-    )
-    metadata = json.loads(probe.stdout)
-    tracks = [(stream["codec_type"], stream["tags"]["title"]) for stream in metadata["streams"]]
-    if tracks != [("video", "Runtime video"), ("audio", "Runtime audio")]:
-        raise AssertionError(f"Unexpected stream order or titles: {tracks}")
-    if [chapter["tags"]["title"] for chapter in metadata["chapters"]] != ["Runtime chapter"]:
-        raise AssertionError("The runtime-selected mux lost the chapter")
+    check_fixture(options.ffprobe, media, output)
     print(f"Contract executable SHA-256 {hashlib.sha256(runner.read_bytes()).hexdigest()} loaded {', '.join(modules)}")
     if options.downloader_library is not None:
         print(f"Downloader library SHA-256 {hashlib.sha256(options.downloader_library.read_bytes()).hexdigest()}")

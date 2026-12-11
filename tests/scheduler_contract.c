@@ -556,6 +556,29 @@ static bool reports_progress_before_transfer_completes(void)
     return finish(&fixture, status, &error) && fixture.observed_partial_progress;
 }
 
+static void record_progress(void *opaque, const struct fmd_progress *progress)
+{
+    *(struct fmd_progress *)opaque = *progress;
+}
+
+static bool reports_wide_byte_progress(void)
+{
+    struct fmd_progress observed = {0};
+    const struct fmd_plan plan = {.progress = record_progress, .progress_context = &observed};
+    struct fmd_session session = {
+        .plan = &plan,
+        .progress_bytes = ((unsigned _BitInt(128))1 << 64) + 2049,
+        .progress_expected_bytes = UINT64_C(1) << 63,
+    };
+    if (!fmd_sync_init(&session.mutex, &session.changed)) {
+        return false;
+    }
+    fmd_report_stage(&session, FMD_DOWNLOADING);
+    fmd_sync_destroy(&session.mutex, &session.changed);
+    const double expected = (0x1p64 + 4096.0) * 100.0 / 0x1p63;
+    return observed.bytes_downloaded == UINT64_MAX && observed.has_percent && observed.percent == expected;
+}
+
 struct startup_events {
     atomic_size_t snapshot_reads;
     bool conflict_after_preflight;
@@ -664,7 +687,8 @@ int main(void)
     bool timeline = uses_absolute_timeline();
     bool startup = waits_for_first_media_headers();
     bool progress = reports_progress_before_transfer_completes();
+    bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
     return demand && subtitle_tail && balance && overlap && fallback && concurrent_demands && live && explicit_slots && timeline &&
-        startup && progress && runtime_validation ? 0 : 1;
+        startup && progress && wide_progress && runtime_validation ? 0 : 1;
 }

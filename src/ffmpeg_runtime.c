@@ -15,6 +15,23 @@ static atomic_bool runtime_ready;
 static fmd_ffmpeg_char *runtime_directory;
 static const struct fmd_ffmpeg_backend *runtime_backend;
 
+#ifdef FMD_FFMPEG_VERSION_FROM_MODULE
+static enum fmd_status select_loaded_backend(fmd_ffmpeg_handle module,
+                                             const struct fmd_ffmpeg_backend **backend,
+                                             struct fmd_error *error)
+{
+    unsigned int (*version)(void);
+    FMD_RESOLVE_FF_SYMBOL(&version, module, "avformat_version");
+    unsigned int major = version() >> 16;
+    for (size_t i = 0; i < sizeof(fmd_ffmpeg_backends) / sizeof(*fmd_ffmpeg_backends); ++i) {
+        if (fmd_ffmpeg_backends[i]->format_major == major) {
+            *backend = fmd_ffmpeg_backends[i];
+            return FMD_OK;
+        }
+    }
+    return fmd_fail(error, FMD_RUNTIME_ERROR, "The selected libavformat has an unsupported major version.");
+}
+#else
 static const struct fmd_ffmpeg_backend *select_backend(const fmd_ffmpeg_char *directory, struct fmd_error *error)
 {
     const struct fmd_ffmpeg_backend *backend = NULL;
@@ -42,6 +59,7 @@ static const struct fmd_ffmpeg_backend *select_backend(const fmd_ffmpeg_char *di
     }
     return backend;
 }
+#endif
 
 static enum fmd_status bind_util(struct fmd_ffmpeg_api *api, fmd_ffmpeg_handle module, struct fmd_error *error)
 {
@@ -55,16 +73,23 @@ static enum fmd_status bind_util(struct fmd_ffmpeg_api *api, fmd_ffmpeg_handle m
 
 static enum fmd_status load_runtime(const fmd_ffmpeg_char *directory, struct fmd_error *error)
 {
+#ifdef FMD_FFMPEG_VERSION_FROM_MODULE
+    /* Mobile packages install one set of unversioned module names per app. */
+    const struct fmd_ffmpeg_backend *backend = NULL;
+    const fmd_ffmpeg_char *const *filenames = fmd_ffmpeg_backends[0]->filenames;
+#else
     const struct fmd_ffmpeg_backend *backend = select_backend(directory, error);
     if (backend == NULL) {
         return error->code;
     }
+    const fmd_ffmpeg_char *const *filenames = backend->filenames;
+#endif
     enum fmd_status status = FMD_OK;
     const enum fmd_ffmpeg_component load_order[] = {avutil, swresample, avcodec, avformat};
     struct fmd_ffmpeg_module modules[component_count] = {0};
     struct fmd_ffmpeg_api api = {0};
     for (size_t i = 0; i < component_count; ++i) {
-        modules[i].filename = backend->filenames[i];
+        modules[i].filename = filenames[i];
         modules[i].path = fmd_ffmpeg_join_path(directory, modules[i].filename);
         if (modules[i].path == NULL) {
             status = fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate the FFmpeg library path.");
@@ -90,6 +115,12 @@ static enum fmd_status load_runtime(const fmd_ffmpeg_char *directory, struct fmd
     if (status != FMD_OK) {
         goto cleanup;
     }
+#ifdef FMD_FFMPEG_VERSION_FROM_MODULE
+    status = select_loaded_backend(modules[avformat].handle, &backend, error);
+    if (status != FMD_OK) {
+        goto cleanup;
+    }
+#endif
     status = bind_util(&api, modules[avutil].handle, error);
     if (status == FMD_OK) {
         fmd_ffmpeg_handle handles[component_count] = {0};

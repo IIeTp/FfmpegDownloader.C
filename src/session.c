@@ -713,6 +713,25 @@ static void snapshot_progress(const struct fmd_session *session, struct fmd_prog
     }
 }
 
+static double progress_bytes_as_double(unsigned _BitInt(128) bytes)
+{
+#if SIZE_MAX < UINT64_MAX
+    /* The 32-bit compiler runtime can convert a uint64_t, but not a 128-bit integer. */
+    uint64_t high = (uint64_t)(bytes >> 64);
+    if (high == 0) {
+        return (double)(uint64_t)bytes;
+    }
+    unsigned int shift = 64u - (unsigned int)__builtin_clzll(high);
+    uint64_t significant = (uint64_t)(bytes >> shift);
+    uint64_t discarded = (uint64_t)bytes & (UINT64_MAX >> (64u - shift));
+    /* Keep a sticky bit so the conversion rounds once, including at ties. */
+    significant |= (uint64_t)(discarded != 0);
+    return (double)significant * (double)(UINT64_C(1) << (shift - 1)) * 2.0;
+#else
+    return (double)bytes;
+#endif
+}
+
 void fmd_emit_progress(struct fmd_session *session, struct fmd_progress *progress, bool sample_speed)
 {
     uint64_t now = fmd_clock_us();
@@ -729,19 +748,21 @@ void fmd_emit_progress(struct fmd_session *session, struct fmd_progress *progres
     progress->completed_segments = session->completed;
     progress->total_segments = session->work_count - session->initialization_aliases;
     if (progress->has_total_bytes) {
-        progress->percent = (double)bytes * 100.0 / (double)progress->total_bytes;
+        progress->percent = progress_bytes_as_double(bytes) * 100.0 / (double)progress->total_bytes;
         progress->has_percent = true;
     } else if (progress->total_segments != 0) {
         progress->percent = (double)progress->completed_segments * 100.0 / (double)progress->total_segments;
         progress->has_percent = true;
     }
     if (now > session->progress_started_us) {
-        progress->average_bytes_per_second = (double)bytes * 1000000.0 / (double)(now - session->progress_started_us);
+        progress->average_bytes_per_second = progress_bytes_as_double(bytes) * 1000000.0 /
+            (double)(now - session->progress_started_us);
         progress->has_average_speed = true;
     }
     if (now > session->progress_reported_us) {
         unsigned _BitInt(128) delta = bytes > session->progress_last_bytes ? bytes - session->progress_last_bytes : 0;
-        progress->instant_bytes_per_second = (double)delta * 1000000.0 / (double)(now - session->progress_reported_us);
+        progress->instant_bytes_per_second = progress_bytes_as_double(delta) * 1000000.0 /
+            (double)(now - session->progress_reported_us);
         progress->has_instant_speed = true;
     }
     if (sample_speed) {

@@ -1,0 +1,42 @@
+name: iOS CI
+
+on:
+  push:
+    branches: [main, 'codex/release-*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ios-arm64:
+    name: iOS ARM64 device build and Simulator runtime matrix
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the Apple toolchain
+        run: |
+          uname -sm
+          xcodebuild -version
+          cmake --version
+          ninja --version
+      - name: Build the XCFramework and run the iOS Simulator contract
+        run: python3 -B tools/ios_ci.py --work artifacts/ci-ios
+      - name: Upload the checked iOS XCFramework
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FfmpegDownloader.C-ios-arm64
+          path: artifacts/ci-ios/package/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ios-arm64-diagnostics
+          path: |
+            artifacts/ci-ios/logs/
+            artifacts/ci-ios/host/logs/
+          if-no-files-found: ignore

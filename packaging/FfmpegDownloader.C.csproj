@@ -17,11 +17,20 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <NativeAsset Include="$(NativeAssetRoot)/win-arm64/ffmpeg_downloader.dll" PackagePath="runtimes/win-arm64/native/" />
     <NativeAsset Include="$(NativeAssetRoot)/win-x64/ffmpeg_downloader.dll" PackagePath="runtimes/win-x64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/win-x86/ffmpeg_downloader.dll" PackagePath="runtimes/win-x86/native/" />
     <NativeAsset Include="$(NativeAssetRoot)/linux-x64/libffmpeg_downloader.so" PackagePath="runtimes/linux-x64/native/" />
     <NativeAsset Include="$(NativeAssetRoot)/linux-arm64/libffmpeg_downloader.so" PackagePath="runtimes/linux-arm64/native/" />
     <NativeAsset Include="$(NativeAssetRoot)/osx-arm64/libffmpeg_downloader.dylib" PackagePath="runtimes/osx-arm64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/android-arm64/libffmpeg_downloader.so" PackagePath="runtimes/android-arm64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/android-arm/libffmpeg_downloader.so" PackagePath="runtimes/android-arm/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/android-x64/libffmpeg_downloader.so" PackagePath="runtimes/android-x64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/android-x86/libffmpeg_downloader.so" PackagePath="runtimes/android-x86/native/" />
     <None Include="@(NativeAsset)" Pack="true" />
+    <None Include="$(NativeAssetRoot)/ios/FfmpegDownloader.xcframework/**/*" Pack="true"
+          PackagePath="buildTransitive/native/FfmpegDownloader.xcframework/" />
+    <None Include="FfmpegDownloader.C.targets" Pack="true" PackagePath="buildTransitive/" />
     <None Include="../include/ffmpeg_downloader.h;../include/ffmpeg_downloader_preset.h" Pack="true" PackagePath="include/" />
     <None Include="README.md" Pack="true" PackagePath="/" />
     <None Include="../THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" Condition="Exists('../THIRD-PARTY-NOTICES.txt')" />
@@ -33,5 +42,7 @@
            Text="Set RepositoryCommit to the full Git SHA used to build the native artifacts." />
     <Error Condition="'$(NativeAssetRoot)' == ''" Text="Set NativeAssetRoot to the directory containing staged RID artifacts." />
     <Error Condition="!Exists('%(NativeAsset.Identity)')" Text="Missing native artifact: %(NativeAsset.Identity)" />
+    <Error Condition="!Exists('$(NativeAssetRoot)/ios/FfmpegDownloader.xcframework/Info.plist')"
+           Text="Missing the iOS XCFramework." />
   </Target>
 </Project>
