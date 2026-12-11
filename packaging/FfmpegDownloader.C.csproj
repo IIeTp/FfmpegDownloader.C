@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PackageId>FfmpegDownloader.C</PackageId>
+    <Authors>IIeTp</Authors>
+    <Description>Native C23 segment downloader and muxer using application-provided HTTP transport and FFmpeg.</Description>
+    <PackageProjectUrl>https://github.com/IIeTp/FfmpegDownloader.C</PackageProjectUrl>
+    <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>ffmpeg native c hls dash mux</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <NoBuild>true</NoBuild>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <_RequestedPackageVersion>$(PackageVersion)</_RequestedPackageVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <NativeAsset Include="$(NativeAssetRoot)/win-x64/ffmpeg_downloader.dll" PackagePath="runtimes/win-x64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/linux-x64/libffmpeg_downloader.so" PackagePath="runtimes/linux-x64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/linux-arm64/libffmpeg_downloader.so" PackagePath="runtimes/linux-arm64/native/" />
+    <NativeAsset Include="$(NativeAssetRoot)/osx-arm64/libffmpeg_downloader.dylib" PackagePath="runtimes/osx-arm64/native/" />
+    <None Include="@(NativeAsset)" Pack="true" />
+    <None Include="../include/ffmpeg_downloader.h;../include/ffmpeg_downloader_preset.h" Pack="true" PackagePath="include/" />
+    <None Include="README.md" Pack="true" PackagePath="/" />
+    <None Include="../THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" Condition="Exists('../THIRD-PARTY-NOTICES.txt')" />
+  </ItemGroup>
+
+  <Target Name="ValidateNativePackageInputs" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(_RequestedPackageVersion)' == ''" Text="Set PackageVersion to the version of the native artifacts." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RepositoryCommit)', '^[0-9a-fA-F]{40}$'))"
+           Text="Set RepositoryCommit to the full Git SHA used to build the native artifacts." />
+    <Error Condition="'$(NativeAssetRoot)' == ''" Text="Set NativeAssetRoot to the directory containing staged RID artifacts." />
+    <Error Condition="!Exists('%(NativeAsset.Identity)')" Text="Missing native artifact: %(NativeAsset.Identity)" />
+  </Target>
+</Project>

@@ -95,6 +95,7 @@ def package_release(work, cmake, build, llvm_bin):
         "bin/ffmpeg_downloader.dll": dll.read_bytes(),
         "lib/libffmpeg_downloader_import.dll.a": gnu_lib.read_bytes(),
         "lib/ffmpeg_downloader.lib": msvc_lib.read_bytes(),
+        "THIRD-PARTY-NOTICES.txt": (stage / "THIRD-PARTY-NOTICES.txt").read_bytes(),
         **{f"include/{name}": (stage / "include" / name).read_bytes()
            for name in ("ffmpeg_downloader.h", "ffmpeg_downloader_preset.h")},
         **{name: (ROOT / source).read_text(encoding="utf-8").encode() for name, source in docs.items()},

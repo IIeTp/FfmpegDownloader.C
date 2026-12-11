@@ -140,6 +140,8 @@ A single downloader binary for the operating system and architecture can contain
 
 The [runtime matrix](docs/runtime-compatibility.md) lists the SDK baselines and CI runtime versions. The application uses the shared libraries directly. The `ffmpeg` and `ffprobe` command-line tools and FFmpeg import libraries are used by the test suite.
 
+Prebuilt libraries are available in [GitHub Releases](https://github.com/IIeTp/FfmpegDownloader.C/releases). For .NET projects, the [`FfmpegDownloader.C` NuGet package](packaging/README.md) provides the same native libraries by runtime identifier through GitHub Packages.
+
 ## Build and test
 
 Use a C23 compiler, CMake 3.25+, and the FFmpeg development headers for the selected ABI baselines (FFmpeg 6.1 or later). Build the library without the test tools:
