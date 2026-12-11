@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <SupportedOSPlatformVersion>26.0</SupportedOSPlatformVersion>
+    <RuntimeIdentifier>android-x64</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <ApplicationId>org.ffmpegdownloader.packagesmoke</ApplicationId>
+    <AndroidPackageFormats>apk</AndroidPackageFormats>
+    <AndroidStripNativeLibraries>false</AndroidStripNativeLibraries>
+    <AndroidIgnoreAllJniPreload>true</AndroidIgnoreAllJniPreload>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+    <RunAOTCompilation>false</RunAOTCompilation>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="FfmpegDownloader.C" Version="[0.3.0]" />
+    <Compile Include="../NativeMux.cs" Link="NativeMux.cs" />
+    <AndroidAsset Include="$(FmdMediaFixture)" Link="Assets/runtime.ts" />
+    <AndroidNativeLibrary Include="$(FmdFFmpegDirectory)/libavutil.so;$(FmdFFmpegDirectory)/libswresample.so;$(FmdFFmpegDirectory)/libavcodec.so;$(FmdFFmpegDirectory)/libavformat.so"
+                          Abi="x86_64" />
+  </ItemGroup>
+</Project>

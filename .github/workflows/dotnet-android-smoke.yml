@@ -1,0 +1,52 @@
+name: Published NuGet Android smoke
+
+on:
+  push:
+    branches: ['codex/dotnet-mobile-package-smoke']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  android:
+    name: .NET Android x64 published package and mux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install Android workload and emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo chmod a+rw /dev/kvm
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-36" \
+            "platform-tools" "emulator" "system-images;android-30;google_apis;x86_64"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          dotnet workload install android
+      - name: Verify the published package from GitHub Packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/mobile_nuget_feed.py --feed "$PWD/artifacts/dotnet-android/feed"
+      - name: Build, install and run the real .NET app
+        run: |
+          python3 -B tools/dotnet_android_smoke.py --sdk "$ANDROID_HOME" \
+            --work artifacts/dotnet-android --feed artifacts/dotnet-android/feed
+      - name: Upload package smoke evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dotnet-android-package-smoke
+          path: |
+            artifacts/dotnet-android/logs/
+            artifacts/dotnet-android/BUILD-INFO.json
+            artifacts/dotnet-android/runtime.mkv
+          if-no-files-found: ignore
