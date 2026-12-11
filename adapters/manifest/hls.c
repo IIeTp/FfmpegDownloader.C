@@ -838,8 +838,11 @@ static enum fmd_status append_rendition(struct fmd_manifest *manifest, const str
                                         const char *url, bool subtitle, struct fmd_error *error)
 {
     static const size_t first = 0;
-    struct hls_selection choice = subtitle ? (struct hls_selection){.subtitle_media = true} :
-        (struct hls_selection){.audio = &first, .audio_count = 1};
+    struct hls_selection choice = {.subtitle_media = subtitle};
+    if (!subtitle) {
+        choice.audio = &first;
+        choice.audio_count = 1;
+    }
     return build_playlist(manifest, playlist->options, playlist, url, choice, error);
 }
 

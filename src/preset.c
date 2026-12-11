@@ -367,12 +367,13 @@ static bool read_output(struct preset_reader *reader, const struct preset_json_n
     if (empty_text(output->output_directory)) {
         output->output_directory = NULL;
     }
-    if (empty_text(output->output_file_name)) {
+    const char *name = output->output_file_name;
+    if (name == NULL || empty_text(name)) {
         output->output_file_name = NULL;
         return true;
     }
-    const char *extension = strrchr(output->output_file_name, '.');
-    if (extension == NULL || strpbrk(output->output_file_name, "/\\:") != NULL ||
+    const char *extension = strrchr(name, '.');
+    if (extension == NULL || strpbrk(name, "/\\:") != NULL ||
         !fmd_preset_key_equal(extension, fmd_container_extension(output->container))) {
         return invalid(reader, "Output.FileName must be a basename with the selected container extension");
     }

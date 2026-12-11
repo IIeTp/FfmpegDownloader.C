@@ -258,7 +258,6 @@ enum fmd_status fmd_resolve_output_path(const struct fmd_plan *plan, char **outp
 
 enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *error)
 {
-    const struct fmd_plan *plan = session->plan;
     path_char *dest = native_path(session->output_path);
     if (dest == NULL) {
         return fmd_fail(error, FMD_OUTPUT_ERROR, "Could not prepare output path");
@@ -304,6 +303,7 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
         if (fclose(file) != 0 && status == FMD_OK) {
             status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not close staging stream");
         }
+        const struct fmd_plan *plan = session->plan;
         if (status == FMD_OK && fmd_cancelled(plan)) {
             status = fmd_fail(error, FMD_CANCELLED, "Cancelled");
         }
