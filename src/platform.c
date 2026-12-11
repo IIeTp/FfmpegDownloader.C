@@ -129,7 +129,7 @@ void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex)
 void fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds)
 {
     struct timespec deadline;
-    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
         return;
     }
     deadline.tv_sec += milliseconds / 1000;
