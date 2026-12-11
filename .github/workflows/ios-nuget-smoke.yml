@@ -22,7 +22,7 @@ permissions:
 jobs:
   ios-simulator:
     name: Published NuGet package on .NET for iOS ARM64 Simulator
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
