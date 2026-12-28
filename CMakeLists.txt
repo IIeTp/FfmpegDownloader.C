@@ -312,7 +312,7 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME manifest-memory COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
-                --runs 0 --seconds 6 --size 320x180 --progress --kinds ${bench_kinds} ${bench_options})
+                --runs 0 --seconds 6 --size 320x180 --progress --prefer-avc --kinds ${bench_kinds} ${bench_options})
             list(APPEND media_tests manifest-memory)
         endif()
         list(APPEND media_tests manifest-contract)

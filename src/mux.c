@@ -498,6 +498,42 @@ static int open_demux(struct mux_input *input, const AVInputFormat *format, cons
     return result;
 }
 
+/* A fragmented MOV header can expose an average rate and the entire first
+ * sample index before any packets have been read. Only supply the missing
+ * rate when the indexed DTS intervals prove it over the normal probe span. */
+static bool indexed_frame_rate(AVStream *stream)
+{
+    AVRational rate = stream->avg_frame_rate;
+    AVRational base = stream->time_base;
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->codecpar->codec_id != AV_CODEC_ID_H264 ||
+        stream->r_frame_rate.num != 0 || (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
+        base.num <= 0 || base.den <= 0 || (int64_t)base.num * 2000 > base.den) {
+        return false;
+    }
+    bool standard = (rate.den == 1 && (rate.num == 24 || rate.num == 25 || rate.num == 30 ||
+                                      rate.num == 50 || rate.num == 60)) ||
+                    (rate.den == 1001 && (rate.num == 24000 || rate.num == 30000 || rate.num == 60000));
+    if (!standard || avformat_index_get_entries_count(stream) < 21) {
+        return false;
+    }
+    int64_t numerator = (int64_t)base.den * rate.den;
+    int64_t denominator = (int64_t)base.num * rate.num;
+    if (numerator % denominator != 0) {
+        return false;
+    }
+    int64_t step = numerator / denominator;
+    int64_t expected = 0;
+    for (int i = 0; i <= 20; ++i) {
+        const AVIndexEntry *entry = avformat_index_get_entry(stream, i);
+        if (entry == NULL || entry->timestamp == AV_NOPTS_VALUE ||
+            (i && (ckd_add(&expected, expected, step) || expected != entry->timestamp))) {
+            return false;
+        }
+        expected = entry->timestamp;
+    }
+    return true;
+}
+
 static int open_epoch(struct mux_input *input)
 {
     const struct fmd_input *source = &input->session->plan->inputs[input->input_index];
@@ -606,6 +642,12 @@ static int open_epoch(struct mux_input *input)
     FMD_MEASURE("ffmpeg.open", result = open_demux(input, format, &state->cenc));
     if (result < 0) {
         return result;
+    }
+    if (type == FMD_INPUT_FMP4 && state->cenc.key == NULL && input->format->nb_streams == 1 &&
+        indexed_frame_rate(input->format->streams[0])) {
+        FMD_SCOPE("ffmpeg.index_rate");
+        AVStream *stream = input->format->streams[0];
+        stream->r_frame_rate = stream->avg_frame_rate;
     }
     FMD_MEASURE("ffmpeg.probe", result = avformat_find_stream_info(input->format, NULL));
     if (input->read_error < 0 || result < 0) {

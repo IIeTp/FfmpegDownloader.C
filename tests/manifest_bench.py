@@ -122,6 +122,12 @@ def startup_times(path, kind):
                  for key in ("io.copy", "ffmpeg.write", "output.publish"))
 
 
+def video_info(ffprobe, path):
+    return run(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,extradata_hash,has_b_frames",
+               "-show_data_hash", "sha256", "-of", "csv=p=0", path).strip()
+
+
 def benchmark(args, root, source, kind, base):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
@@ -155,12 +161,24 @@ def benchmark(args, root, source, kind, base):
                 samples[i].append(startup_times(trace, kind) if args.startup else timing)
         if not cycle or cycle == args.runs:
             compare_remux(args.ffprobe, outputs[1], outputs[0])
+            if not cycle:
+                previous, current = [video_info(args.ffprobe, output) for output in outputs]
+                if args.avc and args.fixtures is None and kind != "hls":
+                    rates = run(args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", outputs[1]).strip()
+                    if rates != "30/1,30/1":
+                        raise AssertionError(f"generated 30 fps video changed rate to {rates}")
+                if previous != current:
+                    raise AssertionError(f"video metadata changed: {previous!r} -> {current!r}")
         if not cycle and args.profile:
             path = root / f"{kind}.csv"
             text = path.read_text()
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
             summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", path)
+            if args.avc and args.fixtures is None and kind != "hls" and args.seconds >= 2:
+                if "ffmpeg.index_rate" not in summary:
+                    raise AssertionError("constant-rate AVC fixture did not use the fragment index")
             if not base:
                 rows = list(csv.DictReader(text.splitlines()[:-1]))
                 blocks = [int(e["bytes"]) for e in rows if e["operation"] == "buffer.alloc"]
@@ -197,6 +215,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--size", default="640x360")
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
+    parser.add_argument("--prefer-avc", action="store_true", help="use libx264 if the local FFmpeg provides it")
     parser.add_argument("--progress", action="store_true")
     parser.add_argument("--startup", action="store_true", help="compare startup timings with two profiling builds")
     parser.add_argument("--profile", action="store_true", help="check the first trace for each workload")
@@ -214,6 +233,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         root = Path(directory)
         if args.fixtures is None:
+            if args.prefer_avc:
+                args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
             generate(args.ffmpeg, root, args.seconds, args.size, args.avc)
         source = args.fixtures or root
         with (serve(source, args.delay_us, args.manifest_delay_ms) if args.http else nullcontext()) as base:
