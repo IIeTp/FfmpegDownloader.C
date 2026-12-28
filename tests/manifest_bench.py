@@ -154,16 +154,26 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
     if mux_option:
         selection += ["--mux-option", mux_option]
+    progress = getattr(args, "progress", False)
+    if progress:
+        selection.append("--progress-summary")
     if response != "range":
         base += f"/{response}"
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
-    run(runner, out, "--dash" if kind == "dash" else "--hls", f"{base}/{url}", *selection,
-        "--parallel", str(args.workers if workers is None else workers), "--container", args.container,
-        env=env, timeout=timeout)
+    summary = run(runner, out, "--dash" if kind == "dash" else "--hls", f"{base}/{url}", *selection,
+                  "--parallel", str(args.workers if workers is None else workers), "--container", args.container,
+                  env=env, timeout=timeout)
     wall = time.perf_counter() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if progress:
+        match = re.fullmatch(r"events=(\d+) segments=(\d+)/(\d+) bytes=(\d+)", summary.strip())
+        if not match:
+            raise AssertionError(f"missing progress summary: {summary!r}")
+        events, completed, total, size = map(int, match.groups())
+        if not (completed == total > 0 and events >= 2 * total + 3 and size > 0):
+            raise AssertionError(f"invalid final progress: {summary!r}")
     return (wall * 1000, *http_usage(before, after))
 
 
@@ -510,6 +520,12 @@ def benchmark(args, root, source, kind, base, stock):
                 if early_audio and "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
+            calls = Counter(row["operation"] for row in rows)
+            callbacks = calls["progress.callback"]
+            if callbacks != calls["progress.snapshot"] or bool(callbacks) != args.progress:
+                raise AssertionError("progress events do not match the observer setting")
+            if callbacks and callbacks < 2 * calls["download.segment"] + 3:
+                raise AssertionError("missing dispatch, completion or stage callbacks")
             if args.fixtures is None:
                 copied, returned = Counter(), Counter()
                 for row in rows:
@@ -532,8 +548,7 @@ def benchmark(args, root, source, kind, base, stock):
                     if opens not in (0, 1) or ttfb < 0 or metrics[-3:-1] != (opens, ttfb):
                         raise AssertionError("incorrect first video request timing")
             if base:
-                calls = sum(e["operation"] == "http.perform" for e in rows)
-                if calls > args.workers and metrics[-1] >= calls:
+                if calls["http.perform"] > args.workers and metrics[-1] >= calls["http.perform"]:
                     raise AssertionError("no loopback HTTP connections reused")
             else:
                 blocks = [int(e["bytes"]) for e in rows if e["operation"] == "buffer.alloc"]
@@ -614,7 +629,7 @@ def main():
     parser.add_argument("--size", default="640x360")
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
     parser.add_argument("--prefer-avc", action="store_true", help="use libx264 if the local FFmpeg provides it")
-    parser.add_argument("--progress", action="store_true")
+    parser.add_argument("--progress", action="store_true", help="enable progress callbacks on both runs")
     parser.add_argument("--startup", action="store_true", help="compare startup timings with two profiling builds")
     parser.add_argument("--profile", action="store_true", help="check the first trace for each workload")
     parser.add_argument("--manifest-delay-ms", type=int, default=0, help="HTTP delay for each playlist response")
@@ -648,8 +663,6 @@ def main():
         args.reference = args.cli
     if args.runs < 0 or min(args.workers, args.reference_workers) < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
         parser.error("invalid run count, worker count or delay")
-    if args.http and args.progress:
-        parser.error("--http does not support --progress")
     if args.source_chunk_kib is not None and (not args.http or args.source_chunk_kib < 1):
         parser.error("--source-chunk-kib requires --http and a positive size")
     args.source_chunk_kib = args.source_chunk_kib or 16
@@ -686,7 +699,7 @@ def main():
             if stream:
                 writer = csv.writer(stream)
                 labels = sample_labels(args)
-                writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps", "hls interleave",
+                writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave",
                                  "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
                                  *labels, "output bytes"))
@@ -696,7 +709,8 @@ def main():
                     for pair, values in enumerate(zip(*samples), 1):
                         for index, (label, metrics) in enumerate(zip(("reference", "candidate"), values)):
                             writer.writerow((kind, args.container, args.workers if index else args.reference_workers,
-                                             None if args.fixtures else args.segment_ms, args.stereo_kbps, args.hls_interleave,
+                                             int(args.progress), None if args.fixtures else args.segment_ms,
+                                             args.stereo_kbps, args.hls_interleave,
                                              *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, run_order(pair).index(index) + 1,
                                              args.response if label == "candidate" else args.reference_response,

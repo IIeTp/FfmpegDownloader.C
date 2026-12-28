@@ -770,9 +770,9 @@ void fmd_emit_progress(struct fmd_session *session, struct fmd_progress *progres
         session->progress_reported_us = now;
         session->progress_pending = false;
     }
-    snapshot_progress(session, progress);
+    FMD_MEASURE("progress.snapshot", snapshot_progress(session, progress));
     fmd_unlock(&session->mutex);
-    session->plan->progress(session->plan->progress_context, progress);
+    FMD_MEASURE("progress.callback", session->plan->progress(session->plan->progress_context, progress));
     fmd_lock(&session->mutex);
 }
 
