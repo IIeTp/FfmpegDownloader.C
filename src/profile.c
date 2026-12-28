@@ -117,12 +117,6 @@ static void export_profile(void)
     FILE *file = fopen(path, "wx");
     if (file == NULL)
         perror("FMD_PROFILE");
-    /* Export happens after all writers have joined. Group short CSV
-     * fragments into sequential writes, with the stdio default as fallback. */
-    enum { buffer_size = 128 * 1024 };
-    char *buffer = file == NULL ? NULL : malloc(buffer_size);
-    if (buffer != NULL)
-        (void)setvbuf(file, buffer, _IOFBF, buffer_size);
     struct page *first = NULL;
     for (struct page *p = atomic_exchange(&pages, NULL), *prev; p != NULL; p = prev) {
         prev = p->previous;
@@ -186,7 +180,6 @@ static void export_profile(void)
         if (fclose(file) != 0 || failed)
             fputs("FMD_PROFILE: incomplete trace\n", stderr);
     }
-    free(buffer);
 }
 
 static bool enabled(const char *variable)
