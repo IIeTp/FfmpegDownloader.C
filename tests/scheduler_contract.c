@@ -675,7 +675,8 @@ static bool reuses_consumed_video_block(bool audio_first)
         fmd_segment_consumed(session, 0, 0);
         struct fmd_block *second = NULL;
         if ((!audio_first && !read_marker(session, 1, 0, 'a')) || fmd_take_segment(session, 0, 1, true, &second) != 1 ||
-            second != first || second->length != 65536 || second->data[0] != 'B' || second->next != NULL) {
+            second == NULL || second != first || second->length != 65536 || second->data[0] != 'B' ||
+            second->next != NULL) {
             status = fmd_fail(&error, FMD_MEDIA_ERROR, "Video block was not reset and reused");
         }
         fmd_release_payload(session, 0, second);
