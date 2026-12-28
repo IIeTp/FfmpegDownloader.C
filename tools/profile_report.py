@@ -44,6 +44,10 @@ def events(path):
             e["end"] = end
             e["role"] = stack[0]["operation"] if stack else e["operation"]
             e["caller"] = stack[-1]["operation"] if stack else ""
+            if e["operation"].startswith("ffmpeg."):
+                e["ffmpeg"] = e["operation"]
+            else:
+                e["ffmpeg"] = stack[-1]["ffmpeg"] if stack else ""
             stack.append(e)
             yield e
     raise ValueError("incomplete trace, check FMD_PROFILE_LIMIT_MIB and disk space")
@@ -137,6 +141,7 @@ def report(args, trace):
     tracks = defaultdict(Track)
     moments = {}
     segments = defaultdict(dict)
+    input_reads = defaultdict(Counter)
     http = defaultdict(list)
     connections = []
     allocations = []
@@ -185,6 +190,7 @@ def report(args, trace):
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
         if name == "io.copy" and owner[1] >= 0:
+            input_reads[owner[0]][e["ffmpeg"] or "other"] += e["bytes"]
             s = segments[owner]
             s["first_copy"] = min(s.get("first_copy", start), start)
         if name == "wait.segment":
@@ -272,6 +278,9 @@ def report(args, trace):
                      if "first_copy" in s and s["first_copy"] < s.get("fetch_end", 0)]
             print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
                   f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
+            reads = input_reads[index]
+            if reads:
+                print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))
             queue = sorted((s["start"] - s["assigned"]) / 1e6 for s in rows if "assigned" in s)
             if queue:
                 print(f"  Dispatch to worker p50 {median(queue):.3f} ms, max {queue[-1]:.3f} ms")

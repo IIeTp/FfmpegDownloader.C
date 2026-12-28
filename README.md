@@ -61,7 +61,9 @@ download and up to publication, the remaining time after downloads, concurrent s
 fetches and peak segment buffer allocation. Generated fMP4 fixtures place initialization before media.
 The trace report counts new connections from libcurl, measures how much output I/O overlaps
 fetches, and shows how often packet and segment waits coincide. Concurrent waits on separate
-threads are counted once for these overlap measurements.
+threads are counted once for these overlap measurements. Input AVIO byte counts distinguish
+opening the demuxer, probing stream information and reading packets. Each byte counts when
+copied from a segment, including data FFmpeg buffers for later use.
 
 ```sh
 FMD_PROFILE=run.csv FMD_PROFILE_PACKETS=1 build/ffmpeg-downloader output.mkv --hls "$URL"

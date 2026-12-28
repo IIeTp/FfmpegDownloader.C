@@ -300,7 +300,7 @@ def benchmark(args, root, source, kind, base, stock):
             for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding",
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
-                        "Segment payload:", "Output I/O:", "After last download"):
+                        "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"
