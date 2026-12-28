@@ -206,6 +206,27 @@ def receive_rates(transfers, receipts):
         print(f"  {amounts[0]} bytes outside timed fetch intervals")
 
 
+def wait_delivery(receipts, waits):
+    """Split bytes received on a blocked input by the ordinal its reader needs."""
+    timelines = {}
+    for index, spans in waits.items():
+        # A physical input has one reader, so its waits are disjoint.
+        ordered = sorted((a, b, n) for a, b, n in spans if a < b)
+        timelines[index] = [a for a, _, _ in ordered], ordered
+    amounts = defaultdict(lambda: [0, 0, 0])
+    for (index, ordinal), chunks in receipts.items():
+        if index not in timelines:
+            continue
+        starts, spans = timelines[index]
+        for stamp, size in chunks:
+            pos = bisect_right(starts, stamp) - 1
+            if pos >= 0 and stamp < spans[pos][1]:
+                needed = spans[pos][2]
+                group = 0 if ordinal == needed else 1 if ordinal > needed else 2
+                amounts[index, needed][group] += size
+    return amounts
+
+
 def startup_delivery(receipts, segments, first_packet):
     """Split early receive callbacks by whether AVIO has started reading that segment."""
     if first_packet is None:
@@ -869,6 +890,7 @@ def report(args, trace):
                   f"median last submission minus fetch end {median(last):.3f} ms")
         if args.by_concurrency:
             submission_timing(index, rows, last_fetch)
+    delivery = wait_delivery(receipts, reader_waits) if args.by_concurrency else {}
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
         if "wait" in s:
             detail = ""
@@ -878,6 +900,9 @@ def report(args, trace):
                     count = s["new_connections"]
                     detail += f" ({count} new connection{'s' if count != 1 else ''})"
             print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms{detail}")
+            if args.by_concurrency and s["wait"]:
+                current, later, earlier = delivery.get((i, n), (0, 0, 0))
+                print(f"  Input bytes during waits: {current} requested, {later} later, {earlier} earlier")
             if s.get("success") and s["download"]:
                 rate = s["bytes"] * 1000 / s["download"]
                 label = f" ({s['mode']})" if "mode" in s else ""

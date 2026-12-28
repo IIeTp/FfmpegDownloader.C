@@ -14,7 +14,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (events, manifest_activity, mean_capacity, packet_delay, pipeline_activity, QueueStats, read_ahead,
                             ReaderBatches, receive_rates, split_waits, StagingWrites, startup_delivery, tail_activity,
-                            unread_payloads)
+                            unread_payloads, wait_delivery)
 from manifest_bench import (check_source_activity, http_usage, paired_timing, run_order, sample_labels, SourceActivity,
                             SOURCE_METRICS, startup_times, video_connections)
 
@@ -356,6 +356,20 @@ def check_rates():
         raise AssertionError(lines)
 
 
+def check_wait_delivery():
+    # One reader per input. The first wait ends exactly when the next
+    # starts. Ignore interleaved audio, empty waits and bytes outside waits.
+    waits = {0: [(8, 10, 1), (2, 4, 1), (4, 6, 2), (3, 3, 5)], 1: [(1, 3, 0)]}
+    receipts = {(0, 0): [(3, 11), (4, 20)], (0, 1): [(2, 12), (4, 21), (6, 99), (9, 13)],
+                (0, 2): [(1, 99), (3, 14), (4, 22), (8, 15), (10, 99)],
+                (0, 3): [(5, 23)], (1, 0): [(2, 30), (3, 99)], (2, 0): [(2, 99)]}
+    result = wait_delivery(receipts, waits)
+    if result != {(0, 1): [25, 29, 11], (0, 2): [22, 23, 41], (1, 0): [30, 0, 0]}:
+        raise AssertionError(result)
+    if wait_delivery({}, waits) or wait_delivery(receipts, {}):
+        raise AssertionError("reported traffic without overlapping receipts and reader waits")
+
+
 def check_startup_delivery():
     # Multiple chunks of one segment can straddle the first packet.
     # Only AVIO copies strictly before that packet mark a segment read.
@@ -571,6 +585,7 @@ def main():
     check_read_ahead()
     check_manifest()
     check_rates()
+    check_wait_delivery()
     check_startup_delivery()
     check_concurrency()
     check_mux_stalls()

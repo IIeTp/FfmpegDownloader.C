@@ -237,6 +237,11 @@ submission. It identifies bytes from segments with no AVIO copy started by
 then. The count includes initialization data and retry traffic. A segment
 with even one earlier copy contributes only to the total. This measures
 how much traffic reached segments still awaiting their first read.
+For each of the five segments with the most reader wait time, the report
+also splits bytes received on that input during its waits. It distinguishes
+the requested segment from later and earlier ordinals. Each callback counts
+at its start, including retries. A wait includes its start and excludes its
+end. Other inputs have independent readers and are counted separately.
 The same option splits each input's packet bytes into three groups. A packet
 can reach FFmpeg before its own segment fetch returns, between that return
 and the last fetch in the run, or after all fetches. The report uses the start
