@@ -321,7 +321,11 @@ if(BUILD_TESTING)
             add_test(NAME manifest-memory COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                 --runs 0 --seconds 6 --size 320x180 --progress --prefer-avc --kinds ${bench_kinds} ${profile_test_option})
-            list(APPEND media_tests manifest-memory)
+            add_test(NAME manifest-memory-paced COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --runs 1 --workers 20 --reference-workers 1 --seconds 6 --size 320x180 --prefer-avc --progress
+                --source-MBps 60 --request-ms 5 --source-chunk-kib 32 --kinds hls hls-fmp4 ${profile_test_option})
+            list(APPEND media_tests manifest-memory manifest-memory-paced)
             add_test(NAME manifest-ts-timing COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                 --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}"

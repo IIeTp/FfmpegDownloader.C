@@ -32,6 +32,8 @@ For DASH, configure MPDParser.C as described below. Use `--kinds hls hls-fmp4` f
 ```sh
 python3 tests/manifest_bench.py --cli build/manifest-memory --reference baseline/manifest-memory --runs 7
 python3 tests/manifest_bench.py --cli build/manifest-memory --avc --workers 4 --delay-us 250 --progress
+python3 tests/manifest_bench.py --cli build/manifest-memory --avc --workers 20 --reference-workers 8 \
+    --progress --source-MBps 60 --request-ms 20 --source-chunk-kib 64 --container matroska
 python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference baseline/ffmpeg-downloader \
     --avc --workers 20 --container matroska --source-MBps 60 --request-ms 20 --samples results.csv
 ```
@@ -57,6 +59,18 @@ prints the event count, completed and total segment counts, and downloaded
 bytes once on success. The memory runner uses an empty callback. With tracing,
 `progress.snapshot` measures copying the input and track state under the
 session lock and `progress.callback` measures the observer outside that lock.
+
+In both memory and HTTP mode, `--source-MBps` sets the shared source speed in
+decimal MB/s (default unlimited), `--request-ms` adds latency before each response and
+`--source-chunk-kib` selects the size of each source delivery (default 16 KiB).
+These settings apply only to the fixture source. The downloader remains
+unlimited. Memory mode reserves link time per chunk across all workers and
+sleeps outside the reservation lock. Its CPU time includes simulating this link,
+with no network stack or TLS. In memory mode `before source ms` and
+`after source ms` are relative to entry and return of `fmd_run_manifest`,
+excluding fixture loading. Both memory runners must support the requested
+options. Omit them to use the original unpaced runner interface.
+
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
 counts the client process only. Without `--startup`, HTTP runs also report system CPU
 time, minor page faults and voluntary and involuntary context switches for the client.
@@ -75,10 +89,8 @@ The CSV `transport` column records `memory`, `http` or `https`.
 With `--https --startup`, each sample reports the median and maximum time
 from TCP connection to TLS setup, using curl's connection timestamps. Reusing an
 existing connection contributes no handshake sample.
-The server shares `--source-MBps` across connections (decimal MB/s,
-default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
-`--request-ms` adds latency per HTTP response, `--connection-ms` adds a delay on the first
-request of each connection and `--manifest-delay-ms` adds playlist latency.
+Try 10, 30 and 60 for a speed sweep. HTTP mode also supports `--connection-ms`
+for the first response on each connection and `--manifest-delay-ms` for playlists.
 For relative playlists, `--response range` serves HTTP 206 with a strong ETag,
 `--response untagged` omits the ETag and `--response whole` returns HTTP 200
 for an open-ended probe starting at byte zero. Explicit bounded ranges still work.
@@ -111,8 +123,8 @@ its first indexed packet precedes the end of that span. If audio only begins
 later in the fragment, the reader leaves frame rate detection to FFmpeg.
 FFmpeg still checks stream parameters in both cases.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
-HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
-To stall one response after its first chunk, add
+Use `--source-chunk-kib 64` to simulate larger bursts.
+To stall one HTTP or HTTPS response after its first chunk, add
 `--kinds hls --pause-segment playlist0.ts 500` for a 500 ms pause. For generated
 DASH and HLS/fMP4 fixtures the first video segment is `chunk-stream0-00001.m4s`.
 Use a file larger than one server chunk that all selected manifests request.
@@ -120,14 +132,14 @@ The server pauses outside the shared link lock, leaving other responses free to
 advance. The same pause applies to both runners, including warm-ups. Each run
 checks that the pause occurred. Sample CSVs include the filename and delay.
 With `--source-MBps` above zero, each measured run records how many response
-body bytes and chunks the server scheduled, including playlists and initialization.
+body bytes and chunks the source scheduled, including playlists and initialization.
 `source busy ms` is the sum of those reservations at the selected rate.
 `source gap ms` counts time between reservations with no data scheduled on the
 shared link, including any gaps for requests, connections and server scheduling.
 It excludes time before the first reservation, time after the last and pauses
-between runs. These are server-side timings. Socket delivery and file publication
-can finish later.
-For whole-process measurements, `before source ms` runs from CLI launch to
+between runs. These timings describe the source schedule. Actual delivery and
+file publication can finish later.
+For HTTP whole-process measurements, `before source ms` runs from CLI launch to
 the first body reservation, usually for the manifest. `after source ms`
 runs from the end of the last reservation until process exit. This includes
 any remaining network delivery, mux work and shutdown. Together with the

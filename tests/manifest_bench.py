@@ -580,6 +580,22 @@ def startup_times(path, kind, http=False, *, https=False):
     return metrics
 
 
+def memory_sample(raw, paced, startup):
+    """The memory runner reports its source counters as bytes, chunks and nanoseconds."""
+    wall, cpu, *source = raw.split()
+    timing = float(wall), float(cpu)
+    if not paced and not source:
+        return timing, ()
+    if not paced or len(source) != 6:
+        raise AssertionError("incorrect memory runner source counters")
+    size, chunks, *intervals = map(int, source)
+    if min(size, chunks, intervals[0]) <= 0 or min(intervals) < 0 or sum(intervals) != round(timing[0] * 1e6):
+        raise AssertionError("memory source intervals must partition the manifest call")
+    if startup:
+        intervals = intervals[:2]
+    return timing, (size, chunks, *(value / 1e6 for value in intervals))
+
+
 def sample_labels(args):
     if args.startup:
         tls = TLS_METRICS if getattr(args, "https", False) else ()
@@ -850,14 +866,20 @@ def benchmark(args, root, source, kind, base, stock, activity=None, pause=None):
                                   timeout=args.runner_timeout, activity=None if args.startup else activity)
                 if pause:
                     pause.check()
+                # Reset link counters after each run, including warm-ups.
+                origin = activity.take() if activity else ()
             else:
+                if args.source_mbps:
+                    flags.append(f"--source-MBps={args.source_mbps}")
+                if args.request_ms:
+                    flags.append(f"--request-ms={args.request_ms}")
+                if args.source_chunk_kib != 16:
+                    flags.append(f"--source-chunk-kib={args.source_chunk_kib}")
                 if option:
                     flags.append(f"--mux-option={option}")
                 raw = run(runners[i], out, kind, str(workers), args.container, *flags, *files,
                           env=env, timeout=args.runner_timeout)
-                timing = tuple(map(float, raw.split()))
-            # Also reset the link counters after each warm-up.
-            origin = activity.take() if activity else ()
+                timing, origin = memory_sample(raw, args.source_mbps, args.startup)
             if cycle:
                 metrics = startup_times(trace, kind, args.http, https=args.https) if args.startup else timing
                 if args.startup and metrics[TRACE_METRICS.index("peak active fetches")] > workers:
@@ -1007,7 +1029,7 @@ def benchmark(args, root, source, kind, base, stock, activity=None, pause=None):
                 size = sum(int(row["bytes"]) for row in rows if row["operation"] == "download.segment")
                 if size != timing[-2]:
                     raise AssertionError("progress payload differs from downloaded segment sizes")
-            if activity and args.fixtures is None:
+            if args.source_mbps and args.fixtures is None:
                 # The generated origin returns each resource once, without retries.
                 check_source_activity(rows, origin, args.source_chunk_kib, args.source_mbps)
             calls = Counter(row["operation"] for row in rows)
@@ -1112,10 +1134,9 @@ def benchmark(args, root, source, kind, base, stock, activity=None, pause=None):
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
-        if args.http:
-            for k, label in enumerate(labels[len(TIMING_METRICS):], len(TIMING_METRICS)):
-                before, after = [median(row[k] for row in sample) for sample in samples]
-                print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
+        for k, label in enumerate(labels[len(TIMING_METRICS):], len(TIMING_METRICS)):
+            before, after = [median(row[k] for row in sample) for sample in samples]
+            print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
     if args.runs > 1:
         timings = ("manifest to packet ms", "first media write ms", "manifest to publish ms") if args.startup else TIMING_METRICS
         for label in timings:
@@ -1176,10 +1197,10 @@ def main():
     parser.add_argument("--profile", action="store_true", help="check the first trace for each workload")
     parser.add_argument("--manifest-delay-ms", type=int, default=0, help="HTTP delay for each playlist response")
     parser.add_argument("--source-MBps", dest="source_mbps", type=int, default=0,
-                        help="shared HTTP source speed in decimal MB/s across all requests (0 = unlimited)")
-    parser.add_argument("--request-ms", type=int, default=0, help="HTTP latency before each response")
+                        help="shared source speed in decimal MB/s across all requests (0 = unlimited)")
+    parser.add_argument("--request-ms", type=int, default=0, help="latency before each response in milliseconds")
     parser.add_argument("--connection-ms", type=int, default=0, help="HTTP delay once per new connection")
-    parser.add_argument("--source-chunk-kib", type=int, help="HTTP server write size in KiB (default 16)")
+    parser.add_argument("--source-chunk-kib", type=int, help="source write size in KiB (default 16)")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each source chunk (default size 16 KiB)")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
     parser.add_argument("--reference-mux-option", metavar="NAME=VALUE",
@@ -1220,8 +1241,8 @@ def main():
         args.reference = args.cli
     if args.runs < 0 or min(args.workers, args.reference_workers) < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
         parser.error("invalid run count, worker count or delay")
-    if args.source_chunk_kib is not None and (not args.http or args.source_chunk_kib < 1):
-        parser.error("--source-chunk-kib requires --http and a positive size")
+    if args.source_chunk_kib is not None and args.source_chunk_kib < 1:
+        parser.error("--source-chunk-kib requires a positive size")
     args.source_chunk_kib = args.source_chunk_kib or 16
     if not args.http and (args.response or args.reference_response):
         parser.error("HTTP response modes require --http")
@@ -1247,8 +1268,12 @@ def main():
             parser.error("pause in milliseconds must be positive and shorter than --runner-timeout")
         pause = SegmentPause(filename, milliseconds)
     network = (args.source_mbps, args.request_ms, args.connection_ms, args.manifest_delay_ms)
-    if min(network) < 0 or (any(network) and not args.http):
-        parser.error("HTTP source speed and latency options require --http and nonnegative values")
+    if min(network) < 0:
+        parser.error("source speed and latency options must be nonnegative")
+    if not args.http and (args.connection_ms or args.manifest_delay_ms):
+        parser.error("--connection-ms and --manifest-delay-ms require --http")
+    if not args.http and max(args.source_mbps, args.request_ms, args.source_chunk_kib) > 4294967295:
+        parser.error("memory source settings must fit in an unsigned 32-bit integer")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         root = Path(directory)
         source = args.fixtures or root / "source"
@@ -1279,7 +1304,7 @@ def main():
                 stock_ts = stock_remuxes(args, root, source, transport_stream=True)
             if any(kind != "hls" for kind in args.kinds):
                 stock_mp4 = stock_remuxes(args, root, source)
-        activity = SourceActivity() if args.source_mbps else None
+        activity = SourceActivity() if args.http and args.source_mbps else None
         tls = loopback_tls(root) if args.https else None
         server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms,
                        args.connection_ms, args.source_chunk_kib, activity=activity, tls=tls, pause=pause)

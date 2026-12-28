@@ -16,8 +16,8 @@ from profile_report import (BodyGaps, ByteTiming, delivery_midpoint, events, man
                             PacketTail, pipeline_activity, QueueStats, read_ahead, ReaderBatches, receive_rates,
                             split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery, write_delays)
-from manifest_bench import (check_source_activity, http_progress, http_usage, paired_timing, run_order, sample_labels,
-                            SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
+from manifest_bench import (check_source_activity, http_progress, http_usage, memory_sample, paired_timing, run_order,
+                            sample_labels, SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
 
 
 def check_pairs():
@@ -103,7 +103,21 @@ def check_reservations():
     rows = [dict(operation="manifest.fetch", bytes="10"), dict(operation="download.segment", bytes="1025")]
     # Round up each reservation separately at 3 MB/s, including the final one-byte chunk.
     check_source_activity(rows, (1035, 3, (3334 + 341334 + 334) / 1e6, 0), 1, 3)
+    if memory_sample("1.234 2.345", False, False) != ((1.234, 2.345), ()):
+        raise AssertionError("unpaced memory runner changed its output")
+    counters = "6.000 3.000 10000 4 1000000 2000000 0 3000000"
+    for raw, paced in [(counters, False), ("1 2", True), (counters.replace("6.000", "6.001"), True),
+                       (counters.replace("0 3000000", "-1 3000001"), True)]:
+        try:
+            memory_sample(raw, paced, False)
+        except AssertionError:
+            continue
+        raise AssertionError("accepted invalid memory source counters")
     for startup in (False, True):
+        sample = memory_sample(counters, True, startup)
+        source = (10000, 4, 1, 2) if startup else (10000, 4, 1, 2, 0, 3)
+        if sample != ((6, 3), source):
+            raise AssertionError("memory source timings or units differ")
         args = SimpleNamespace(http=True, startup=startup, source_mbps=0)
         original = sample_labels(args)
         args.source_mbps = 10
