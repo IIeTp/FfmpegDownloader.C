@@ -183,6 +183,9 @@ def check_dash(options, folder):
     routes = make_routes(video, audio)
     ranged_paths = {"/asset/content/v/indexed.mp4", "/asset/content/a.m4a", "/asset/content/b.m4a"}
     requested_media = []
+    video_ranges = []
+    routes["/asset/probe.mpd"] = routes["/asset/static.mpd"].replace(
+        b'mimeType="video/mp4"', b'contentType="video"')
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -197,6 +200,8 @@ def check_dash(options, folder):
                 self.end_headers()
                 return
             range_header = self.headers.get("Range")
+            if self.path.endswith(".m4s"):
+                video_ranges.append(range_header)
             if range_header == "bytes=0-" and self.path not in ranged_paths:
                 # The origin can ignore a discovery probe and send the same full resource.
                 range_header = None
@@ -242,6 +247,15 @@ def check_dash(options, folder):
                     "--video-id", video_id, "--audio-id", "ranged", env=env,
                 )
                 compare_remux(options.ffprobe, output, reference)
+            if not video_ranges or any(header != "bytes=0-" for header in video_ranges):
+                raise AssertionError(f"Expected whole-resource MP4 probes: {video_ranges}")
+            video_ranges.clear()
+            auto = folder / "auto.mkv"
+            run(options.cli, auto, "--dash", f"{base_url}/probe.mpd",
+                "--video-id", "templated", "--audio-id", "ranged", env=env)
+            compare_remux(options.ffprobe, auto, reference)
+            if not video_ranges or any(header is not None for header in video_ranges):
+                raise AssertionError(f"Unexpected probe without an MP4 MIME hint: {video_ranges}")
             custom_output = folder / "custom-timescale.mp4"
             run(options.cli, custom_output, "--dash", f"{base_url}/static.mpd", "--video-only",
                 "--video-id", "templated", "--container", "mp4",

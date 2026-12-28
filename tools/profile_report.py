@@ -74,6 +74,12 @@ def report(args, trace):
             track = tracks[e["track"] - 1]
             track[0] += 1
             track[1] += e["bytes"]
+        if name == "transport.fetch" and owner[1] >= 0:
+            s = segments[owner]
+            s["fetch_end"] = max(s.get("fetch_end", 0), end)
+        if name == "io.copy" and owner[1] >= 0:
+            s = segments[owner]
+            s["first_copy"] = min(s.get("first_copy", start), start)
         if name == "wait.segment":
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "http.perform":
@@ -111,8 +117,13 @@ def report(args, trace):
         rows = [s for (i, _), s in segments.items() if i == index and "download" in s]
         if rows:
             times = sorted(s["download"] / 1e6 for s in rows)
+            early = [s["fetch_end"] - s["first_copy"] for s in rows
+                     if "first_copy" in s and s["first_copy"] < s.get("fetch_end", 0)]
             print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
                   f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
+            if early:
+                print(f"  {len(early)} segments read before fetch returned, "
+                      f"median overlap {median(early) / 1e6:.3f} ms")
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
         if "wait" in s:
             print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms")

@@ -158,7 +158,15 @@ static enum fmd_status select_track(const mpd_dash_snapshot *snapshot, int32_t p
                 return fmd_fail(error, FMD_UNSUPPORTED, "Unsupported DASH subtitle format");
             }
         }
-        if (matches) { *selected = i; return FMD_OK; }
+        if (matches) {
+            if (type != FMD_SUBTITLE &&
+                attribute_matches(snapshot, metadata.mime_type, type == FMD_VIDEO ? "video/mp4" : "audio/mp4",
+                                  false, scratch, capacity)) {
+                *format = FMD_INPUT_FMP4;
+            }
+            *selected = i;
+            return FMD_OK;
+        }
     }
     return FMD_OK;
 }
@@ -293,6 +301,12 @@ static enum fmd_status append_track(struct fmd_manifest *manifest, const mpd_das
 {
     bool single = track->kind == MPD_DASH_ADDRESS_SINGLE;
     size_t init_count = track->initialization.length > 0 ? 1u : 0u;
+    /* A MIME hint is local to the Period. Keep probing standalone files and
+     * other Periods, even if they reuse the same logical A/V input. */
+    bool fragmented_mp4 = type != FMD_SUBTITLE && format == FMD_INPUT_FMP4 && init_count != 0;
+    if (type != FMD_SUBTITLE) {
+        format = FMD_INPUT_AUTO;
+    }
     if (!single && (track->segment_count <= 0 || track->timescale <= 0)) {
         return fmd_fail(error, FMD_MANIFEST_ERROR, "DASH representation contains no media segments");
     }
@@ -346,6 +360,10 @@ static enum fmd_status append_track(struct fmd_manifest *manifest, const mpd_das
     if (init_count != 0) {
         status = copy_request(track->initialization, work->urls, track->url_bytes, &segments[0].request, error);
         segments[0].initialization = true;
+        if (fragmented_mp4) {
+            segments[0].has_group_format = true;
+            segments[0].group_format = FMD_INPUT_FMP4;
+        }
         segments[0].sequence = sequence;
     }
     for (size_t i = 0; status == FMD_OK && i < media_count; ++i) {
