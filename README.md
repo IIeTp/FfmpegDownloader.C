@@ -198,6 +198,12 @@ and the last fetch in the run, or after all fetches. The report uses the start
 of each successful submission with a known, successfully downloaded source
 segment. The final attempt defines the fetch end, so the first group includes
 retry gaps. Matroska may buffer these packets before writing a cluster.
+The longest gap between staging writes runs from the return of a nonempty
+output callback to the start of the next one, after the first media write.
+It includes submissions that trigger the next write. The report counts
+only input waits on the mux thread during the gap. A cluster can span
+several callbacks, and the trailer may rewrite metadata. The benchmark's
+`max write gap ms` is -1 when there are fewer than two such writes.
 Scheduler snapshots at dispatch and before waits show the slot limit, occupied
 slots, assigned media awaiting consumption and buffered small audio fragments.
 Slots remain occupied until the scheduler processes a completion, including

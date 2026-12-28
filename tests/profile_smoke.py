@@ -12,8 +12,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (events, FirstWrite, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
-                            ReaderBatches, receive_rates, split_waits, tail_activity)
+from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
+                            ReaderBatches, receive_rates, split_waits, StagingWrites, tail_activity)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
 
 
@@ -63,10 +63,18 @@ def check_startup(path):
     result = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     expected = {"planning ms": 1, "first video read ms": 1, "download MB/s": 1.5, "tail output I/O ms": 1.5,
                 "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1,
-                "before own fetch %": 100, "after last fetch %": 0}
+                "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
+    more = """1,io.write,0,0,200000,2500000,0,100
+1,io.write,0,0,100000,3000000,1,0
+1,io.write,0,0,600000,3500000,0,500
+1,io.write,0,0,100000,4250000,0,400"""
+    path.write_text(sample.replace("1,io.write,0,0,2000000,2500000,0,1000", more) + footer)
+    several = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if several["max write gap ms"] != 0.8:
+        raise AssertionError("incorrect gap between nonempty writes")
     # The second input stays active after the first fetch. Only count
     # packets from the first input and use the final attempt on a retry.
     attempts = """2,transport.fetch,1,1,100000,1000000,1,0
@@ -142,18 +150,35 @@ def check_waits():
         raise AssertionError("reader stall attributed to the wrong input")
 
 
-def check_first_write():
-    first = FirstWrite()
-    # A worker's segment wait may run concurrently with the mux thread.
-    # Only the latter should contribute to the delay before output.
-    for tid, op, duration, size in ((1, "io.write", 1, 1000), (1, "wait.segment", 5, 0),
-                                    (1, "ffmpeg.write", 2, 5000), (1, "wait.packet", 9, 0),
-                                    (2, "wait.segment", 7, 0), (1, "io.write", 1, 0),
-                                    (1, "wait.segment", 4, 0), (1, "ffmpeg.write", 3, 8000),
-                                    (1, "io.write", 2, 4096), (1, "ffmpeg.write", 1, 1500)):
-        first.observe(op, tid, duration, size)
-    if not first.written or (first.packets, first.size, first.wait) != (2, 13000, 13):
+def check_staging_writes():
+    writes = StagingWrites()
+
+    def event(op, start, end, size=0, thread=1):
+        return writes.observe(op, thread, start, end, size)
+
+    if event("io.write", 0, 1, 1000):
+        raise AssertionError("counted the header as media")
+    event("wait.segment", 1, 6)
+    event("ffmpeg.write", 6, 8, 5000)
+    event("wait.packet", 8, 17)
+    event("wait.segment", 9, 16, thread=2)
+    event("io.write", 17, 18)
+    event("wait.segment", 18, 22)
+    event("ffmpeg.write", 22, 42, 8000)
+    if not event("io.write", 25, 40, 4096) or writes.longest is not None:
+        raise AssertionError("expected only the first media write")
+    event("ffmpeg.write", 42, 43, 1500)
+    event("wait.packet", 43, 55)
+    event("wait.segment", 43, 54, thread=2)
+    event("io.write", 56, 57)
+    event("ffmpeg.write", 59, 85, 1800)
+    event("io.write", 70, 80, 2048)
+    event("io.write", 81, 84, 2048)
+    first, gap = writes.first, writes.longest
+    if (first.packets, first.size, first.wait) != (2, 13000, 13):
         raise AssertionError(f"incorrect initial submissions or wait time {first}")
+    if (gap.start, gap.duration, gap.packets, gap.size, gap.wait) != (40, 30, 2, 3300, 12):
+        raise AssertionError(f"incorrect staging gap {gap}")
 
 
 def check_capacity():
@@ -398,7 +423,7 @@ def main():
     check_tail()
     check_queue()
     check_waits()
-    check_first_write()
+    check_staging_writes()
     check_capacity()
     check_read_ahead()
     check_manifest()

@@ -187,7 +187,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
                  "peak storage MiB", "block reuses", "written by download %", "video wait ms",
                  "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms",
-                 "before own fetch %", "after last fetch %")
+                 "before own fetch %", "after last fetch %", "max write gap ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -308,6 +308,8 @@ def startup_times(path, kind, http=False):
     tail_io = sum(max(0, min(end, times["output.publish"]) - max(start, last)) for start, end, _ in writes)
     if not written:
         raise AssertionError("no staging writes after packet submission")
+    media_writes = [(start, end) for start, end, size in writes if size]
+    longest_gap = max(((b[0] - a[1]) / 1e6 for a, b in zip(media_writes, media_writes[1:])), default=-1)
     # Mux and transport events are grouped by thread, not by timestamp.
     last_fetch = max(requests)[0]
     located = before = after = 0
@@ -326,7 +328,7 @@ def startup_times(path, kind, http=False):
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
                reserved / 1048576, reuses, 100 * early / written, video_wait / 1e6, window_wait / 1e6,
                free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io / 1e6,
-               100 * before / located if located else -1, 100 * after / located if located else -1)
+               100 * before / located if located else -1, 100 * after / located if located else -1, longest_gap)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -540,6 +542,9 @@ def benchmark(args, root, source, kind, base, stock):
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")
+            gap = metrics[TRACE_METRICS.index("max write gap ms")]
+            if gap >= 0 and f"Longest gap between staging writes: {gap:.3f} ms" not in summary:
+                raise AssertionError("maximum write gap differs from profile report")
             before = metrics[TRACE_METRICS.index("before own fetch %")]
             after = metrics[TRACE_METRICS.index("after last fetch %")]
             if before >= 0:
