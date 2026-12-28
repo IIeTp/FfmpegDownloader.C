@@ -6,6 +6,7 @@ from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import resource
+import shutil
 from threading import Lock, Thread
 import time
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 from statistics import median
 import tempfile
 
-from smoke import compare_remux, run
+from smoke import compare_remux, probe, run
 
 
 def generate(ffmpeg, folder, seconds, size, avc):
@@ -187,7 +188,33 @@ def video_info(ffprobe, path):
                "-show_data_hash", "sha256", "-of", "csv=p=0", path).strip()
 
 
-def benchmark(args, root, source, kind, base):
+def stock_remuxes(args, root, source):
+    """Make independent timing references for the generated two-track fMP4 corpus."""
+    inputs = []
+    for index in (0, 1):
+        complete = root / f"stream{index}.mp4"
+        parts = [source / f"init-stream{index}.m4s", *sorted(source.glob(f"chunk-stream{index}-*.m4s"))]
+        with complete.open("xb") as target:
+            for part in parts:
+                with part.open("rb") as stream:
+                    shutil.copyfileobj(stream, target)
+        inputs.extend(["-i", complete])
+    outputs = []
+    for index, executable in enumerate((args.reference_ffmpeg, args.ffmpeg)):
+        output = root / f"stock-{index}.mkv"
+        run(executable, "-nostdin", "-v", "error", "-copyts", *inputs, "-map", "0:v:0", "-map", "1:a:0",
+            "-c", "copy", "-avoid_negative_ts", "make_zero", "-flush_packets", "1",
+            "-max_interleave_delta", "10000000", output)
+        outputs.append(output)
+    # AAC encoder delay can shift timestamps and change the last packet duration
+    # between FFmpeg releases. Still require byte-identical samples in the same order.
+    left, right = [probe(args.ffprobe, output) for output in outputs]
+    if left[0] != right[0] or any([p[3] for p in left[1][k]] != [p[3] for p in right[1][k]] for k in left[1]):
+        raise AssertionError("FFmpeg versions produced different streams or packet data")
+    return outputs
+
+
+def benchmark(args, root, source, kind, base, stock):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
     outputs = [root / f"{kind}-{i}.{extension}" for i in range(2)]
@@ -222,7 +249,11 @@ def benchmark(args, root, source, kind, base):
             if cycle:
                 samples[i].append(startup_times(trace, kind) if args.startup else timing)
         if not cycle or cycle == args.runs:
-            compare_remux(args.ffprobe, outputs[1], outputs[0])
+            if stock and kind != "hls":
+                for actual, expected in zip(outputs, stock):
+                    compare_remux(args.ffprobe, actual, expected)
+            else:
+                compare_remux(args.ffprobe, outputs[1], outputs[0])
             if not cycle:
                 previous, current = [video_info(args.ffprobe, output) for output in outputs]
                 if args.avc and args.fixtures is None and kind != "hls":
@@ -277,6 +308,8 @@ def main():
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--reference", type=Path, help="another manifest-memory build, default: full response mode")
     parser.add_argument("--reference-runtime", type=Path, help="FFmpeg shared library directory for --reference")
+    parser.add_argument("--reference-ffmpeg", type=Path,
+                        help="check generated fMP4 to MKV timestamps against each version's stock CLI")
     parser.add_argument("--samples", type=Path, help="save raw paired measurements in a new CSV file")
     parser.add_argument("--http", action="store_true", help="compare two curl CLI builds on loopback")
     parser.add_argument("--fixtures", type=Path, help="reuse generated test files")
@@ -307,16 +340,22 @@ def main():
         parser.error("--http requires a reference CLI and does not support --progress")
     if args.reference_runtime and not args.reference:
         parser.error("--reference-runtime requires --reference")
+    if args.reference_ffmpeg and (not args.reference_runtime or args.container != "matroska"):
+        parser.error("--reference-ffmpeg requires --reference-runtime and Matroska output")
     network = (args.source_mbps, args.request_ms, args.connection_ms, args.manifest_delay_ms)
     if min(network) < 0 or (any(network) and not args.http):
         parser.error("HTTP source speed and latency options require --http and nonnegative values")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         root = Path(directory)
+        source = args.fixtures or root / "source"
         if args.fixtures is None:
+            source.mkdir()
             if args.prefer_avc:
                 args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
-            generate(args.ffmpeg, root, args.seconds, args.size, args.avc)
-        source = args.fixtures or root
+            generate(args.ffmpeg, source, args.seconds, args.size, args.avc)
+        stock = None
+        if args.reference_ffmpeg and any(k != "hls" for k in args.kinds):
+            stock = stock_remuxes(args, root, source)
         server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms, args.connection_ms)
         with (server if args.http else nullcontext()) as base, \
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
@@ -326,7 +365,7 @@ def main():
                 writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "connection ms",
                                  "manifest ms", "chunk us", "pair", "build", *labels))
             for kind in args.kinds:
-                samples = benchmark(args, root, source, kind, base)
+                samples = benchmark(args, root, source, kind, base, stock)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for label, metrics in zip(("reference", "candidate"), values):

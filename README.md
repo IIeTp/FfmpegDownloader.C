@@ -43,6 +43,12 @@ directory. A single executable built for both ABIs can be used as both runners. 
 `ffprobe` checks both outputs. Use the same filesystem and Release builds with tracing disabled
 for wall and CPU comparisons. `--samples` writes all measured pairs to a new CSV.
 
+FFmpeg releases can handle AAC priming differently. For the generated fMP4 fixtures
+remuxed to Matroska, supply `--reference-ffmpeg /path/to/old/ffmpeg` along with
+`--reference-runtime` and `--ffmpeg /path/to/current/ffmpeg` to validate each output
+against its own stock FFmpeg remux. This checks exact timestamps and durations within
+each version and packet hashes across versions. The default compares outputs directly.
+
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
 Run `manifest_bench.py --startup` with profiling builds to compare the time from the first segment
