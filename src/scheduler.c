@@ -116,6 +116,28 @@ static size_t single_video(const struct fmd_session *session)
     return index;
 }
 
+static size_t video_positions(const struct fmd_input_data *video, size_t slots, size_t positions,
+                              size_t budget)
+{
+    /* With aligned audio and video, half a window can already be occupied
+     * by video. Count the video fragments beyond that share, including the
+     * next request as video. Retain the conservative estimate on skewed
+     * timelines and when even half a window would exceed the allowance. */
+    size_t half = slots / 2;
+    if (half < 2 || video->assigned == 0 || video->largest_video_fragment > budget / half) {
+        return positions;
+    }
+    size_t assigned = video->segments[video->assigned - 1].media_assigned;
+    size_t consumed = video->consumed_prefix == 0 ? 0 :
+        video->segments[video->consumed_prefix - 1].media_assigned;
+    size_t pending = assigned - consumed;
+    if (pending < half) {
+        return positions;
+    }
+    size_t extra = pending - half + 1;
+    return extra < positions ? extra : positions;
+}
+
 static bool window_full(const struct fmd_session *session, size_t slots)
 {
     size_t window = slots < 2 ? 2 : slots;
@@ -128,17 +150,17 @@ static bool window_full(const struct fmd_session *session, size_t slots)
         extra >= slots || extra >= max_extra || extra >= session->buffered_audio) {
         return true;
     }
-    /* Each extra position costs one mean audio fragment. With separate
-     * video still to fetch, also consider a larger allowance that pays
-     * for a video fragment of the largest size observed so far per position. */
+    /* Charge every extra position at least one mean audio fragment.
+     * Price video at the largest fragment observed so far. */
     size_t positions = extra + 1;
     size_t allowance = extra < slots / 2 && extra < 10 ? FMD_AUDIO_LOOKAHEAD_BYTES : 0;
     size_t index = single_video(session);
     if (index != SIZE_MAX) {
         const struct fmd_input_data *video = &session->inputs[index];
+        size_t charged = video_positions(video, slots, positions, pair_budget);
         if (video->largest_video_fragment != 0 && video->assigned < session->plan->inputs[index].segment_count &&
-            video->largest_video_fragment <= pair_budget / positions) {
-            size_t remaining = pair_budget - positions * (size_t)video->largest_video_fragment;
+            video->largest_video_fragment <= pair_budget / charged) {
+            size_t remaining = pair_budget - charged * (size_t)video->largest_video_fragment;
             if (remaining > allowance) {
                 allowance = remaining;
             }

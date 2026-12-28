@@ -582,6 +582,16 @@ static void record_progress(void *opaque, const struct fmd_progress *progress)
     *(struct fmd_progress *)opaque = *progress;
 }
 
+/* The caller holds session->mutex and keeps the consumer idle. */
+static void wait_for_completions(struct fmd_session *session, size_t target)
+{
+    uint64_t start = fmd_clock_us();
+    while ((session->completed < target || session->active_count != 0) &&
+           !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
+        fmd_poll_wait(&session->changed, &session->mutex);
+    }
+}
+
 enum lookahead_layout { one_pair, two_audio, two_video };
 
 static bool check_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes,
@@ -624,11 +634,7 @@ static bool check_lookahead(size_t slots, size_t limit, size_t bytes, size_t vid
     if (status == FMD_OK) {
         /* Hold every payload until the scheduler has processed all completions. */
         fmd_lock(&session->mutex);
-        uint64_t start = fmd_clock_us();
-        while ((session->completed < limit || session->active_count != 0) &&
-               !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
-            fmd_poll_wait(&session->changed, &session->mutex);
-        }
+        wait_for_completions(session, limit);
         size_t eligible = bytes > 320 * 1024 ? 0 : limit - (layout == two_video ? 2 : 1);
         bool bounded = session->outstanding_media == limit && session->buffered_audio == eligible &&
             session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == videos * (layout == two_video ? 2u : 1u);
@@ -658,6 +664,49 @@ static bool check_lookahead(size_t slots, size_t limit, size_t bytes, size_t vid
 static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes)
 {
     return check_lookahead(slots, limit, bytes, video_bytes, one_pair);
+}
+
+static bool aligned_lookahead(size_t video_bytes, size_t limit)
+{
+    enum { count = 6 };
+    struct fmd_segment video[count], audio[count];
+    for (size_t i = 0; i < count; ++i) {
+        video[i] = (struct fmd_segment){.request = {.url = "http://fixture/V"}, .duration_us = 100000};
+        audio[i] = (struct fmd_segment){
+            .request = {.url = "http://fixture/a", .expected_length = 128 * 1024}, .duration_us = 100000
+        };
+    }
+    const struct fmd_input inputs[] = {
+        {.segments = video, .segment_count = count, .format = FMD_INPUT_FMP4},
+        {.segments = audio, .segment_count = count, .format = FMD_INPUT_FMP4}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, 4)) {
+        return false;
+    }
+    fixture.inputs[0].video = true;
+    /* Retain an earlier high-water mark without allocating large test payloads. */
+    fixture.inputs[0].largest_video_fragment = video_bytes;
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    for (size_t i = 0; status == FMD_OK && i < count; ++i) {
+        if (i < 2) {
+            fmd_lock(&session->mutex);
+            wait_for_completions(session, limit + 2 * i);
+            bool bounded = session->outstanding_media == limit &&
+                session->inputs[0].assigned == i + (limit + 1) / 2;
+            fmd_unlock(&session->mutex);
+            if (!bounded) {
+                status = fmd_fail(&error, FMD_MEDIA_ERROR, "Unexpected aligned video lookahead");
+                break;
+            }
+        }
+        if (!consume_marker(session, 0, i, 'V') || !consume_marker(session, 1, i, 'a')) {
+            status = FMD_MEDIA_ERROR;
+        }
+    }
+    return finish(&fixture, status, &error) && session->outstanding_media == 0;
 }
 
 static bool reuses_consumed_video_block(bool audio_first)
@@ -861,7 +910,9 @@ int main(void)
         check_lookahead(20, 36, 80 * 1024, 944 * 1024, two_audio) &&
         check_lookahead(20, 35, 80 * 1024, 944 * 1024 + 1, two_audio) &&
         check_lookahead(20, 24, 80 * 1024, 0, two_audio) &&
-        check_lookahead(20, 24, 80 * 1024, 944 * 1024, two_video);
+        check_lookahead(20, 24, 80 * 1024, 944 * 1024, two_video) &&
+        /* Two additional video charges and three 128 KiB audio charges fit exactly. */
+        aligned_lookahead(8000 * 1024, 7) && aligned_lookahead(8000 * 1024 + 1, 6);
     bool reuse = reuses_consumed_video_block(false) && reuses_consumed_video_block(true);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
