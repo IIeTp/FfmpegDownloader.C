@@ -136,6 +136,18 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             thread.join()
 
 
+TIMING_METRICS = ("wall ms", "cpu ms")
+USAGE_METRICS = ("system ms", "minor faults", "voluntary switches", "involuntary switches")
+
+
+def http_usage(before, after):
+    """Only cumulative child counters can be differenced between successive runs."""
+    system = after.ru_stime - before.ru_stime
+    cpu = after.ru_utime - before.ru_utime + system
+    return (cpu * 1000, system * 1000, after.ru_minflt - before.ru_minflt,
+            after.ru_nvcsw - before.ru_nvcsw, after.ru_nivcsw - before.ru_nivcsw)
+
+
 def http_run(args, runner, base, out, kind, env, mux_option=None, response="range"):
     url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
@@ -150,8 +162,7 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
         "--parallel", str(args.workers), "--container", args.container, env=env)
     wall = time.perf_counter() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-    return wall * 1000, cpu * 1000
+    return (wall * 1000, *http_usage(before, after))
 
 
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
@@ -257,8 +268,10 @@ def startup_times(path, kind, http=False):
     return metrics
 
 
-def trace_labels(args):
-    return TRACE_METRICS + (HTTP_METRICS if args.http else ())
+def sample_labels(args):
+    if args.startup:
+        return TRACE_METRICS + (HTTP_METRICS if args.http else ())
+    return TIMING_METRICS + (USAGE_METRICS if args.http else ())
 
 
 def run_order(pair):
@@ -481,9 +494,10 @@ def benchmark(args, root, source, kind, base, stock):
             broken = root / "truncated.csv"
             broken.write_text(text[:-12])
             run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", broken, expect_success=False)
+    labels = sample_labels(args)
     if args.startup and args.runs:
         print(f"{kind:9} from first segment request (n={args.runs})")
-        for k, label in enumerate(trace_labels(args)):
+        for k, label in enumerate(labels):
             before, after = [median(row[k] for row in sample) for sample in samples]
             print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
     elif args.runs:
@@ -491,9 +505,12 @@ def benchmark(args, root, source, kind, base, stock):
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
+        if args.http:
+            for k, label in enumerate(USAGE_METRICS, len(TIMING_METRICS)):
+                before, after = [median(row[k] for row in sample) for sample in samples]
+                print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
     if args.runs > 1:
-        labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
-        timings = ("manifest to packet ms", "first media write ms", "manifest to publish ms") if args.startup else labels
+        timings = ("manifest to packet ms", "first media write ms", "manifest to publish ms") if args.startup else TIMING_METRICS
         for label in timings:
             change, deviation, shorter = paired_timing(samples, labels.index(label))
             print(f"  Paired {label:22} {change:+9.3f}  MAD {deviation:8.3f}  shorter in {shorter}/{args.runs}")
@@ -593,7 +610,7 @@ def main():
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
                 writer = csv.writer(stream)
-                labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
+                labels = sample_labels(args)
                 writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps", "hls interleave",
                                  "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",

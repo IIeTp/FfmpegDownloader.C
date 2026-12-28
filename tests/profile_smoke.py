@@ -6,13 +6,14 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import events, manifest_activity, pipeline_activity, read_ahead, split_waits
-from manifest_bench import paired_timing, run_order
+from manifest_bench import http_usage, paired_timing, run_order, sample_labels
 
 
 def check_pairs():
@@ -26,6 +27,19 @@ def check_pairs():
         raise AssertionError("incorrect paired timing or median absolute deviation")
     if paired_timing([before, after], 0) != (0, 0, 0):
         raise AssertionError("ties counted as wins")
+
+
+def check_usage():
+    before = SimpleNamespace(ru_utime=1, ru_stime=0.25, ru_minflt=20, ru_nvcsw=7, ru_nivcsw=14)
+    after = SimpleNamespace(ru_utime=1.5, ru_stime=0.375, ru_minflt=29, ru_nvcsw=15, ru_nivcsw=17)
+    args = SimpleNamespace(http=True, startup=False)
+    row = dict(zip(sample_labels(args), (700, *http_usage(before, after)), strict=True))
+    if row != {"wall ms": 700, "cpu ms": 625, "system ms": 125, "minor faults": 9,
+               "voluntary switches": 8, "involuntary switches": 3}:
+        raise AssertionError(f"incorrect HTTP process counters: {row}")
+    args.http = False
+    if sample_labels(args) != ("wall ms", "cpu ms"):
+        raise AssertionError("memory transport does not collect child usage")
 
 
 def check_waits():
@@ -163,6 +177,7 @@ def check_http_details(trace):
 
 def main():
     check_pairs()
+    check_usage()
     check_waits()
     check_read_ahead()
     check_manifest()

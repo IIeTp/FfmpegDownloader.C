@@ -41,7 +41,10 @@ the candidate took less time. Negative differences mean shorter times. The CSV `
 column gives each build's position within its pair, starting at one.
 Without a reference it compares whole responses to validated ranges. Timings include output I/O.
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
-counts the client process only. The server shares `--source-MBps` across connections (decimal MB/s,
+counts the client process only. Without `--startup`, HTTP runs also report system CPU
+time, minor page faults and voluntary and involuntary context switches for the client.
+System CPU time is included in total CPU time. These counters require no tracing build.
+The server shares `--source-MBps` across connections (decimal MB/s,
 default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
 `--request-ms` adds latency per HTTP response, `--connection-ms` adds a delay on the first
 request of each connection and `--manifest-delay-ms` adds playlist latency.
