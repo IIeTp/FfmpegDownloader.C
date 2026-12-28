@@ -263,7 +263,9 @@ def check_pages(trace):
             valid = (row["bytes"] == 0 and row["worker_limit"] == 20 and row["occupied_slots"] == 15
                      and row["pending_media"] == index + 10 and row["buffered_audio"] == 4)
         else:
-            valid = row["bytes"] == offset - 2 and row["worker_limit"] == ""
+            # Plain events leave each group of optional CSV fields empty.
+            valid = row["bytes"] == offset - 2 and all(row[name] == "" for name in (
+                "pts", "lookup_us", "user_us", "accepted_offset", "demux_position", "worker_limit", "buffered_audio"))
         if not valid:
             raise AssertionError(f"incorrect data at event {count}")
     if count != 50001:

@@ -137,6 +137,12 @@ static void export_profile(void)
             fprintf(file, "%zu,%zu,%zu,%s,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%zu,%zu,%zu,%" PRIu64 ",%d",
                     p->thread, p->first + i, e->parent, e->name, e->function, e->start - origin, e->wall, e->cpu,
                     e->owner.input, e->owner.segment, e->owner.track, e->bytes, e->status);
+            bool root = p->thread == 1 && p->first + i == 1;
+            if (e->detail == BASIC && !root) {
+                /* Packet, HTTP, process, attempt, demux position and queue. */
+                fputs(",,,,," ",,,,,," ",,,,,,,,,,,," ",," "," ",,,,\n", file);
+                continue;
+            }
             if (e->detail == PACKET)
                 fprintf(file, ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%d,%d", e->extra->packet.pts,
                         e->extra->packet.dts, e->extra->packet.duration, e->extra->packet.num, e->extra->packet.den);
@@ -147,7 +153,7 @@ static void export_profile(void)
                     fprintf(file, ",%" PRId64, e->extra->http[j]);
             else
                 fputs(",,,,,,", file);
-            if (p->thread == 1 && p->first + i == 1)
+            if (root)
                 export_usage(file);
             else
                 fputs(",,,,,,,,,,,,", file);
