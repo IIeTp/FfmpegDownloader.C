@@ -1,5 +1,6 @@
 #include "curl_transport.h"
 #include "manifest.h"
+#include "profile.h"
 
 #include <curl/curl.h>
 #include <inttypes.h>
@@ -438,7 +439,24 @@ static char *resolve_redirect(CURL *easy)
 
 static enum fmd_status fetch_response(struct curl_fetch *fetch, char **redirect, struct fmd_error *error)
 {
-    CURLcode result = curl_easy_perform(fetch->easy);
+    CURLcode result;
+    {
+        FMD_SCOPE("http.perform");
+        result = curl_easy_perform(fetch->easy);
+#ifdef FMD_PROFILE
+        if (fmd_scope_.event != NULL) {
+            const CURLINFO keys[] = {CURLINFO_NAMELOOKUP_TIME_T, CURLINFO_CONNECT_TIME_T,
+                                     CURLINFO_APPCONNECT_TIME_T, CURLINFO_STARTTRANSFER_TIME_T, CURLINFO_TOTAL_TIME_T};
+            int64_t times[5];
+            for (size_t i = 0; i < 5; ++i) {
+                curl_off_t value;
+                times[i] = curl_easy_getinfo(fetch->easy, keys[i], &value) == CURLE_OK ? value : -1;
+            }
+            fmd_profile_http(fmd_scope_, times);
+            FMD_VALUES(0, result);
+        }
+#endif
+    }
     if (result == CURLE_ABORTED_BY_CALLBACK || cancelled(fetch->receiver)) {
         return curl_error(error, FMD_CANCELLED, "Download cancelled");
     }

@@ -16,6 +16,37 @@ The optional progress callback receives ordered events with a session ID and seq
 
 An empty optional subtitle track is omitted before execution. Progress snapshots use `input_indices` and `track_indices` to map compacted or reordered arrays back to the supplied plan. A null mapping means the corresponding array keeps its original indices. Request and dispatch indices still refer to the supplied plan.
 
+## Profile the manifest pipeline
+
+With a POSIX test build, enable `FMD_BUILD_MANIFEST_ADAPTER` and optionally `FMD_BUILD_CURL_TESTS`.
+The `manifest-memory` runner preloads generated resources before timing `fmd_run_manifest`.
+It exercises the regular receiver callbacks, streaming byte ranges and staged file publication.
+For DASH, configure MPDParser.C as described below. Use `--kinds hls hls-fmp4` for HLS only.
+
+```sh
+python3 tests/manifest_bench.py --cli build/manifest-memory --reference baseline/manifest-memory --runs 7
+python3 tests/manifest_bench.py --cli build/manifest-memory --avc --workers 4 --delay-us 250 --progress
+```
+
+Set `FMD_TEST_FFMPEG_DIR` to the runtime library directory. The script alternates build order
+and compares packet hashes, PTS, DTS and durations after warm-up and at the end.
+Without a reference it compares whole responses to validated ranges. Timings include output I/O.
+Use the same filesystem and a Release build with tracing disabled for comparisons.
+
+For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
+Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
+
+```sh
+FMD_PROFILE=run.csv FMD_PROFILE_PACKETS=1 build/ffmpeg-downloader output.mkv --hls "$URL"
+python3 tools/profile_report.py run.csv --segment 0 1 --trace timeline.json
+```
+
+The report uses zero-based input, segment ordinal and track indices. CSV indices start at one
+and zero means unknown. A packet can span reads, so segment attribution is limited to known
+byte transfers. Thread times overlap. Self time excludes nested events on the same thread.
+Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Traces are held in memory until exit
+(default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). The report rejects incomplete traces.
+
 ## Supply the transport
 
 Set `plan.transport` to an `fmd_transport` with your own synchronous `fetch` function and context. It may use any C downloader that meets the URL, byte range and cancellation contract. Calls can overlap up to the configured parallelism. A zero plan value selects four slots. Supply a runtime snapshot callback for live slot and bandwidth changes and optionally subscribe/unsubscribe callbacks for immediate notification.

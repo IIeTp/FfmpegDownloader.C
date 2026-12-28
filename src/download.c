@@ -97,6 +97,8 @@ static void publish(struct transfer_sink *sink, struct fmd_buffer *buffer)
     if (buffer->head == NULL) {
         return;
     }
+    FMD_SCOPE("buffer.publish");
+    FMD_VALUES(buffer->length, sink->streaming);
     struct fmd_buffer *destination = &sink->segment->published;
     if (destination->tail == NULL) {
         destination->head = buffer->head;
@@ -179,6 +181,8 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
     if (bandwidth == 0 || bytes == 0) {
         return true;
     }
+    FMD_SCOPE("bandwidth.reserve");
+    FMD_VALUES(bytes, 0);
     fmd_lock(&session->mutex);
     uint64_t generation = session->bandwidth_generation;
     uint64_t due = 0;
@@ -211,6 +215,7 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
             return true;
         }
         uint64_t wait = due - now;
+        FMD_SCOPE("wait.bandwidth");
         fmd_wait_ms(&session->changed, &session->mutex, wait > 50000 ? 50 : (uint32_t)((wait + 999) / 1000));
     }
     fmd_unlock(&session->mutex);
@@ -220,6 +225,8 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
 static enum fmd_status append_body(void *opaque, const void *data, size_t length)
 {
     struct transfer_sink *sink = opaque;
+    FMD_SCOPE("download.receive");
+    FMD_VALUES(length, 0);
     struct fmd_buffer *buffer = &sink->buffer;
     if (sink->error != FMD_OK) {
         return sink->error;
@@ -240,7 +247,12 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
     while (length > 0) {
         struct fmd_block *tail = buffer->tail;
         if (tail == NULL || tail->length == sizeof(tail->data)) {
-            struct fmd_block *block = malloc(sizeof(*block));
+            struct fmd_block *block;
+            {
+                FMD_SCOPE("buffer.alloc");
+                block = malloc(sizeof(*block));
+                FMD_VALUES(sizeof(*block), block == NULL);
+            }
             if (block == NULL) {
                 return sink->error = FMD_OUT_OF_MEMORY;
             }
@@ -259,6 +271,9 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         size_t chunk = length < available ? length : available;
         memcpy(tail->data + tail->length, source, chunk);
         tail->length += chunk;
+#ifdef FMD_PROFILE
+        buffer->length += chunk;
+#endif
         sink->received += chunk;
         if (sink->session->plan->progress != NULL) {
             (void)atomic_fetch_add_explicit(&sink->session->inputs[sink->input_index].retained_bytes, chunk,
@@ -305,8 +320,11 @@ static void share_initialization(struct fmd_input_data *input, const struct fmd_
 void fmd_download_worker(void *opaque)
 {
     struct fmd_session *session = opaque;
+    FMD_SCOPE("download");
     struct fmd_work work;
     while (fmd_take_work(session, &work)) {
+        FMD_SCOPE("download.segment", .input = fmd_profile_index(session->input_indices, work.input),
+                  .segment = work.ordinal + 1);
         const struct fmd_input *input = &session->plan->inputs[work.input];
         const struct fmd_segment *segment = &input->segments[work.ordinal];
         struct fmd_request request = segment->request;
@@ -376,6 +394,7 @@ void fmd_download_worker(void *opaque)
             }
         }
         fmd_unlock(&session->mutex);
+        FMD_VALUES(sink.received, status);
         fmd_release_payload(session, work.input, sink.buffer.head);
     }
 }
@@ -414,6 +433,8 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
             fmd_unlock(&session->mutex);
             return 0;
         }
+        FMD_SCOPE("wait.segment", .input = fmd_profile_index(session->input_indices, input_index),
+                  .segment = ordinal + 1);
         fmd_wait(&session->changed, &session->mutex);
     }
     fmd_unlock(&session->mutex);
@@ -435,6 +456,8 @@ int fmd_read_segment_blocks(struct fmd_session *session, size_t input, size_t or
 
 void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_t ordinal)
 {
+    FMD_SCOPE("reader.consumed", .input = fmd_profile_index(session->input_indices, input_index),
+              .segment = ordinal + 1);
     fmd_lock(&session->mutex);
     struct fmd_input_data *input = &session->inputs[input_index];
     const struct fmd_input *descriptor = &session->plan->inputs[input_index];

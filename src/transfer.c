@@ -240,7 +240,8 @@ static enum fmd_status attempt_fetch(const struct fmd_transport *transport, stru
     struct fmd_receiver reader = {
         .context = transfer, .begin = begin_transfer, .write = write_transfer, .is_cancelled = transfer_cancelled
     };
-    enum fmd_status status = transport->fetch(transport->context, request, &reader, error);
+    enum fmd_status status;
+    FMD_MEASURE("transport.fetch", status = transport->fetch(transport->context, request, &reader, error));
     if (transfer->failure != FMD_OK) {
         status = transfer->failure;
     }

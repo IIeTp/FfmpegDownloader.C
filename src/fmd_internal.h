@@ -3,6 +3,7 @@
 
 #include "ffmpeg_downloader.h"
 #include "platform.h"
+#include "profile.h"
 #include <stdatomic.h>
 #include <stdio.h>
 

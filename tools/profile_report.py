@@ -1,0 +1,138 @@
+"""Summarize one FMD_PROFILE run. All displayed plan indices start at zero."""
+
+import argparse
+from collections import defaultdict
+import csv
+import json
+from pathlib import Path
+from statistics import median
+
+
+def events(path):
+    """Validate per-thread preorder and intervals while streaming the trace."""
+    stacks = defaultdict(list)
+    last = defaultdict(int)
+    finish = defaultdict(int)
+    with path.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        for row in reader:
+            if row["thread"] == "# complete":
+                if next(reader, None) is not None or not last:
+                    raise ValueError("unexpected footer")
+                return
+            if row["thread"].startswith("#"):
+                break
+            if None in row or None in row.values():
+                raise ValueError(f"invalid row {reader.line_num}")
+            e = {k: v if k in ("operation", "function") or not v else int(v) for k, v in row.items()}
+            tid = e["thread"]
+            stack = stacks[tid]
+            start = e["start_ns"]
+            end = start + e["wall_ns"]
+            if e["id"] != last[tid] + 1 or e["wall_ns"] < 0:
+                raise ValueError(f"invalid event {reader.line_num}")
+            last[tid] += 1
+            while stack and stack[-1]["id"] != e["parent"]:
+                finish[tid] = stack.pop()["end"]
+            if (not stack and e["parent"]) or start < finish[tid]:
+                raise ValueError(f"missing parent or overlapping siblings at {reader.line_num}")
+            if stack and (start < stack[-1]["start_ns"] or end > stack[-1]["end"]):
+                raise ValueError(f"event outside parent at {reader.line_num}")
+            e["end"] = end
+            e["role"] = stack[0]["operation"] if stack else e["operation"]
+            e["caller"] = stack[-1]["operation"] if stack else ""
+            stack.append(e)
+            yield e
+    raise ValueError("incomplete trace, check FMD_PROFILE_LIMIT_MIB and disk space")
+
+
+def report(args, trace):
+    totals = defaultdict(lambda: [0, 0, 0, 0])
+    roots = defaultdict(int)
+    tracks = defaultdict(lambda: [0, 0])
+    moments = {}
+    segments = defaultdict(dict)
+    http = defaultdict(list)
+    if trace:
+        trace.write("[")
+    separator = ""
+    for e in events(args.profile):
+        name, role = e["operation"], e["role"]
+        owner = e["input"] - 1, e["segment"] - 1
+        start, end = e["start_ns"], e["end"]
+        if not e["parent"]:
+            roots[role] += e["cpu_ns"]
+        if name in ("run", "download.segment", "ffmpeg.write", "output.publish"):
+            moments[name] = min(moments.get(name, start), start)
+        if name == "download.segment":
+            moments["last download"] = max(moments.get("last download", end), end)
+            segments[owner]["bytes"] = e["bytes"]
+            segments[owner]["download"] = e["wall_ns"]
+        if name == "io.write" and e["caller"] == "ffmpeg.write":
+            moments["first packet I/O"] = min(moments.get("first packet I/O", start), start)
+        if name == "ffmpeg.write":
+            track = tracks[e["track"] - 1]
+            track[0] += 1
+            track[1] += e["bytes"]
+        if name == "wait.segment":
+            segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
+        if name == "http.perform":
+            for key in ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us"):
+                if e[key] != "" and e[key] > 0:
+                    http[key].append(e[key])
+        row = totals[role, name]
+        row[0] += 1
+        row[1] += e["wall_ns"]
+        row[2] += e["wall_ns"]
+        row[3] += e["bytes"]
+        if e["caller"]:
+            totals[role, e["caller"]][2] -= e["wall_ns"]
+        if args.segment and owner == tuple(args.segment):
+            print(f"{start / 1e6:10.3f} ms  {e['thread']:3}  {name:24} {e['wall_ns'] / 1e3:10.2f} us"
+                  f"  bytes={e['bytes']} status={e['status']}")
+        if trace:
+            trace.write(separator)
+            separator = ",\n"
+            json.dump(dict(ph="X", pid=1, tid=e["thread"], ts=start / 1000, dur=e["wall_ns"] / 1000,
+                           name=name, cat=role, args={k: v for k, v in e.items() if v != ""}), trace)
+    if trace:
+        trace.write("]\n")
+    print("From trace start (ms):", ", ".join(f"{key} {t / 1e6:.3f}" for key, t in sorted(moments.items(),
+                                                                                           key=lambda x: x[1])))
+    print("Thread CPU (ms):", ", ".join(f"{k} {v / 1e6:.3f}" for k, v in roots.items()))
+    print("Role         Operation                   Count    Total ms     Self ms        Bytes")
+    for (role, key), (count, wall, own, size) in sorted(totals.items(), key=lambda item: -item[1][2]):
+        print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}")
+    for track, (count, size) in sorted(tracks.items()):
+        print(f"Track {track}: {count} packets, {size} bytes")
+    for key, times in http.items():
+        print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
+    for index in sorted({i for i, _ in segments}):
+        rows = [s for (i, _), s in segments.items() if i == index and "download" in s]
+        if rows:
+            times = sorted(s["download"] / 1e6 for s in rows)
+            print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
+                  f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
+    for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
+        if "wait" in s:
+            print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("--segment", type=int, nargs=2, metavar=("INPUT", "ORDINAL"))
+    parser.add_argument("--trace", type=Path, help="create a Perfetto-compatible JSON trace")
+    args = parser.parse_args()
+    try:
+        if args.trace:
+            with args.trace.open("x") as trace:
+                report(args, trace)
+        else:
+            report(args, None)
+    except (OSError, ValueError, KeyError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

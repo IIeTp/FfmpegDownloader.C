@@ -306,23 +306,28 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
         (void)close_stage(fd);
         status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not open staging stream");
     } else {
-        status = fmd_start_downloads(session, error);
+        FMD_MEASURE("download.start", status = fmd_start_downloads(session, error));
         if (status == FMD_OK) {
-            status = fmd_wait_for_mux_media(session, error);
+            FMD_MEASURE("wait.first_media", status = fmd_wait_for_mux_media(session, error));
         }
         if (status == FMD_OK) {
-            status = fmd_mux(session, file, error);
+            FMD_MEASURE("mux", status = fmd_mux(session, file, error));
         }
-        status = fmd_finish_downloads(session, status, error);
-        if (fclose(file) != 0 && status == FMD_OK) {
+        FMD_MEASURE("download.finish", status = fmd_finish_downloads(session, status, error));
+        int closed;
+        FMD_MEASURE("io.close", closed = fclose(file));
+        if (closed != 0 && status == FMD_OK) {
             status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not close staging stream");
         }
         const struct fmd_plan *plan = session->plan;
         if (status == FMD_OK && fmd_cancelled(plan)) {
             status = fmd_fail(error, FMD_CANCELLED, "Cancelled");
         }
-        if (status == FMD_OK && !publish(stage, dest, plan->overwrite)) {
-            status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not publish output. The destination may already exist");
+        if (status == FMD_OK) {
+            FMD_SCOPE("output.publish");
+            if (!publish(stage, dest, plan->overwrite)) {
+                status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not publish output. The destination may already exist");
+            }
         }
     }
 #ifdef _WIN32

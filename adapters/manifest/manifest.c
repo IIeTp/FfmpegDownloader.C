@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "profile.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -121,6 +122,7 @@ enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
                                    const struct fmd_request *request, char **data, size_t *length,
                                    char **effective_url, struct fmd_error *error)
 {
+    FMD_SCOPE("manifest.fetch");
     if (!fmd_valid_request(request)) {
         return fmd_fail(error, FMD_MANIFEST_ERROR, "Invalid manifest resource request");
     }
@@ -143,6 +145,7 @@ enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
     enum fmd_status status = options->transport->fetch(options->transport->context, &prepared, &receiver,
                                                        &transport_error);
     free(owned);
+    FMD_VALUES(reader.length, status);
     if (reader.failure != FMD_OK) {
         status = fmd_fail(error, reader.failure, "Could not receive manifest resource");
     } else if (status == FMD_OK && (reader.length == 0 ||
@@ -338,16 +341,21 @@ enum fmd_status fmd_run_manifest(const struct fmd_manifest_options *options, str
     }
 
     struct fmd_manifest manifest = {0};
-    enum fmd_status status = options->kind == FMD_HLS ?
-        fmd_hls_build(&manifest, options->url, options, error) :
-        fmd_dash_build(&manifest, options->url, options, error);
+    enum fmd_status status;
+    {
+        FMD_SCOPE(options->kind == FMD_HLS ? "manifest.hls" : "manifest.dash");
+        status = options->kind == FMD_HLS ?
+            fmd_hls_build(&manifest, options->url, options, error) :
+            fmd_dash_build(&manifest, options->url, options, error);
+        FMD_VALUES(0, status);
+    }
     if (status == FMD_OK) {
         scope_segment_requests(&manifest, options);
         plan.inputs = manifest.inputs;
         plan.input_count = manifest.input_count;
         plan.tracks = manifest.tracks;
         plan.track_count = manifest.track_count;
-        status = fmd_run(&plan, NULL, error);
+        FMD_MEASURE("run", status = fmd_run(&plan, NULL, error));
     }
     for (size_t index = 0; index < manifest.input_count; ++index) {
         struct fmd_input *input = &manifest.inputs[index];

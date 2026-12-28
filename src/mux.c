@@ -229,7 +229,11 @@ static int read_payload(void *opaque, uint8_t *destination, size_t capacity, boo
         size_t available = input->block->length - input->block_offset;
         size_t remaining = capacity - copied;
         size_t take = available < remaining ? available : remaining;
-        memcpy(destination + copied, input->block->data + input->block_offset, take);
+        {
+            FMD_SCOPE("io.copy", .segment = input->next_segment + 1);
+            memcpy(destination + copied, input->block->data + input->block_offset, take);
+            FMD_VALUES(take, 0);
+        }
         copied += take;
         input->block_offset += take;
         if (input->block_offset == input->block->length) {
@@ -244,6 +248,7 @@ static int read_payload(void *opaque, uint8_t *destination, size_t capacity, boo
 
 static int read_input(void *opaque, uint8_t *destination, int capacity)
 {
+    FMD_SCOPE("io.read");
     struct mux_input *input = opaque;
     if (interrupt_mux(input)) {
         return AVERROR_EXIT;
@@ -290,7 +295,10 @@ static int write_output(void *opaque, const uint8_t *source, int length)
 #endif
 {
     FILE *file = opaque;
-    return fwrite(source, 1, (size_t)length, file) == (size_t)length ? length : AVERROR(EIO);
+    FMD_SCOPE("io.write");
+    size_t written = fwrite(source, 1, (size_t)length, file);
+    FMD_VALUES(written, written != (size_t)length);
+    return written == (size_t)length ? length : AVERROR(EIO);
 }
 
 static int64_t tell_output(FILE *file)
@@ -552,11 +560,12 @@ static int open_epoch(struct mux_input *input)
         input->format->probesize = 64 * 1024;
         input->format->max_analyze_duration = 1000000;
     }
-    int result = open_demux(input, format, &state->cenc);
+    int result;
+    FMD_MEASURE("ffmpeg.open", result = open_demux(input, format, &state->cenc));
     if (result < 0) {
         return result;
     }
-    result = avformat_find_stream_info(input->format, NULL);
+    FMD_MEASURE("ffmpeg.probe", result = avformat_find_stream_info(input->format, NULL));
     if (input->read_error < 0 || result < 0) {
         return input->read_error < 0 ? input->read_error : result;
     }
@@ -932,6 +941,8 @@ static int unique_cue(struct mux_input *input, int track)
 static int prepare_packet(struct mux_input *input, int track_index, AVRational source_base)
 {
     AVPacket *packet = input->pending;
+    FMD_SCOPE("packet.prepare", .track = fmd_profile_index(input->session->track_indices, track_index));
+    FMD_VALUES(packet->size, 0);
     struct mux_track *track = &input->tracks[track_index];
     int64_t timestamp = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
     bool media_timestamp = timestamp != AV_NOPTS_VALUE;
@@ -1017,7 +1028,12 @@ static int read_pending(struct mux_input *input)
 {
     struct fmd_session *session = input->session;
     while (!interrupt_mux(input)) {
-        int result = av_read_frame(input->format, input->pending);
+        int result;
+        {
+            FMD_SCOPE("ffmpeg.read");
+            result = av_read_frame(input->format, input->pending);
+            FMD_VALUES(result < 0 ? 0 : input->pending->size, result);
+        }
         if (input->read_error < 0) {
             return input->read_error;
         }
@@ -1077,6 +1093,7 @@ static void run_reader(void *opaque)
 {
     struct mux_input *input = opaque;
     struct fmd_session *session = input->session;
+    FMD_SCOPE("reader", .input = fmd_profile_index(session->input_indices, input->input_index));
     input->pending = av_packet_alloc();
     input->placeholder_codec = input->pending == NULL ? AV_CODEC_ID_NONE : subtitle_placeholder(input);
     int result = input->pending == NULL ? AVERROR(ENOMEM) :
@@ -1089,7 +1106,7 @@ static void run_reader(void *opaque)
         // The output description is complete. Open the decoder on the first
         // read request, which can wait for subtitle bytes on this worker.
         while (!input->requested && !interrupt_mux(input)) {
-            fmd_wait(&input->read_requested, &session->mutex);
+            FMD_MEASURE("wait.reader_request", fmd_wait(&input->read_requested, &session->mutex));
         }
         if (!interrupt_mux(input)) {
             fmd_unlock(&session->mutex);
@@ -1104,7 +1121,7 @@ static void run_reader(void *opaque)
     }
     while (result >= 0 && !interrupt_mux(input)) {
         if (!input->requested || input->ready) {
-            fmd_wait(&input->read_requested, &session->mutex);
+            FMD_MEASURE("wait.reader_request", fmd_wait(&input->read_requested, &session->mutex));
             continue;
         }
         fmd_unlock(&session->mutex);
@@ -1140,7 +1157,7 @@ static int await_open(const struct fmd_plan *plan, struct mux_input *inputs, str
             fmd_unlock(&session->mutex);
             return result < 0 || !stopped ? result : AVERROR_EXIT;
         }
-        fmd_poll_wait(session->mux_result_ready, &session->mutex);
+        FMD_MEASURE("wait.reader_open", fmd_poll_wait(session->mux_result_ready, &session->mutex));
         fmd_unlock(&session->mutex);
     }
 }
@@ -1286,7 +1303,7 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
             }
         }
         if (next == NULL) {
-            fmd_poll_wait(session->mux_result_ready, &session->mutex);
+            FMD_MEASURE("wait.packet", fmd_poll_wait(session->mux_result_ready, &session->mutex));
             fmd_unlock(&session->mutex);
             continue;
         }
@@ -1295,7 +1312,8 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
         next->requested = false;
         fmd_unlock(&session->mutex);
         if (drain) {
-            int result = av_interleaved_write_frame(output, NULL);
+            int result;
+            FMD_MEASURE("ffmpeg.drain", result = av_interleaved_write_frame(output, NULL));
             if (result < 0) {
                 return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not drain FFmpeg interleaver.");
             }
@@ -1305,7 +1323,13 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
         size_t track_index = (size_t)packet->stream_index;
         int64_t dts = packet->dts;
         AVRational time_base = next->pending_time_base;
-        int result = av_interleaved_write_frame(output, packet);
+        int result;
+        {
+            FMD_SCOPE("ffmpeg.write", .input = fmd_profile_index(session->input_indices, next->input_index));
+            FMD_PACKET(fmd_profile_index(session->track_indices, track_index), packet, time_base);
+            FMD_VALUES(packet->size, 0);
+            result = av_interleaved_write_frame(output, packet);
+        }
         if (result < 0) {
             return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not write media packet.");
         }
@@ -1413,7 +1437,7 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
         result = fmd_output_options(&options, plan);
     }
     if (result >= 0) {
-        result = avformat_write_header(format, &options);
+        FMD_MEASURE("ffmpeg.header", result = avformat_write_header(format, &options));
     }
     if (result >= 0 && av_dict_count(options) != 0) {
         result = AVERROR_OPTION_NOT_FOUND;
@@ -1441,7 +1465,7 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     format->io_open = reopen_staged_output;
     format->io_close2 = close_staged_output;
-    result = av_write_trailer(format);
+    FMD_MEASURE("ffmpeg.trailer", result = av_write_trailer(format));
     avio_flush(io);
     if (result >= 0) {
         result = io->error;

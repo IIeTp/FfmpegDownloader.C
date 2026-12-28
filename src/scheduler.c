@@ -295,6 +295,7 @@ static bool ensure_workers(struct fmd_session *session, size_t slots)
 static void schedule(void *opaque)
 {
     struct fmd_session *session = opaque;
+    FMD_SCOPE("scheduler");
     bool downloaded = false;
     for (;;) {
         fmd_lock(&session->mutex);
@@ -343,6 +344,9 @@ static void schedule(void *opaque)
             if (!session->plan->inputs[index].segments[work.ordinal].initialization) {
                 ++session->outstanding_media;
             }
+            FMD_SCOPE("scheduler.dispatch", .input = fmd_profile_index(session->input_indices, index),
+                      .segment = work.ordinal + 1);
+            FMD_VALUES(0, reason);
             ++session->active_count;
             session->assigned_work[session->work_write++] = work;
             fmd_signal(&session->changed);
@@ -354,6 +358,7 @@ static void schedule(void *opaque)
         }
         if (session->finished_read == session->finished_count && session->runtime_event == event &&
             !session->progress_pending) {
+            FMD_SCOPE(session->active_count < slots && session->remaining_to_assign ? "wait.window" : "wait.scheduler");
             if (session->plan->runtime_settings == NULL || session->runtime_watched) {
                 fmd_wait(&session->changed, &session->mutex);
             } else {
@@ -430,6 +435,7 @@ bool fmd_take_work(struct fmd_session *session, struct fmd_work *work)
     fmd_lock(&session->mutex);
     while (session->work_read == session->work_write && !fmd_session_cancelled(session) &&
            session->remaining_to_assign != 0) {
+        FMD_SCOPE("wait.work");
         fmd_wait(&session->changed, &session->mutex);
     }
     bool ready = !fmd_session_cancelled(session) && session->work_read != session->work_write;

@@ -1,6 +1,7 @@
 #include "ffmpeg_downloader_manifest.h"
 #include "curl_transport.h"
 #include "test_ffmpeg.h"
+#include "profile.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -56,7 +57,9 @@ static void usage(FILE *output)
 
 static int run_cli(int argc, char **argv)
 {
-    fmd_test_load_ffmpeg();
+    fmd_profile_start();
+    FMD_SCOPE("cli");
+    FMD_MEASURE("runtime.load", fmd_test_load_ffmpeg());
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         usage(stdout);
         return 0;
