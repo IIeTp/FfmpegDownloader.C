@@ -47,6 +47,7 @@ struct mux_track {
     int64_t last_dts;
     int64_t written_us;
     int64_t previous_queue_timestamp;
+    int64_t next_aac_dts;
     size_t next_in_input;
     int source_index;
     bool ended;
@@ -878,6 +879,7 @@ static int map_epoch(struct mux_input *input)
                                                              mapping->queue_base, queue_base);
         }
         mapping->queue_base = queue_base;
+        mapping->next_aac_dts = AV_NOPTS_VALUE;
         mapping->source_index = stream_index;
         input->stream_map[stream_index] = (int)index;
     }
@@ -1078,6 +1080,42 @@ static int unique_cue(struct mux_input *input, int track)
     return 1;
 }
 
+/* libavformat can finish probing before it fills the first audio
+ * PES's empty timestamps. A single AAC frame at 48 kHz spans exactly
+ * 1920 ticks in the TS clock. Never extrapolate across a new PES. */
+static void fill_aac_clock(struct mux_track *track, const AVStream *stream, AVPacket *packet)
+{
+    int64_t next = track->next_aac_dts;
+    track->next_aac_dts = AV_NOPTS_VALUE;
+    const AVCodecParameters *codec = stream->codecpar;
+    if (packet->duration != 0 || packet->dts != packet->pts || (packet->flags & AV_PKT_FLAG_CORRUPT) ||
+        stream->time_base.num != 1 || stream->time_base.den != 90000 ||
+        codec->sample_rate != 48000 || codec->frame_size != 1024) {
+        return;
+    }
+    /* ADTS sync, layer zero, 48 kHz frequency index, one raw data block. */
+    const uint8_t *data = packet->data;
+    if (packet->size < 7 || data == NULL || data[0] != 0xff || (data[1] & 0xf6) != 0xf0 ||
+        (data[2] & 0x3c) != 0x0c || (data[6] & 3) != 0) {
+        return;
+    }
+    int header = (data[1] & 1) != 0 ? 7 : 9;
+    int length = ((data[3] & 3) << 11) | (data[4] << 3) | (data[5] >> 5);
+    if (length <= header || length != packet->size) {
+        return;
+    }
+    if (packet->dts == AV_NOPTS_VALUE) {
+        if (next == AV_NOPTS_VALUE || packet->pos >= 0) {
+            return;
+        }
+        packet->pts = packet->dts = next;
+    }
+    packet->duration = 1024 * 90000 / 48000;
+    if (packet->dts <= INT64_MAX - packet->duration) {
+        track->next_aac_dts = packet->dts + packet->duration;
+    }
+}
+
 static int prepare_packet(struct mux_input *input, int track_index, AVRational source_base)
 {
     AVPacket *packet = input->pending.packet;
@@ -1085,6 +1123,9 @@ static int prepare_packet(struct mux_input *input, int track_index, AVRational s
               .segment = input->pending.segment);
     FMD_VALUES(packet->size, 0);
     struct mux_track *track = &input->tracks[track_index];
+    if (input->epoch_format == FMD_INPUT_MPEGTS && track->codec->codec_id == AV_CODEC_ID_AAC) {
+        fill_aac_clock(track, input->format->streams[track->source_index], packet);
+    }
     int64_t timestamp = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
     bool media_timestamp = timestamp != AV_NOPTS_VALUE;
     int64_t time_us = timestamp == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :

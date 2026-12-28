@@ -163,6 +163,11 @@ pipe input. The default compares outputs directly.
 The `manifest-ts-timing` test checks one and 20 workers against the local FFmpeg
 with `--kinds hls --prefer-avc --b-frames 3 --stereo-kbps 192`. The `--b-frames`
 option sets the maximum number of consecutive B-frames in generated video except AV1.
+The `manifest-ts-aac` case uses 48 fps with mono AAC. The MPEG-TS probe
+can finish before FFmpeg has filled the initial AAC packet durations. For
+complete, single-frame ADTS packets at 48 kHz with 1024 samples, the reader
+can continue a known timestamp in exact 1920-tick steps on the 90 kHz clock.
+It preserves supplied timestamps and resets this estimate at epoch boundaries.
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
