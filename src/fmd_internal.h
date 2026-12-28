@@ -66,6 +66,7 @@ struct fmd_input_data {
     int64_t observed_scale;
     atomic_uint_fast64_t retained_bytes;
     bool av;
+    bool video;
     bool ended;
     bool first_media_started;
     struct fmd_cenc cenc;
@@ -127,7 +128,7 @@ struct fmd_session {
     size_t remaining_to_assign;
     size_t completed;
     size_t outstanding_media;
-    size_t dispatch_window;
+    size_t buffered_audio;
     bool has_timeline;
     bool has_mux_media;
     struct fmd_runtime_settings runtime_snapshot;

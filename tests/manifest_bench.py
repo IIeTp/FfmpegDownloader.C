@@ -78,7 +78,11 @@ def serve(source, delay_us, manifest_delay_ms):
         def log_message(self, *args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+    class Server(ThreadingHTTPServer):
+        # A burst of new connections must not hit the small default listen backlog.
+        request_queue_size = 128
+
+    with Server(("127.0.0.1", 0), Origin) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:

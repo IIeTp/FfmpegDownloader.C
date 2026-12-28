@@ -1057,7 +1057,9 @@ static enum fmd_status run_prepared(const struct prepared_plan *view, struct fmd
     enum fmd_status status = FMD_OK;
     for (size_t track = 0; track < plan->track_count; ++track) {
         if (plan->tracks[track].type != FMD_SUBTITLE) {
-            inputs[plan->tracks[track].input_index].av = true;
+            struct fmd_input_data *state = &inputs[plan->tracks[track].input_index];
+            state->av = true;
+            state->video |= plan->tracks[track].type == FMD_VIDEO;
         }
     }
     for (size_t i = 0; i < input_count; i++) {

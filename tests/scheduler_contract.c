@@ -561,6 +561,54 @@ static void record_progress(void *opaque, const struct fmd_progress *progress)
     *(struct fmd_progress *)opaque = *progress;
 }
 
+static bool bounds_small_audio_lookahead(void)
+{
+    const struct fmd_segment video[] = {
+        {.request = {.url = "http://fixture/V"}, .duration_us = 600000}
+    };
+    const struct fmd_segment audio[] = {
+        {.request = {.url = "http://fixture/a"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/b"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/c"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/d"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/e"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/f"}, .duration_us = 100000}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = video, .segment_count = 1, .format = FMD_INPUT_FMP4},
+        {.segments = audio, .segment_count = 6, .format = FMD_INPUT_FMP4}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, 4)) {
+        return false;
+    }
+    fixture.inputs[0].video = true;
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK) {
+        /* Hold every payload until the scheduler has processed all completions. */
+        fmd_lock(&session->mutex);
+        uint64_t start = fmd_clock_us();
+        while ((session->completed < 6 || session->active_count != 0) &&
+               !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
+            fmd_poll_wait(&session->changed, &session->mutex);
+        }
+        bool bounded = session->outstanding_media == 6 && session->buffered_audio == 5 &&
+            session->remaining_to_assign == 1;
+        fmd_unlock(&session->mutex);
+        if (!bounded || !consume_marker(session, 0, 0, 'V')) {
+            status = fmd_fail(&error, FMD_MEDIA_ERROR, "Small audio lookahead exceeded its limit or stalled");
+        }
+    }
+    for (size_t i = 0; status == FMD_OK && i < 6; ++i) {
+        if (!consume_marker(session, 1, i, (char)('a' + i))) {
+            status = FMD_MEDIA_ERROR;
+        }
+    }
+    return finish(&fixture, status, &error) && session->buffered_audio == 0 && session->outstanding_media == 0;
+}
+
 static bool reports_wide_byte_progress(void)
 {
     struct fmd_progress observed = {0};
@@ -687,8 +735,9 @@ int main(void)
     bool timeline = uses_absolute_timeline();
     bool startup = waits_for_first_media_headers();
     bool progress = reports_progress_before_transfer_completes();
+    bool lookahead = bounds_small_audio_lookahead();
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
     return demand && subtitle_tail && balance && overlap && fallback && concurrent_demands && live && explicit_slots && timeline &&
-        startup && progress && wide_progress && runtime_validation ? 0 : 1;
+        startup && progress && lookahead && wide_progress && runtime_validation ? 0 : 1;
 }

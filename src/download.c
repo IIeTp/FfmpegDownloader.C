@@ -348,6 +348,12 @@ static void share_initialization(struct fmd_input_data *input, const struct fmd_
     }
 }
 
+static bool small_audio(const struct fmd_input_data *input, const struct fmd_ready_segment *segment)
+{
+    return input->av && !input->video && segment->input_format == FMD_INPUT_FMP4 &&
+        segment->body_length <= 32 * 1024;
+}
+
 void fmd_download_worker(void *opaque)
 {
     struct fmd_session *session = opaque;
@@ -402,6 +408,9 @@ void fmd_download_worker(void *opaque)
                 sink.segment->body_length = sink.received;
                 sink.segment->ready = true;
                 struct fmd_input_data *state = &session->inputs[work.input];
+                if (!segment->initialization && small_audio(state, sink.segment)) {
+                    ++session->buffered_audio;
+                }
                 share_initialization(state, sink.segment);
                 ++state->completed;
                 while (state->ready_prefix < input->segment_count && state->segments[state->ready_prefix].ready) {
@@ -504,7 +513,11 @@ void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_
     const struct fmd_input *descriptor = &session->plan->inputs[input_index];
     input->segments[ordinal].consumed = true;
     while (input->consumed_prefix < descriptor->segment_count && input->segments[input->consumed_prefix].consumed) {
-        if (!descriptor->segments[input->consumed_prefix++].initialization) {
+        size_t index = input->consumed_prefix++;
+        if (!descriptor->segments[index].initialization) {
+            if (small_audio(input, &input->segments[index])) {
+                --session->buffered_audio;
+            }
             --session->outstanding_media;
         }
     }

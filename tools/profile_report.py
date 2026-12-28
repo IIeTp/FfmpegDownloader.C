@@ -46,6 +46,24 @@ def events(path):
     raise ValueError("incomplete trace, check FMD_PROFILE_LIMIT_MIB and disk space")
 
 
+def transport_activity(intervals):
+    """Integrate concurrent transport calls, counting overlap only once for busy time."""
+    edges = [(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals]
+    edges.sort()
+    previous = edges[0][0]
+    active = peak = busy = total = 0
+    for stamp, change in edges:
+        if active:
+            busy += stamp - previous
+            total += active * (stamp - previous)
+        active += change
+        peak = max(peak, active)
+        previous = stamp
+    duration = edges[-1][0] - edges[0][0]
+    print(f"Segment fetches: {len(intervals)} attempts, mean {total / max(1, duration):.2f} active, "
+          f"peak {peak}, {(duration - busy) / 1e6:.3f} ms idle within {duration / 1e6:.3f} ms")
+
+
 def report(args, trace):
     totals = defaultdict(lambda: [0, 0, 0, 0])
     roots = defaultdict(int)
@@ -54,6 +72,7 @@ def report(args, trace):
     segments = defaultdict(dict)
     http = defaultdict(list)
     allocations = []
+    transfers = []
     if trace:
         trace.write("[")
     separator = ""
@@ -76,6 +95,7 @@ def report(args, trace):
             track[0] += 1
             track[1] += e["bytes"]
         if name == "transport.fetch" and owner[1] >= 0:
+            transfers.append((start, end))
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
         if name == "io.copy" and owner[1] >= 0:
@@ -114,6 +134,8 @@ def report(args, trace):
     print("Role         Operation                   Count    Total ms     Self ms        Bytes")
     for (role, key), (count, wall, own, size) in sorted(totals.items(), key=lambda item: -item[1][2]):
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}")
+    if transfers:
+        transport_activity(transfers)
     if allocations:
         live = peak = 0
         for _, change in sorted(allocations):

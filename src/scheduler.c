@@ -104,8 +104,21 @@ static bool sooner(const struct fmd_session *session, size_t candidate, size_t c
     return a->segments[a->assigned].order < b->segments[b->assigned].order;
 }
 
-static size_t choose_input(const struct fmd_session *session, struct schedule_priority *preferred,
-                            enum fmd_dispatch_reason *reason)
+static bool window_full(const struct fmd_session *session, size_t slots)
+{
+    size_t window = slots < 2 ? 2 : slots;
+    if (session->outstanding_media < window) {
+        return false;
+    }
+    /* Completed audio fragments can occupy half the window while video
+     * is in flight. Discount at most four fragments of up to 32 KiB each. */
+    size_t extra = session->outstanding_media - window;
+    return slots < 2 || !session->has_timeline || session->plan->input_count < 2 ||
+        extra >= slots / 2 || extra >= 4 || extra >= session->buffered_audio;
+}
+
+static size_t choose_input(const struct fmd_session *session, size_t slots,
+                           struct schedule_priority *preferred, enum fmd_dispatch_reason *reason)
 {
     size_t demand = SIZE_MAX;
     size_t initialization = SIZE_MAX;
@@ -146,7 +159,7 @@ static size_t choose_input(const struct fmd_session *session, struct schedule_pr
         return initialization;
     }
     *reason = FMD_DISPATCH_NORMAL;
-    if (session->outstanding_media >= session->dispatch_window) {
+    if (window_full(session, slots)) {
         return SIZE_MAX;
     }
     if (session->has_timeline) {
@@ -313,7 +326,6 @@ static void schedule(void *opaque)
             fmd_stop_session_locked(session);
             break;
         }
-        session->dispatch_window = slots < 2 ? 2 : slots;
         if (session->finished_read < session->finished_count) {
             --session->active_count;
             report_work(session, session->finished_work[session->finished_read++], FMD_DISPATCH_NORMAL, false);
@@ -330,7 +342,7 @@ static void schedule(void *opaque)
                 observe_consumption(session);
             }
             enum fmd_dispatch_reason reason;
-            size_t index = choose_input(session, &preferred, &reason);
+            size_t index = choose_input(session, slots, &preferred, &reason);
             if (index == SIZE_MAX) {
                 break;
             }
