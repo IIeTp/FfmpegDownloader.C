@@ -12,6 +12,7 @@ from statistics import median
 
 
 HTTP_TIMES = ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us")
+QUEUE_FIELDS = ("worker_limit", "occupied_slots", "pending_media", "buffered_audio")
 
 
 def http_metrics(event):
@@ -278,6 +279,39 @@ class Track:
             print(f"  DTS {self.first_dts:.6f} -> {self.last_dts:.6f} s, {self.regressions} backwards")
 
 
+@dataclass
+class QueueStats:
+    peak_pending: int = -1
+    peak_audio: int = 0
+    blocked: int = 0
+    occupied: int = 0
+    limit: int = 0
+    pending: int = 0
+    audio: int = 0
+
+    def observe(self, event):
+        if event.get("worker_limit", "") == "":
+            return
+        limit, occupied, pending, audio = (event[key] for key in QUEUE_FIELDS)
+        self.peak_pending = max(self.peak_pending, pending)
+        self.peak_audio = max(self.peak_audio, audio)
+        if event["operation"] == "wait.window":
+            duration = event["wall_ns"]
+            self.blocked += duration
+            self.limit += duration * limit
+            self.occupied += duration * occupied
+            self.pending += duration * pending
+            self.audio += duration * audio
+
+    def describe(self):
+        if self.peak_pending >= 0:
+            print(f"Scheduler peak pending media: {self.peak_pending}, peak buffered small audio: {self.peak_audio}")
+        if self.blocked:
+            print(f"  During window waits: mean {self.occupied / self.blocked:.2f} of "
+                  f"{self.limit / self.blocked:.2f} slots occupied, {self.pending / self.blocked:.2f} "
+                  f"pending media, {self.audio / self.blocked:.2f} buffered small audio")
+
+
 def split_waits(index, waits, segments):
     """Split only time spent blocked, even across a series of short waits."""
     before = body = buffer = later = unknown = 0
@@ -323,6 +357,7 @@ def report(args, trace):
     tracks = defaultdict(Track)
     moments = {}
     segments = defaultdict(dict)
+    queue_stats = QueueStats()
     input_reads = defaultdict(Counter)
     http = defaultdict(list)
     connections = []
@@ -362,6 +397,8 @@ def report(args, trace):
             segments[owner]["bytes"] = e["bytes"]
             segments[owner]["download"] = e["wall_ns"]
             segments[owner]["start"] = start
+        if name in ("scheduler.dispatch", "wait.scheduler", "wait.window"):
+            queue_stats.observe(e)
         if name == "scheduler.dispatch":
             segments[owner]["assigned"] = start
             last_dispatch = max(last_dispatch, start)
@@ -450,6 +487,8 @@ def report(args, trace):
             detail += f"  pos={e['demux_position']}"
         if e["operation"] == "http.perform":
             detail += "".join(f" {key}={value}" for key, value in http_metrics(e).items())
+        if e.get("worker_limit", "") != "":
+            detail += "".join(f" {key}={e[key]}" for key in QUEUE_FIELDS)
         if e["time_base_den"]:
             detail += f"  pts={e['pts']} dts={e['dts']} time_base={e['time_base_num']}/{e['time_base_den']}"
         print(f"{e['start_ns'] / 1e6:10.3f} ms  {e['thread']:3}  {e['operation']:24} {e['wall_ns'] / 1e3:10.2f} us"
@@ -472,6 +511,7 @@ def report(args, trace):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     pipeline_activity(intervals, transfers, last_dispatch)
+    queue_stats.describe()
     if "first media write" in moments:
         lag = moments["first media write"] - moments["ffmpeg.write"]
         print(f"First packet submission to first media write: {lag / 1e6:.3f} ms")

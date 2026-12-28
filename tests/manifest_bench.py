@@ -168,7 +168,8 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
-                 "peak storage MiB", "block reuses", "written by download %")
+                 "peak storage MiB", "block reuses", "written by download %", "video wait ms",
+                 "window wait ms", "mean free slots", "peak pending media")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -193,6 +194,8 @@ def startup_times(path, kind, http=False):
     storage = []
     media_writes = []
     connections = []
+    video_wait = window_wait = free_slot_time = 0
+    peak_pending = -1
     first_request = None
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
@@ -200,6 +203,15 @@ def startup_times(path, kind, http=False):
             if event["thread"] == "# complete":
                 break
             name = event["operation"]
+            if name == "wait.segment" and event["input"] == "1":
+                video_wait += int(event["wall_ns"])
+            if name == "wait.window":
+                duration = int(event["wall_ns"])
+                window_wait += duration
+                if event.get("worker_limit"):
+                    free_slot_time += duration * (int(event["worker_limit"]) - int(event["occupied_slots"]))
+            if event.get("pending_media"):
+                peak_pending = max(peak_pending, int(event["pending_media"]))
             if name == "io.copy" and (event["input"] != "1" or event["segment"] != first_media):
                 continue
             if name in ("manifest.dash", "manifest.hls"):
@@ -260,7 +272,8 @@ def startup_times(path, kind, http=False):
                busy / transfer_ns, peak, high / 1048576, times["planning"] / 1e6,
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
-               reserved / 1048576, reuses, 100 * early / written)
+               reserved / 1048576, reuses, 100 * early / written, video_wait / 1e6, window_wait / 1e6,
+               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -338,6 +351,13 @@ def check_packet_sources(rows, kind):
     blocks = Counter()
     for e in rows:
         operation = e["operation"]
+        if operation in ("scheduler.dispatch", "wait.window"):
+            occupied = int(e["occupied_slots"])
+            limit = int(e["worker_limit"])
+            if not 0 <= occupied <= limit or (operation == "wait.window" and occupied == limit):
+                raise AssertionError("incorrect scheduler slot accounting")
+            if not 0 <= int(e["buffered_audio"]) <= int(e["pending_media"]):
+                raise AssertionError("incorrect buffered media counters")
         if operation in ("buffer.alloc", "buffer.free") and not int(e["status"]):
             owner = e["input"], int(e["segment"])
             if owner not in intervals:
@@ -455,6 +475,9 @@ def benchmark(args, root, source, kind, base, stock):
             publication = metrics[TRACE_METRICS.index("manifest to publish ms")]
             if f"planning took {planning:.3f} ms" not in summary or f"publication start {publication:.3f} ms" not in summary:
                 raise AssertionError("manifest timings differ from profile report")
+            pending = metrics[TRACE_METRICS.index("peak pending media")]
+            if pending < 1 or f"Scheduler peak pending media: {pending}," not in summary:
+                raise AssertionError("pending media counts differ from profile report")
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")
@@ -490,7 +513,7 @@ def benchmark(args, root, source, kind, base, stock):
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
                         "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
-                        "Input 0 fetches: mean", "After last dispatch:",
+                        "Input 0 fetches: mean", "After last dispatch:", "Scheduler peak pending media:",
                         "Storage including spares", "Response modes:", "First payload block", "publish to read"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")

@@ -11,6 +11,7 @@
 union event_detail {
     struct { int64_t pts, dts, duration; int num, den; int64_t position; } packet;
     struct { uint64_t offset; unsigned int response; } attempt;
+    struct { size_t limit, occupied, pending, audio; } queue;
     int64_t http[6];
 };
 
@@ -20,12 +21,12 @@ struct fmd_event {
     uint64_t start, wall, cpu, bytes;
     size_t parent;
     int status;
-    enum { BASIC, PACKET, HTTP, ATTEMPT } detail;
+    enum { BASIC, PACKET, HTTP, ATTEMPT, QUEUE } detail;
     union event_detail *extra;
 };
 
-/* A producer fills events from the front and only reserves space for packet
- * or transport details when needed, from the back. A detail can be added
+/* A producer fills events from the front and only reserves space for
+ * optional details when needed, from the back. A detail can be added
  * after nested calls have moved to another page. Export visits pages in
  * allocation order, so the detail always outlives the event that uses it. */
 /* Each worker keeps its last page, even on a short manifest download. */
@@ -126,7 +127,7 @@ static void export_profile(void)
               "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us,new_connections,"
               "user_us,system_us,minor_faults,major_faults,voluntary_switches,involuntary_switches,"
               "input_blocks,output_blocks,peak_rss_start_bytes,peak_rss_end_bytes,trace_bytes,trace_limit_bytes,"
-              "accepted_offset,http_status,demux_position\n", file);
+              "accepted_offset,http_status,demux_position,worker_limit,occupied_slots,pending_media,buffered_audio\n", file);
     for (struct page *p = first, *next; p != NULL; p = next) {
         next = p->previous;
         for (size_t i = 0; file != NULL && i < p->count; ++i) {
@@ -157,6 +158,11 @@ static void export_profile(void)
             fputc(',', file);
             if (e->detail == PACKET && e->extra->packet.position >= 0)
                 fprintf(file, "%" PRId64, e->extra->packet.position);
+            if (e->detail == QUEUE)
+                fprintf(file, ",%zu,%zu,%zu,%zu", e->extra->queue.limit, e->extra->queue.occupied,
+                        e->extra->queue.pending, e->extra->queue.audio);
+            else
+                fputs(",,,,", file);
             fputc('\n', file);
         }
         free(p);
@@ -290,6 +296,17 @@ void fmd_profile_attempt(struct fmd_scope scope, uint64_t offset, unsigned int r
         scope.event->detail = ATTEMPT;
         scope.event->extra->attempt.offset = offset;
         scope.event->extra->attempt.response = response;
+    }
+}
+
+void fmd_profile_queue(struct fmd_scope scope, size_t limit, size_t occupied, size_t pending, size_t audio)
+{
+    if (add_detail(scope.event)) {
+        scope.event->detail = QUEUE;
+        scope.event->extra->queue.limit = limit;
+        scope.event->extra->queue.occupied = occupied;
+        scope.event->extra->queue.pending = pending;
+        scope.event->extra->queue.audio = audio;
     }
 }
 

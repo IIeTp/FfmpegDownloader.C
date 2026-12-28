@@ -428,6 +428,7 @@ static void schedule(void *opaque)
                       .segment = work.ordinal + 1);
             FMD_VALUES(0, reason);
             ++session->active_count;
+            FMD_QUEUE(slots, session);
             session->assigned_work[session->work_write++] = work;
             if (session->remaining_to_assign != 0) {
                 fmd_notify_one(&session->work_ready);
@@ -441,6 +442,7 @@ static void schedule(void *opaque)
         if (!start_first && session->finished_read == session->finished_count && session->runtime_event == event &&
             !session->progress_pending) {
             FMD_SCOPE(session->active_count < slots && session->remaining_to_assign ? "wait.window" : "wait.scheduler");
+            FMD_QUEUE(slots, session);
             if (session->plan->runtime_settings == NULL || session->runtime_watched) {
                 fmd_wait(&session->changed, &session->mutex);
             } else {

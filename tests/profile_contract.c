@@ -11,6 +11,9 @@ static void nested(int64_t index)
     for (unsigned i = 0; i < 3; ++i) {
         FMD_SCOPE("child");
         FMD_VALUES(i, 0);
+        if (i == 0) {
+            fmd_profile_queue(fmd_scope_, 20, 15, (size_t)index + 10, 4);
+        }
     }
     const int64_t times[6] = {index, 1, 2, 3, 4, 5};
     fmd_profile_http(fmd_scope_, times);

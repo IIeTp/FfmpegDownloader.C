@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events, manifest_activity, pipeline_activity, read_ahead, split_waits
+from profile_report import events, manifest_activity, pipeline_activity, QueueStats, read_ahead, split_waits
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels
 
 
@@ -40,6 +40,23 @@ def check_usage():
     args.http = False
     if sample_labels(args) != ("wall ms", "cpu ms"):
         raise AssertionError("memory transport does not collect child usage")
+
+
+def check_queue():
+    stats = QueueStats()
+    stats.observe({"operation": "wait.window"})  # legacy trace
+    stats.observe(dict(operation="scheduler.dispatch", wall_ns=10, worker_limit=20, occupied_slots=20,
+                       pending_media=31, buffered_audio=9))
+    for duration, limit, occupied, pending, audio in ((3, 20, 12, 30, 14), (1, 8, 6, 12, 2)):
+        stats.observe(dict(operation="wait.window", wall_ns=duration, worker_limit=limit, occupied_slots=occupied,
+                           pending_media=pending, buffered_audio=audio))
+    output = StringIO()
+    with redirect_stdout(output):
+        stats.describe()
+    for metric in ("peak pending media: 31", "peak buffered small audio: 14",
+                   "10.50 of 17.00 slots occupied", "25.50 pending media", "11.00 buffered small audio"):
+        if metric not in output.getvalue():
+            raise AssertionError(output.getvalue())
 
 
 def check_waits():
@@ -126,8 +143,11 @@ def check_pages(trace):
                 valid = row["pts"] == row["dts"] == index and row["demux_position"] == 2 * index
         elif offset == 1:
             valid = row["lookup_us"] == index and row["new_connections"] == 5
+        elif offset == 2:
+            valid = (row["bytes"] == 0 and row["worker_limit"] == 20 and row["occupied_slots"] == 15
+                     and row["pending_media"] == index + 10 and row["buffered_audio"] == 4)
         else:
-            valid = row["bytes"] == offset - 2
+            valid = row["bytes"] == offset - 2 and row["worker_limit"] == ""
         if not valid:
             raise AssertionError(f"incorrect data at event {count}")
     if count != 50001:
@@ -178,6 +198,7 @@ def check_http_details(trace):
 def main():
     check_pairs()
     check_usage()
+    check_queue()
     check_waits()
     check_read_ahead()
     check_manifest()

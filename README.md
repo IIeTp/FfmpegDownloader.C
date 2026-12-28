@@ -145,6 +145,18 @@ Fetch counts use a common interval from the first segment attempt to the end of 
 one, so mean activity per input adds up to the overall mean. Peaks can occur at different
 times. The report splits activity at the last segment dispatch to show how much of the
 download was spent finishing already assigned requests.
+Scheduler snapshots at dispatch and before waits show the slot limit, occupied
+slots, assigned media awaiting consumption and buffered small audio fragments.
+Slots remain occupied until the scheduler processes a completion, including
+time spent on retries. The HTTP activity counts only time in the transport.
+The report uses elapsed time to weight the averages during full-window waits.
+Peaks refer to the recorded snapshots. Use `--segment` to see the snapshot
+for an individual dispatch.
+The benchmark's `--startup` table includes video input wait time (input zero,
+including any initialization), scheduler window wait time, peak pending media
+and mean free slots during window waits. These waits can overlap. A free-slot
+mean of -1 indicates no window waits or a trace without slot counts. Older
+traces also report -1 for peak pending media.
 For each reader, it measures the time spent waiting for a segment while blocks
 were allocated to later segments of the same input. It reports the largest such
 allocation and the segment the reader was waiting for. This counts block capacity
@@ -187,7 +199,7 @@ kept for reuse. Traces distinguish assignment and release (`buffer.alloc`, `buff
 from system allocation and disposal (`buffer.reserve`, `buffer.discard`).
 The report separates outstanding payload allocations from the overall process high-water mark
 (Linux or macOS), which includes preloaded resources and the trace itself. Traces are held in memory until exit
-(default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). Packet timestamps and HTTP
+(default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). Packet timestamps, queue snapshots and HTTP
 details use space in the same budget only when recorded. The report rejects incomplete traces.
 
 ## Supply the transport
