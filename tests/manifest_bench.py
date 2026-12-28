@@ -134,7 +134,20 @@ def http_run(args, runner, base, out, kind, env, mux_option=None):
 
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
-                 "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms")
+                 "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
+                 "peak storage MiB", "block reuses")
+
+
+def memory_peak(events):
+    live = high = 0
+    for _, delta in sorted(events):
+        live += delta
+        high = max(high, live)
+        if live < 0:
+            raise AssertionError("payload released before allocation")
+    if live:
+        raise AssertionError(f"{live} bytes of segment storage outstanding")
+    return high
 
 
 def startup_times(path, kind, http=False):
@@ -143,6 +156,7 @@ def startup_times(path, kind, http=False):
     payload = last = busy = 0
     requests = []
     allocations = []
+    storage = []
     connections = []
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
@@ -176,17 +190,22 @@ def startup_times(path, kind, http=False):
                 allocations.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
             elif name == "buffer.free":
                 allocations.append((int(event["start_ns"]), -int(event["bytes"])))
+            elif name == "buffer.reserve" and not int(event["status"]):
+                storage.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
+            elif name == "buffer.discard":
+                storage.append((int(event["start_ns"]), -int(event["bytes"])))
         else:
             raise AssertionError("incomplete startup trace")
-    active = peak = live = high = 0
+    active = peak = 0
     for _, delta in sorted(requests):
         active += delta
         peak = max(active, peak)
-    for _, delta in sorted(allocations):
-        live += delta
-        high = max(live, high)
-    if live or not payload or not peak:
-        raise AssertionError(f"invalid segment trace: {live} bytes outstanding, {payload} downloaded, peak {peak}")
+    high = memory_peak(allocations)
+    # Older builds allocate every block directly.
+    reserved = memory_peak(storage) if storage else high
+    reuses = (len(allocations) - len(storage)) // 2 if storage else 0
+    if not payload or not peak or not high or reserved < high or reuses < 0:
+        raise AssertionError(f"invalid segment trace: {payload} downloaded, {peak} fetches, {high}/{reserved} bytes")
     origin = times["download.segment"]
     transfer_ns = last - origin
     publication_ns = times["output.publish"] - origin
@@ -195,7 +214,8 @@ def startup_times(path, kind, http=False):
                payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
                busy / transfer_ns, peak, high / 1048576, times["planning"] / 1e6,
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
-               (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6)
+               (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
+               reserved / 1048576, reuses)
     if http:
         metrics += (sum(connections) if connections and min(connections) >= 0 else -1,)
     return metrics
@@ -364,7 +384,8 @@ def benchmark(args, root, source, kind, base, stock):
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
                         "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
-                        "Source segment known for", "At payload peak", "Largest buffered segments"):
+                        "Source segment known for", "At payload peak", "Largest buffered segments",
+                        "Storage including spares"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"

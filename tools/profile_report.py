@@ -96,7 +96,7 @@ def pipeline_activity(intervals):
         print(f"Output I/O: {writing / 1e6:.3f} ms, {overlap / 1e6:.3f} ms concurrent with segment fetches")
 
 
-def payload_usage(allocations):
+def payload_usage(allocations, storage):
     """Measure simultaneous retention, including the owner of the last shared reference."""
     allocations.sort()
     live = peak = 0
@@ -111,6 +111,15 @@ def payload_usage(allocations):
             peak = live
             at_peak = pos
     print(f"Payload block allocations: {peak} bytes peak, {live} bytes outstanding")
+    if storage:
+        held = high = 0
+        reused = sum(change > 0 for _, change, _ in allocations)
+        for _, change in sorted(storage):
+            held += change
+            high = max(high, held)
+            reused -= change > 0
+        print(f"Storage including spares: {high} bytes peak, {held} bytes outstanding, "
+              f"{reused} block reuses")
     if at_peak is None or any(index < 0 or segment < 0 for _, _, (index, segment) in allocations):
         return
     # Replay up to the peak once. Copying all live owners for each new high
@@ -181,6 +190,7 @@ def report(args, trace):
     http = defaultdict(list)
     connections = []
     allocations = []
+    storage = []
     intervals = defaultdict(list)
     responses = Counter()
     retry_waits = []
@@ -239,6 +249,10 @@ def report(args, trace):
             allocations.append((end, e["bytes"], owner))
         elif name == "buffer.free":
             allocations.append((start, -e["bytes"], owner))
+        elif name == "buffer.reserve" and not e["status"]:
+            storage.append((end, e["bytes"]))
+        elif name == "buffer.discard":
+            storage.append((start, -e["bytes"]))
         if name == "http.perform":
             if e.get("new_connections", "") != "" and e["new_connections"] >= 0:
                 connections.append(e["new_connections"])
@@ -307,7 +321,7 @@ def report(args, trace):
         print(f"Failed attempts {failures}, resumed requests {resumed}, retry waits {len(retry_waits)} "
               f"({sum(retry_waits) / 1e6:.3f} ms summed across workers)")
     if allocations:
-        payload_usage(allocations)
+        payload_usage(allocations, storage)
     for index, track in sorted(tracks.items()):
         track.describe(index)
     if connections:

@@ -61,11 +61,58 @@ static bool release_reference(struct fmd_block *block)
     return true;
 }
 
-static void free_block(struct fmd_block *block)
+enum { block_size = 64 * 1024, first_block_size = 16 * 1024, max_spares = 512 };
+
+/* Multi-input downloads have short audio transfers interleaved with bursts
+ * of large video fragments. Let any worker reuse a reader's full-size block.
+ * The session owns the free list and never preallocates its capacity. */
+static struct fmd_block *take_spare(struct fmd_session *session)
+{
+    fmd_lock(&session->mutex);
+    struct fmd_block *block = session->spare_blocks;
+    if (block != NULL) {
+        session->spare_blocks = block->next;
+        --session->spare_count;
+    }
+    fmd_unlock(&session->mutex);
+    return block;
+}
+
+static void discard_block(struct fmd_block *block)
+{
+    FMD_SCOPE("buffer.discard");
+    FMD_VALUES(sizeof(*block) + block->capacity, 0);
+    free(block);
+}
+
+void fmd_release_spares(struct fmd_session *session)
+{
+    /* All readers and workers have joined. */
+    while (session->spare_blocks != NULL) {
+        struct fmd_block *block = session->spare_blocks;
+        session->spare_blocks = block->next;
+        discard_block(block);
+    }
+    session->spare_count = 0;
+}
+
+static void release_block(struct fmd_session *session, struct fmd_block *block)
 {
     FMD_SCOPE("buffer.free", .input = block->source_input, .segment = block->source_segment);
     FMD_VALUES(sizeof(*block) + block->capacity, 0);
-    free(block);
+    if (session != NULL && session->plan->input_count > 1 && block->capacity == block_size) {
+        fmd_lock(&session->mutex);
+        if (session->spare_count < max_spares &&
+            session->completed < session->work_count - session->initialization_aliases) {
+            block->next = session->spare_blocks;
+            session->spare_blocks = block;
+            ++session->spare_count;
+            fmd_unlock(&session->mutex);
+            return;
+        }
+        fmd_unlock(&session->mutex);
+    }
+    discard_block(block);
 }
 
 void fmd_release_blocks(struct fmd_block *block)
@@ -73,7 +120,7 @@ void fmd_release_blocks(struct fmd_block *block)
     while (block != NULL) {
         struct fmd_block *next = block->next;
         if (release_reference(block)) {
-            free_block(block);
+            release_block(NULL, block);
         }
         block = next;
     }
@@ -86,7 +133,7 @@ void fmd_release_payload_block(struct fmd_session *session, size_t input, struct
             (void)atomic_fetch_sub_explicit(&session->inputs[input].retained_bytes, block->length,
                                             memory_order_relaxed);
         }
-        free_block(block);
+        release_block(session, block);
     }
 }
 
@@ -230,8 +277,6 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
     return false;
 }
 
-enum { block_size = 64 * 1024, first_block_size = 16 * 1024 };
-
 static struct fmd_block *allocate_block(const struct transfer_sink *sink)
 {
     /* Cap allocations even when the response advertises an untrusted size. */
@@ -245,7 +290,13 @@ static struct fmd_block *allocate_block(const struct transfer_sink *sink)
     size_t capacity = total > sink->received && total - sink->received < limit ?
         (size_t)(total - sink->received) : limit;
     FMD_SCOPE("buffer.alloc");
-    struct fmd_block *block = malloc(sizeof(*block) + capacity);
+    struct fmd_block *block = capacity == block_size && sink->session->plan->input_count > 1 ?
+        take_spare(sink->session) : NULL;
+    if (block == NULL) {
+        FMD_SCOPE("buffer.reserve");
+        block = malloc(sizeof(*block) + capacity);
+        FMD_VALUES(sizeof(*block) + capacity, block == NULL);
+    }
     FMD_VALUES(sizeof(*block) + capacity, block == NULL);
     if (block != NULL) {
         block->next = NULL;

@@ -136,6 +136,8 @@ struct fmd_session {
     size_t outstanding_media;
     size_t buffered_audio;
     unsigned _BitInt(128) buffered_audio_bytes;
+    struct fmd_block *spare_blocks;
+    size_t spare_count;
     bool has_timeline;
     bool has_mux_media;
     struct fmd_runtime_settings runtime_snapshot;
@@ -191,6 +193,7 @@ void fmd_report_stage_locked(struct fmd_session *session, enum fmd_progress_stag
 void fmd_release_payload(struct fmd_session *session, size_t input, struct fmd_block *block);
 void fmd_release_payload_block(struct fmd_session *session, size_t input, struct fmd_block *block);
 void fmd_release_blocks(struct fmd_block *block);
+void fmd_release_spares(struct fmd_session *session);
 void fmd_download_worker(void *opaque);
 bool fmd_take_work(struct fmd_session *session, struct fmd_work *work);
 enum fmd_status fmd_fetch_segment(struct fmd_session *session, size_t input_index, const struct fmd_request *request,

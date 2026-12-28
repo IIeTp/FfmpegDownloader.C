@@ -496,6 +496,7 @@ enum fmd_status fmd_finish_downloads(struct fmd_session *session, enum fmd_statu
     for (size_t i = 0; i < session->worker_count; ++i) {
         fmd_thread_join(session->workers[i]);
     }
+    fmd_release_spares(session);
     if (session->failure.code != FMD_OK) {
         if (error != NULL) {
             *error = session->failure;

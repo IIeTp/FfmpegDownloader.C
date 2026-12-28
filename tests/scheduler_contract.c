@@ -626,6 +626,68 @@ static bool bounds_audio_lookahead(size_t slots, size_t limit, size_t bytes)
         session->buffered_audio_bytes == 0 && session->outstanding_media == 0;
 }
 
+static bool reuses_consumed_video_block(bool audio_first)
+{
+    const struct fmd_segment video[] = {
+        {.request = {.url = "http://fixture/A", .expected_length = 65536}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/B", .expected_length = 65536}, .duration_us = 100000}
+    };
+    /* If audio follows the first video, declare its size so it cannot borrow
+     * the returned full-size block. An unknown-length response can use it. */
+    const struct fmd_segment audio = {
+        .request = {.url = "http://fixture/a", .expected_length = audio_first ? 0 : 1}, .duration_us = 200000
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = video, .segment_count = 2, .format = FMD_INPUT_FMP4},
+        {.segments = &audio, .segment_count = 1, .format = FMD_INPUT_FMP4}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, 1)) {
+        return false;
+    }
+    fixture.inputs[0].video = true;
+    fixture.inputs[audio_first ? 1 : 0].demand = 0;
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    struct fmd_block *first = NULL;
+    if (status == FMD_OK && audio_first && !read_marker(session, 1, 0, 'a')) {
+        status = fmd_fail(&error, FMD_MEDIA_ERROR, "Missing leading audio block");
+    }
+    if (status == FMD_OK) {
+        /* With one slot and a two-position window, the second video request
+         * cannot start until the first is consumed. */
+        if (fmd_take_segment(session, 0, 0, true, &first) != 1 || first == NULL ||
+            first->length != 65536 || first->data[0] != 'A' || first->next != NULL) {
+            status = fmd_fail(&error, FMD_MEDIA_ERROR, "Missing first video block");
+        }
+        fmd_release_payload(session, 0, first);
+    }
+    if (status == FMD_OK) {
+        fmd_lock(&session->mutex);
+        bool retained = session->spare_count == 1 && session->spare_blocks == first;
+        fmd_unlock(&session->mutex);
+        if (!retained) {
+            status = fmd_fail(&error, FMD_MEDIA_ERROR, "Full-size video block was not retained");
+        }
+    }
+    if (status == FMD_OK) {
+        fmd_segment_consumed(session, 0, 0);
+        struct fmd_block *second = NULL;
+        if ((!audio_first && !read_marker(session, 1, 0, 'a')) || fmd_take_segment(session, 0, 1, true, &second) != 1 ||
+            second != first || second->length != 65536 || second->data[0] != 'B' || second->next != NULL) {
+            status = fmd_fail(&error, FMD_MEDIA_ERROR, "Video block was not reset and reused");
+        }
+        fmd_release_payload(session, 0, second);
+        if (status == FMD_OK) {
+            fmd_segment_consumed(session, 1, 0);
+            fmd_segment_consumed(session, 0, 1);
+        }
+    }
+    return finish(&fixture, status, &error) && session->spare_count == 0 && session->spare_blocks == NULL &&
+        strcmp(fixture.requests, audio_first ? "aAB" : "AaB") == 0;
+}
+
 static bool reports_wide_byte_progress(void)
 {
     struct fmd_progress observed = {0};
@@ -756,8 +818,9 @@ int main(void)
         bounds_audio_lookahead(24, 34, 1) && bounds_audio_lookahead(20, 24, 80 * 1024) &&
         bounds_audio_lookahead(20, 23, 80 * 1024 + 1) && bounds_audio_lookahead(20, 22, 128 * 1024) &&
         bounds_audio_lookahead(20, 20, 128 * 1024 + 1);
+    bool reuse = reuses_consumed_video_block(false) && reuses_consumed_video_block(true);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
     return demand && subtitle_tail && balance && overlap && fallback && concurrent_demands && live && explicit_slots && timeline &&
-        startup && progress && lookahead && wide_progress && runtime_validation ? 0 : 1;
+        startup && progress && lookahead && reuse && wide_progress && runtime_validation ? 0 : 1;
 }
