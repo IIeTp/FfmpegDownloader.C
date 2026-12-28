@@ -7,6 +7,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import csv
+from itertools import chain
 import json
 from pathlib import Path
 from statistics import median
@@ -192,7 +193,7 @@ def receive_rates(transfers, receipts):
         levels.append(active)
         previous = stamp
     amounts = Counter()
-    for stamp, size in receipts:
+    for stamp, size in chain.from_iterable(receipts.values()):
         # Half-open fetches. At a shared boundary use the new level.
         index = bisect_right(times, stamp) - 1
         amounts[levels[index] if index >= 0 else 0] += size
@@ -202,6 +203,24 @@ def receive_rates(transfers, receipts):
         print(f"  {count} active for {duration / 1e6:.3f} ms, {size} bytes, {size * 1000 / duration:.3f} MB/s")
     if amounts[0]:
         print(f"  {amounts[0]} bytes outside timed fetch intervals")
+
+
+def startup_delivery(receipts, segments, first_packet):
+    """Split early receive callbacks by whether AVIO has started reading that segment."""
+    if first_packet is None:
+        return
+    amounts = defaultdict(dict)
+    for owner, chunks in receipts.items():
+        received = sum(size for stamp, size in chunks if stamp < first_packet)
+        if received:
+            amounts[owner[0]][owner] = received
+    for index, sizes in sorted(amounts.items()):
+        unread = [size for owner, size in sizes.items()
+                  if segments[owner].get("first_copy", first_packet) >= first_packet]
+        total = sum(sizes.values())
+        ahead = sum(unread)
+        print(f"Input {index} before first packet: {total} bytes received, "
+              f"{ahead} bytes ({100 * ahead / total:.2f}%) from unread segments ({len(unread)}/{len(sizes)})")
 
 
 def submission_timing(index, rows, last_fetch):
@@ -557,7 +576,7 @@ def report(args, trace):
     plan = None
     manifest_fetches = []
     transfers = []
-    receipts = []
+    receipts = defaultdict(list)
     last_dispatch = 0
     responses = Counter()
     retry_waits = []
@@ -599,7 +618,7 @@ def report(args, trace):
         if name == "download.receive" and e["bytes"]:
             segments[owner].setdefault("received", start)
             if args.by_concurrency and owner[1] >= 0:
-                receipts.append((start, e["bytes"]))
+                receipts[owner].append((start, e["bytes"]))
         if name == "buffer.publish":
             segments[owner].setdefault("published", end)
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
@@ -714,6 +733,7 @@ def report(args, trace):
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     pipeline_activity(intervals, transfers, last_dispatch)
     receive_rates(transfers, receipts)
+    startup_delivery(receipts, segments, moments.get("ffmpeg.write"))
     queue_stats.describe()
     for index, counts in sorted(batches.items()):
         counts.describe(index)

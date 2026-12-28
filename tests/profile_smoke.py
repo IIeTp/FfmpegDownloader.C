@@ -13,7 +13,8 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
-                            ReaderBatches, receive_rates, split_waits, StagingWrites, tail_activity, unread_payloads)
+                            ReaderBatches, receive_rates, split_waits, StagingWrites, startup_delivery, tail_activity,
+                            unread_payloads)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times, video_connections
 
 
@@ -269,11 +270,30 @@ def check_rates():
     received = [(6, 2000), (0, 1000), (2, 4000), (4, 8000)]
     out = StringIO()
     with redirect_stdout(out):
-        receive_rates([(a * ms, b * ms, 0) for a, b in spans], [(t * ms, n) for t, n in received])
+        receive_rates([(a * ms, b * ms, 0) for a, b in spans], {(0, 0): [(t * ms, n) for t, n in received]})
     lines = out.getvalue().splitlines()
     if lines[1:] != ["  1 active for 4.000 ms, 3000 bytes, 0.750 MB/s",
                      "  2 active for 4.000 ms, 12000 bytes, 3.000 MB/s"]:
         raise AssertionError(lines)
+
+
+def check_startup_delivery():
+    # Multiple chunks of one segment can straddle the first packet.
+    # Only AVIO copies strictly before that packet mark a segment read.
+    receipts = {(0, 1): [(8, 10), (10, 80), (5, 15)], (0, 2): [(6, 25)],
+                (0, 0): [(7, 50)], (1, 0): [(4, 25)], (2, 0): [(11, 100)]}
+    segments = {(0, 0): {"first_copy": 9}, (0, 1): {"first_copy": 10},
+                (0, 2): {}, (1, 0): {"first_copy": 8}}
+    output = StringIO()
+    with redirect_stdout(output):
+        startup_delivery(receipts, segments, None)
+        startup_delivery(receipts, segments, 10)
+    if output.getvalue().splitlines() != [
+            "Input 0 before first packet: 100 bytes received, "
+            "50 bytes (50.00%) from unread segments (2/3)",
+            "Input 1 before first packet: 25 bytes received, "
+            "0 bytes (0.00%) from unread segments (0/1)"]:
+        raise AssertionError(output.getvalue())
 
 
 def check_concurrency():
@@ -459,6 +479,7 @@ def main():
     check_read_ahead()
     check_manifest()
     check_rates()
+    check_startup_delivery()
     check_concurrency()
     check_mux_stalls()
     check_reader_batches()

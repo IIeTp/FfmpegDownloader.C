@@ -200,6 +200,11 @@ counts a chunk at the start of its receive callback, including data from retries
 Fetch time includes waiting for the server to respond. Short intervals can
 show large bursts. Compare sustained intervals and confirm changes in worker
 count with paired downloads on the same source.
+For each input, the report totals the bytes received before the first packet
+submission. It identifies bytes from segments with no AVIO copy started by
+then. The count includes initialization data and retry traffic. A segment
+with even one earlier copy contributes only to the total. This measures
+how much traffic reached segments still awaiting their first read.
 The same option splits each input's packet bytes into three groups. A packet
 can reach FFmpeg before its own segment fetch returns, between that return
 and the last fetch in the run, or after all fetches. The report uses the start
