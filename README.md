@@ -354,7 +354,11 @@ The report uses zero-based input, segment ordinal and track indices. CSV indices
 and zero means unknown. For MPEG-TS and MP4, a packet is linked to the segment containing
 FFmpeg's reported source position within that demux context. This locates the start of the
 packet or PES, even if the reader has advanced. Packets may span segments. Missing positions
-stay unassigned. Thread times overlap. Self time excludes nested events on the same thread.
+stay unassigned. For each track, the first packet submission time is measured
+from the first segment request. With packet positions enabled the report
+also shows the byte offset within that segment if the position falls inside
+the copied range. Each new demux context resets the virtual byte count.
+Thread times overlap. Self time excludes nested events on the same thread.
 For each segment, `transport.fetch` reports the HTTP status when supplied, bytes accepted during
 that call and the previously accepted offset relative to the segment. `transfer.attempt` includes
 response validation. `wait.retry` measures actual backoff, summed across workers in the report.

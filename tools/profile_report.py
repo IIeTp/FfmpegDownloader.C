@@ -524,6 +524,7 @@ class ReaderBatches:
 
 @dataclass
 class Track:
+    first: dict | None = None
     count: int = 0
     located: int = 0
     size: int = 0
@@ -536,6 +537,8 @@ class Track:
     failures: int = 0
 
     def submit(self, event):
+        if self.first is None:
+            self.first = event
         gap = event["start_ns"] - self.end
         if self.count and gap > self.longest_gap:
             self.longest_gap = gap
@@ -553,10 +556,22 @@ class Track:
                 self.regressions += 1
             self.last_dts = dts
 
-    def describe(self, index):
+    def describe(self, index, origin, segments):
         print(f"Track {index}: {self.count} packets, {self.size} bytes, {self.failures} write errors, "
               f"max submission gap {self.longest_gap / 1e6:.3f} ms at {self.gap_start / 1e6:.3f} ms")
         print(f"  Source segment known for {self.located}/{self.count} packets")
+        first = self.first
+        if first and origin is not None and first["input"]:
+            elapsed = (first["start_ns"] - origin) / 1e6
+            owner = first["input"] - 1, first["segment"] - 1
+            detail = f"  Track {index} first submission: {elapsed:.3f} ms, input {owner[0]}"
+            if owner[1] >= 0:
+                detail += f", segment {owner[1]}"
+                segment = segments.get(owner, {})
+                pos = first.get("demux_position", "")
+                if pos != "" and "io_start" in segment and segment["io_start"] <= pos < segment["io_end"]:
+                    detail += f", offset {pos - segment['io_start']} bytes"
+            print(detail)
         if self.first_dts is not None:
             print(f"  DTS {self.first_dts:.6f} -> {self.last_dts:.6f} s, {self.regressions} backwards")
 
@@ -645,6 +660,7 @@ def report(args, trace):
     segments = defaultdict(dict)
     queue_stats = QueueStats()
     batches = defaultdict(ReaderBatches)
+    io_position = {}
     setup_time = Counter()
     input_reads = defaultdict(Counter)
     input_waits = defaultdict(Counter)
@@ -743,9 +759,16 @@ def report(args, trace):
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
         if name in ("ffmpeg.open", "ffmpeg.probe") and owner[0] >= 0:
             setup_time[owner[0]] += end - start
+        if name == "ffmpeg.open":
+            # A new demux context restarts virtual positions for this input.
+            io_position[owner[0]] = 0
         if name == "io.copy" and owner[1] >= 0:
             input_reads[owner[0]][e["ffmpeg"] or "other"] += e["bytes"]
             s = segments[owner]
+            if owner[0] in io_position:
+                s.setdefault("io_start", io_position[owner[0]])
+                io_position[owner[0]] += e["bytes"]
+                s["io_end"] = io_position[owner[0]]
             s["first_copy"] = min(s.get("first_copy", start), start)
         if name in ("io.read", "io.read_external") and e["bytes"]:
             destinations[owner[0]][name] += e["bytes"]
@@ -876,7 +899,7 @@ def report(args, trace):
     if args.by_concurrency:
         read_ahead(unread_payloads(segments), reader_waits, "later segments downloaded but unread")
     for index, track in sorted(tracks.items()):
-        track.describe(index)
+        track.describe(index, moments.get("download.segment"), segments)
         if args.by_concurrency and not track.failures:
             packet_delay(prepared[index], submitted_packets[index], moments.get("last download"))
     if connections:

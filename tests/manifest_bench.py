@@ -577,7 +577,7 @@ def stock_remuxes(args, root, source, transport_stream=False):
     return outputs
 
 
-def check_packet_sources(rows, kind):
+def check_packet_sources(rows, kind, summary):
     """Reconstruct AVIO boundaries independently for the continuous generated fixtures."""
     sizes = defaultdict(dict)
     for event in rows:
@@ -590,6 +590,8 @@ def check_packet_sources(rows, kind):
             intervals[index, segment] = offset, offset + size
             offset += size
     counts = defaultdict(Counter)
+    first_requests = min(int(e["start_ns"]) for e in rows if e["operation"] == "download.segment")
+    tracks = set()
     blocks = Counter()
     for e in rows:
         operation = e["operation"]
@@ -613,6 +615,15 @@ def check_packet_sources(rows, kind):
             continue
         if not int(e["track"]):
             raise AssertionError("packet not mapped to its output track")
+        if e["track"] not in tracks:
+            tracks.add(e["track"])
+            elapsed = (int(e["start_ns"]) - first_requests) / 1e6
+            label = f"Track {int(e['track']) - 1} first submission: {elapsed:.3f} ms, input {int(e['input']) - 1}"
+            if segment:
+                begin, _ = intervals[e["input"], segment]
+                label += f", segment {segment - 1}, offset {int(e['demux_position']) - begin} bytes"
+            if label not in summary:
+                raise AssertionError(f"missing or incorrect first packet location: {label}")
         if kind == "hls" and not e["demux_position"]:
             if segment:
                 raise AssertionError("attributed a packet without a known TS position")
@@ -811,7 +822,7 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                         returned[row["input"]] += int(row["bytes"])
                 if not copied or "0" in returned or returned != copied:
                     raise AssertionError(f"AVIO bytes differ from input copies: {returned} vs {copied}")
-                check_packet_sources(rows, kind)
+                check_packet_sources(rows, kind, summary)
                 if kind != "hls" and args.hls_interleave is None:
                     for index in range(2):
                         sizes = [int(row["bytes"]) for row in rows

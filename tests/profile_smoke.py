@@ -573,6 +573,41 @@ def check_http_details(trace):
             raise AssertionError(text)
 
 
+def check_first_positions(trace):
+    # The mux thread is listed before the reader. A new initialization
+    # resets the virtual position even though segment ordinals continue.
+    sample = trace.with_name("positions.csv")
+    with trace.open(newline="") as src, sample.open("w", newline="") as dest:
+        rows = csv.DictReader(src)
+        writer = csv.DictWriter(dest, rows.fieldnames)
+        writer.writeheader()
+        base = dict(next(rows), input=1, status=0, parent=0)
+        for track, segment, pos in ((1, 2, 20), (2, 4, 12), (3, 0, ""), (4, 4, 32)):
+            writer.writerow(dict(base, thread=1, id=track, operation="ffmpeg.write", track=track, bytes=2,
+                                 segment=segment, demux_position=pos, start_ns=track * 1000000, wall_ns=10))
+        writer.writerow(dict(base, thread=2, id=1, segment=1, operation="download.segment",
+                             bytes=16, start_ns=0, wall_ns=100))
+        for ordinal, init in ((0, 16), (1, 8)):
+            start = 1000 + ordinal * 1000000
+            root = 1 + 3 * ordinal
+            writer.writerow(dict(base, thread=3, id=root, segment=0, operation="ffmpeg.open",
+                                 start_ns=start, wall_ns=100))
+            for part, size in enumerate((init, 24), 1):
+                writer.writerow(dict(base, thread=3, id=root + part, parent=root, operation="io.copy",
+                                     segment=2 * ordinal + part, bytes=size, start_ns=start + part * 10, wall_ns=5))
+        dest.write("# complete\n")
+    report = Path(__file__).parents[1] / "tools/profile_report.py"
+    text = subprocess.check_output([sys.executable, "-B", report, sample], text=True, timeout=30)
+    locations = [line.strip() for line in text.splitlines() if "first submission:" in line]
+    if locations != [
+        "Track 0 first submission: 1.000 ms, input 0, segment 1, offset 4 bytes",
+        "Track 1 first submission: 2.000 ms, input 0, segment 3, offset 4 bytes",
+        "Track 2 first submission: 3.000 ms, input 0",
+        "Track 3 first submission: 4.000 ms, input 0, segment 3",
+    ]:
+        raise AssertionError(locations)
+
+
 def check_submission_timing(trace):
     # Mux events can precede their transport events in the CSV. A resumed
     # segment finishes on the second attempt. Equal timestamps go to the
@@ -643,6 +678,7 @@ def main():
             subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)
         check_pages(full)
         check_http_details(full)
+        check_first_positions(full)
         check_submission_timing(full)
         try:
             for _ in events(short):
