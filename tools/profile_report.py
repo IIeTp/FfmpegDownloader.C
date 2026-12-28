@@ -444,6 +444,7 @@ def report(args, trace):
     segments = defaultdict(dict)
     queue_stats = QueueStats()
     input_reads = defaultdict(Counter)
+    destinations = defaultdict(Counter)
     http = defaultdict(list)
     connections = []
     allocations = []
@@ -526,6 +527,8 @@ def report(args, trace):
             input_reads[owner[0]][e["ffmpeg"] or "other"] += e["bytes"]
             s = segments[owner]
             s["first_copy"] = min(s.get("first_copy", start), start)
+        if name in ("io.read", "io.read_external") and e["bytes"]:
+            destinations[owner[0]][name] += e["bytes"]
         if name == "wait.segment":
             if owner[0] >= 0 and owner[1] >= 0:
                 reader_waits[owner[0]].append((start, end, owner[1]))
@@ -656,6 +659,11 @@ def report(args, trace):
         reads = input_reads[index]
         if reads:
             print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))
+        if index in destinations:
+            sizes = destinations[index]
+            direct = sizes["io.read_external"]
+            print(f"  AVIO bytes returned: {sizes['io.read']} internal, {direct} external "
+                  f"({100 * direct / sum(sizes.values()):.2f}% external)")
         queue = sorted((s["start"] - s["assigned"]) / 1e6 for s in rows if "assigned" in s)
         if queue:
             print(f"  Dispatch to worker p50 {median(queue):.3f} ms, max {queue[-1]:.3f} ms")

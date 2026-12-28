@@ -156,6 +156,11 @@ start. Adding them would double-count time. Concurrent waits on separate
 threads are counted once for these overlap measurements. Input AVIO byte counts distinguish
 opening the demuxer, probing stream information and reading packets. Each byte counts when
 copied from a segment, including data FFmpeg buffers for later use.
+The report separately counts bytes returned by the input callback to the
+current AVIO buffer (`io.read`) and to a destination outside that buffer
+(`io.read_external`). External reads can skip an intermediate FFmpeg copy.
+The callback still copies from segment memory. A negative callback status
+includes FFmpeg's end-of-file code.
 Fetch counts use a common interval from the first segment attempt to the end of the last
 one, so mean activity per input adds up to the overall mean. Peaks can occur at different
 times. The report splits activity at the last segment dispatch to show how much of the

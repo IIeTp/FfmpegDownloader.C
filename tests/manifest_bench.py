@@ -511,6 +511,14 @@ def benchmark(args, root, source, kind, base, stock):
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             if args.fixtures is None:
+                copied, returned = Counter(), Counter()
+                for row in rows:
+                    if row["operation"] == "io.copy":
+                        copied[row["input"]] += int(row["bytes"])
+                    elif row["operation"] in ("io.read", "io.read_external"):
+                        returned[row["input"]] += int(row["bytes"])
+                if not copied or "0" in returned or returned != copied:
+                    raise AssertionError(f"AVIO bytes differ from input copies: {returned} vs {copied}")
                 check_packet_sources(rows, kind)
                 if kind == "hls" and args.workers > 1:
                     work = [row["operation"] for row in rows
@@ -536,7 +544,7 @@ def benchmark(args, root, source, kind, base, stock):
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
                         "Segment payload:", "Output I/O:", "After last download", "Within mux: output I/O",
-                        "AVIO bytes by operation:",
+                        "AVIO bytes by operation:", "AVIO bytes returned:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
                         "Mean block capacity during download:", "MiB including spares",
                         "By first media write:", "mux thread waiting for input",

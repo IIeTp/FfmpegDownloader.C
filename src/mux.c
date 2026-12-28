@@ -298,10 +298,8 @@ static int read_payload(void *opaque, uint8_t *destination, size_t capacity, boo
     return (int)copied;
 }
 
-static int read_input(void *opaque, uint8_t *destination, int capacity)
+static int read_input_data(struct mux_input *input, uint8_t *destination, int capacity)
 {
-    FMD_SCOPE("io.read");
-    struct mux_input *input = opaque;
     if (interrupt_mux(input)) {
         return AVERROR_EXIT;
     }
@@ -338,6 +336,18 @@ static int read_input(void *opaque, uint8_t *destination, int capacity)
         }
     }
     return copied > 0 ? (int)copied : AVERROR_EOF;
+}
+
+static int read_input(void *opaque, uint8_t *destination, int capacity)
+{
+    struct mux_input *input = opaque;
+    /* AVIO may pass a buffer supplied by the demuxer. Its own buffer can
+     * change during probing, so use the current range on each callback. */
+    FMD_SCOPE((uintptr_t)destination - (uintptr_t)input->io->buffer < (uintptr_t)input->io->buffer_size ?
+              "io.read" : "io.read_external", .input = fmd_profile_index(input->session->input_indices, input->input_index));
+    int result = read_input_data(input, destination, capacity);
+    FMD_VALUES(result > 0 ? (uint64_t)result : 0, result < 0 ? result : 0);
+    return result;
 }
 
 #if defined(FF_API_AVIO_WRITE_NONCONST) && FF_API_AVIO_WRITE_NONCONST
