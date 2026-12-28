@@ -809,6 +809,10 @@ def main():
                 sorted((row["input"], row["lookup_us"]) for row in responses) != [(i + 1, i) for i in range(23)]):
             raise AssertionError("incorrect per-thread trace ownership")
         check_export(workers)
+        saved = workers.read_bytes()
+        repeat = subprocess.run([sys.argv[1], "--workers"], env=env, check=True, timeout=30, capture_output=True)
+        if b"FMD_PROFILE" not in repeat.stderr or workers.read_bytes() != saved:
+            raise AssertionError("an existing profile path must be diagnosed and preserved")
         for trace, limit in ((full, 16), (short, 1)):
             env = dict(os.environ, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1", FMD_PROFILE_LIMIT_MIB=str(limit))
             subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)

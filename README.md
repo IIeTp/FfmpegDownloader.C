@@ -425,7 +425,10 @@ from system allocation and disposal (`buffer.reserve`, `buffer.discard`).
 The report separates outstanding payload allocations from the overall process high-water mark
 (Linux or macOS), which includes preloaded resources and the trace itself. Traces are held in memory until exit
 (default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). Packet timestamps, queue snapshots and HTTP
-details use space in the same budget only when recorded. The report rejects incomplete traces.
+details use space in the same budget only when recorded. At exit the CSV exporter requests
+a separate 128 KiB stdio buffer and falls back to default buffering if needed. Use a new path
+for each run. The exporter preserves existing files and reports a path conflict on stderr.
+The report rejects incomplete traces.
 
 ## Supply the transport
 
