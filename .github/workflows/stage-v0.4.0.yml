@@ -1,0 +1,98 @@
+name: Verify and attach v0.4.0 assets to the draft
+
+on:
+  push:
+    branches: [codex/stage-v0.4.0]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  stage:
+    if: github.repository == 'IIeTp/FfmpegDownloader.C'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    env:
+      SOURCE: 20d7f8ce42dcdcc4617244f1df8f1ce582d10d0e
+      DRAFT: '500953527'
+      VERSION: 0.4.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - name: Fetch packages from successful builds of the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          mkdir -p _artifacts/ci
+          get_run() {
+            local id="$1" workflow="$2"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" |
+              jq -e --arg sha "$SOURCE" --arg path ".github/workflows/$workflow-ci.yml" '
+                .event == "push" and .head_branch == "codex/release-v0.4.0" and
+                .head_sha == $sha and .path == $path and .conclusion == "success"'
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" -p 'FfmpegDownloader.C-*' -D "_artifacts/$workflow"
+          }
+          get_run 52309889156 windows
+          get_run 52309889125 native
+          get_run 52309889008 android
+          get_run 52309888995 ios
+          for platform in win-x64 win-x86 win-arm64; do
+            mv "_artifacts/windows/FfmpegDownloader.C-$platform" "_artifacts/ci/$platform"
+          done
+          for platform in android-arm64-v8a android-armeabi-v7a android-x86_64 android-x86; do
+            mv "_artifacts/android/FfmpegDownloader.C-$platform" "_artifacts/ci/$platform"
+          done
+          mv _artifacts/ios/FfmpegDownloader.C-ios-arm64 _artifacts/ci/ios-arm64
+          mv _artifacts/native/FfmpegDownloader.C-ubuntu-26.04-runtime _artifacts/ci/linux-x64
+          mv _artifacts/native/FfmpegDownloader.C-ubuntu-26.04-arm-runtime _artifacts/ci/linux-arm64
+          mv _artifacts/native/FfmpegDownloader.C-macos-15-runtime _artifacts/ci/macos-arm64
+      - name: Verify the eleven native payloads and stage the runtime files
+        run: |
+          python3 -B tools/release_assets.py stage --ci _artifacts/ci --release _artifacts/release \
+            --native _artifacts/native-assets --commit "$SOURCE"
+      - name: Pack NuGet from the verified native binaries
+        run: |
+          dotnet pack packaging/FfmpegDownloader.C.csproj -c Release -p:PackageVersion="$VERSION" \
+            -p:RepositoryCommit="$SOURCE" -p:NativeAssetRoot="$PWD/_artifacts/native-assets" \
+            --artifacts-path _artifacts/nuget-build -o _artifacts/release
+      - name: Compare packaged files, generate the checksum list and verify it
+        run: |
+          set -euo pipefail
+          python3 -B tools/release_assets.py verify --release _artifacts/release --commit "$SOURCE" --version "$VERSION" --seal
+          python3 -B tools/release_assets.py verify --release _artifacts/release --commit "$SOURCE" --version "$VERSION"
+          (cd _artifacts/release && sha256sum --check SHA256SUMS)
+      - name: Attach the 13 files to the existing draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" |
+            jq -e --arg sha "$SOURCE" --arg tag "v$VERSION" '
+              .draft and .target_commitish == $sha and .tag_name == $tag and (.assets | length) == 0'
+          cd _artifacts/release
+          files=(FfmpegDownloader.C-*.zip "FfmpegDownloader.C.$VERSION.nupkg" SHA256SUMS)
+          test "${#files[@]}" -eq 13
+          gh release upload "v$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY"
+      - name: Verify every uploaded SHA-256 against its local file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd _artifacts/release
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" > ../remote.json
+          python3 - <<'PY'
+          from hashlib import sha256
+          import json, pathlib
+          data = json.loads(pathlib.Path('../remote.json').read_text())
+          local = {f.name: 'sha256:' + sha256(f.read_bytes()).hexdigest() for f in pathlib.Path('.').iterdir()}
+          remote = {a['name']: a['digest'] for a in data['assets'] if a['state'] == 'uploaded'}
+          assert data['draft'] and len(data['assets']) == len(local) == 13 and local == remote
+          PY
