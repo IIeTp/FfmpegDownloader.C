@@ -204,6 +204,28 @@ def receive_rates(transfers, receipts):
         print(f"  {amounts[0]} bytes outside timed fetch intervals")
 
 
+def submission_timing(index, rows, last_fetch):
+    """Partition successful packet bytes by the end of the final attempt."""
+    own = other = tail = packets = 0
+    for row in rows:
+        if not row["success"] or "fetch_end" not in row:
+            continue
+        for start, size in row.get("submissions", ()):
+            packets += 1
+            if start < row["fetch_end"]:
+                own += size
+            elif start < last_fetch:
+                other += size
+            else:
+                tail += size
+    total = own + other + tail
+    if total:
+        print(f"Input {index} packet submissions: {packets} packets, {total} bytes")
+        print(f"  before own fetch ended {own} bytes ({100 * own / total:.2f}%), "
+              f"after own fetch, before last {other} bytes ({100 * other / total:.2f}%), "
+              f"after all fetches {tail} bytes ({100 * tail / total:.2f}%)")
+
+
 def tail_activity(start, end, intervals):
     """Clip caller operations to the time from the final download to publication."""
     if "mux" not in intervals:
@@ -571,6 +593,9 @@ def report(args, trace):
                 s = segments[owner]
                 s["first_submit"] = min(s.get("first_submit", start), start)
                 s["last_submit"] = max(s.get("last_submit", start), start)
+                if args.by_concurrency and e["status"] >= 0:
+                    # The mux thread can precede worker threads in the file.
+                    s.setdefault("submissions", []).append((start, e["bytes"]))
         if name == "transfer.attempt" and e["status"]:
             failures += 1
         if name == "wait.retry":
@@ -703,6 +728,7 @@ def report(args, trace):
     for key, times in http.items():
         print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
     downloads = defaultdict(list)
+    last_fetch = max((end for _, end, _ in transfers), default=0)
     for (index, _), segment in segments.items():
         if "download" in segment:
             downloads[index].append(segment)
@@ -743,6 +769,8 @@ def report(args, trace):
             last = [(s["last_submit"] - s["fetch_end"]) / 1e6 for s in submitted]
             print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
                   f"median last submission minus fetch end {median(last):.3f} ms")
+        if args.by_concurrency:
+            submission_timing(index, rows, last_fetch)
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
         if "wait" in s:
             detail = ""
@@ -768,7 +796,7 @@ def main():
     parser.add_argument("profile", type=Path)
     parser.add_argument("--segment", type=int, nargs=2, metavar=("INPUT", "ORDINAL"))
     parser.add_argument("--by-concurrency", action="store_true",
-                        help="show aggregate segment body delivery rates by active fetch count")
+                        help="show delivery rates by active fetch count and packet bytes by submission time")
     parser.add_argument("--trace", type=Path, help="create a Perfetto-compatible JSON trace")
     args = parser.parse_args()
     try:

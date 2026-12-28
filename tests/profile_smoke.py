@@ -337,6 +337,40 @@ def check_http_details(trace):
             raise AssertionError(text)
 
 
+def check_submission_timing(trace):
+    # Mux events can precede their transport events in the CSV. A resumed
+    # segment finishes on the second attempt. Equal timestamps go to the
+    # next interval, including a packet at the end of the last fetch.
+    sample = trace.with_name("submissions.csv")
+    with trace.open(newline="") as src, sample.open("w", newline="") as dest:
+        rows = csv.DictReader(src)
+        writer = csv.DictWriter(dest, rows.fieldnames)
+        writer.writeheader()
+        root = next(rows)
+        for i, (start, size) in enumerate(((4, 10), (6, 20), (8, 30), (10, 40), (12, 50), (14, 60)), 1):
+            writer.writerow(dict(root, id=i, operation="ffmpeg.write", start_ns=start, wall_ns=1,
+                                 bytes=size, input=1, segment=0 if i == 6 else 1, track=1, status=-1 if i == 5 else 0))
+        for thread, end in ((2, 8), (3, 10)):
+            outer = dict(root, thread=thread, input=thread - 1, segment=1, status=0,
+                         operation="download.segment", start_ns=0, wall_ns=end, bytes=100)
+            writer.writerow(outer)
+            attempt = dict(outer, id=2, parent=1, operation="transport.fetch")
+            if thread == 2:
+                writer.writerow(dict(attempt, wall_ns=3, status=-1))
+                attempt.update(id=3, start_ns=5, wall_ns=end - 5)
+            writer.writerow(attempt)
+        dest.write("# complete\n")
+    report = Path(__file__).parents[1] / "tools/profile_report.py"
+    text = subprocess.check_output([sys.executable, "-B", report, sample, "--by-concurrency"],
+                                   text=True, timeout=30)
+    if "Input 0 packet submissions: 4 packets, 100 bytes" not in text or "Input 1 packet submissions" in text:
+        raise AssertionError(text)
+    for metric in ("before own fetch ended 30 bytes (30.00%)", "after own fetch, before last 30 bytes (30.00%)",
+                   "after all fetches 40 bytes (40.00%)"):
+        if metric not in text:
+            raise AssertionError(text)
+
+
 def main():
     check_pairs()
     check_usage()
@@ -368,6 +402,7 @@ def main():
             subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)
         check_pages(full)
         check_http_details(full)
+        check_submission_timing(full)
         try:
             for _ in events(short):
                 pass

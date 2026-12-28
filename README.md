@@ -192,6 +192,12 @@ counts a chunk at the start of its receive callback, including data from retries
 Fetch time includes waiting for the server to respond. Short intervals can
 show large bursts. Compare sustained intervals and confirm changes in worker
 count with paired downloads on the same source.
+The same option splits each input's packet bytes into three groups. A packet
+can reach FFmpeg before its own segment fetch returns, between that return
+and the last fetch in the run, or after all fetches. The report uses the start
+of each successful submission with a known, successfully downloaded source
+segment. The final attempt defines the fetch end, so the first group includes
+retry gaps. Matroska may buffer these packets before writing a cluster.
 Scheduler snapshots at dispatch and before waits show the slot limit, occupied
 slots, assigned media awaiting consumption and buffered small audio fragments.
 Slots remain occupied until the scheduler processes a completion, including
