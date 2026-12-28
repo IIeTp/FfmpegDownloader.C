@@ -36,7 +36,7 @@ def files_for(folder, kind):
 
 
 @contextmanager
-def serve(source, delay_us):
+def serve(source, delay_us, manifest_delay_ms):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
 
@@ -49,6 +49,8 @@ def serve(source, delay_us):
             if body is None:
                 self.send_error(404)
                 return
+            if manifest_delay_ms and self.path.endswith((".m3u8", ".mpd")):
+                time.sleep(manifest_delay_ms / 1000)
             header = self.headers.get("Range")
             if header:
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
@@ -168,6 +170,7 @@ def main():
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
     parser.add_argument("--progress", action="store_true")
     parser.add_argument("--profile", action="store_true", help="check the first trace for each workload")
+    parser.add_argument("--manifest-delay-ms", type=int, default=0, help="HTTP delay for each playlist response")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each 16 KiB chunk")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
     parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"], default=["hls", "hls-fmp4", "dash"])
@@ -181,7 +184,7 @@ def main():
         if args.fixtures is None:
             generate(args.ffmpeg, root, args.seconds, args.size, args.avc)
         source = args.fixtures or root
-        with (serve(source, args.delay_us) if args.http else nullcontext()) as base:
+        with (serve(source, args.delay_us, args.manifest_delay_ms) if args.http else nullcontext()) as base:
             for kind in args.kinds:
                 benchmark(args, root, source, kind, base)
 

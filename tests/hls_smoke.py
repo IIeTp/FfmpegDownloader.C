@@ -9,7 +9,7 @@ import re
 import struct
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Barrier, BrokenBarrierError, Thread
 
 from smoke import compare_remux, make_fixtures, probe, run, split_fragmented_mp4
 
@@ -58,6 +58,13 @@ def make_server(routes, requests):
             if requested_range == "bytes=0-":
                 requested_range = None  # The fixture ignores optional whole-resource range probes.
             requests[(self.path, requested_range)] += 1
+            pair = getattr(self.server, "playlist_pair", None)
+            if pair and self.path in ("/media/video.m3u8", "/media/audio.m3u8"):
+                try:
+                    pair.wait(timeout=5)
+                except BrokenBarrierError:
+                    self.send_error(500, "Selected playlists were fetched serially")
+                    return
             data = routes.get(self.path)
             if data is None:
                 self.send_error(404)
@@ -166,7 +173,9 @@ unused-variant.m3u8
             compare_remux(options.ffprobe, direct, shared_reference)
 
             split = folder / "split.mkv"
+            server.playlist_pair = Barrier(2)
             run(options.cli, split, "--hls", base + "/catalog/master.m3u8", "--variant", "1", "--audio-rendition", "1")
+            server.playlist_pair = None
             compare_remux(options.ffprobe, split, split_reference)
 
             ts_output = folder / "transport.mkv"
@@ -192,6 +201,21 @@ unused-variant.m3u8
             })
             if requests != expected:
                 raise AssertionError(f"HLS request mismatch. Actual={requests!r}, expected={expected!r}")
+
+            # A single slot must reject the primary before requesting a sibling.
+            routes["/catalog/bad-master.m3u8"] = master.replace(b"video.m3u8", b"gap.m3u8")
+            invalid = folder / "bad-master.mkv"
+            count = requests["/media/audio.m3u8", None]
+            expect_status(8, options.cli, invalid, "--hls", base + "/catalog/bad-master.m3u8",
+                          "--variant", "1", "--audio-rendition", "1", "--parallel", "1")
+            if requests["/media/audio.m3u8", None] != count or invalid.exists():
+                raise AssertionError("A failed single-slot variant should not request the external audio")
+            routes["/catalog/bad-audio.m3u8"] = master.replace(b"audio.m3u8", b"bad.m3u8")
+            routes["/media/bad.m3u8"] = b"invalid"
+            expect_status(7, options.cli, invalid, "--hls", base + "/catalog/bad-audio.m3u8",
+                          "--variant", "1", "--audio-rendition", "1")
+            if invalid.exists():
+                raise AssertionError("Invalid prefetched audio yielded an output")
 
             multitrack = folder / "multitrack.mkv"
             run(options.cli, multitrack, "--hls", base + "/catalog/master.m3u8", "--variant", "1",

@@ -33,7 +33,7 @@ Set `FMD_TEST_FFMPEG_DIR` to the runtime library directory. The script alternate
 and compares packet hashes, PTS, DTS and durations after warm-up and at the end.
 Without a reference it compares whole responses to validated ranges. Timings include output I/O.
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
-counts the client process only. Use the same filesystem and a Release build with tracing disabled
+counts the client process only. Pass `--manifest-delay-ms 35` to simulate playlist latency. Use the same filesystem and a Release build with tracing disabled
 for comparisons.
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
@@ -133,7 +133,7 @@ Both APIs configure packet flushing, `avoid_negative_ts=make_zero`, and `max_int
 
 [MPDParser.C](https://github.com/IIeTp/MPDParser.C) accepts DASH and HLS data and can supply the track and segment information from which the application builds its plan. The optional [manifest adapter](adapters/manifest/include/ffmpeg_downloader_manifest.h) is available for URL-based tests and examples. It resolves a finite manifest through the supplied transport and submits an `fmd_plan` to the same core. Its manifest credentials are scoped to the original manifest origin. The adapter exposes `container` and `mux_options` for these runs.
 
-- **HLS VOD** accepts `ENDLIST` media playlists and nested masters, playlist variables, multiple audio and WebVTT selections, discontinuities and initialization changes. It handles shared or separate MPEG-TS and fMP4, and explicit or adjacent implicit byte ranges. Select only video or audio for a direct playlist containing a single type.
+- **HLS VOD** accepts `ENDLIST` media playlists and nested masters, playlist variables, multiple audio and WebVTT selections, discontinuities and initialization changes. It handles shared or separate MPEG-TS and fMP4, and explicit or adjacent implicit byte ranges. Select only video or audio for a direct playlist containing a single type. The root master can fetch its variant and first external audio playlist concurrently. A one-slot limit or a live runtime settings callback keeps playlist requests sequential.
 - **Static DASH** supports SegmentTemplate including Timeline, SegmentList, SegmentBase SIDX or an open media range, presentation time offsets, selected audio or text representations and compatible consecutive Periods. Enable it with the [MPDParser.C v0.0.2 SDK](https://github.com/IIeTp/MPDParser.C/tree/66e203f41c2c76d57342cfe36c842a6cb5f87368/native/MPDParser.C). Consecutive Periods must provide compatible stream parameters and an exactly representable common timeline.
 - Prepared MP4 inputs can receive an explicit AES-128 CENC key in `fmd_input.decryption_key`, or the application can supply `fmd_plan.content_keys`. The library resolves a track's KID first and its case-insensitive `track_id` second. An input marked `requires_decryption` can fall back to the first supplied key. Several different keys in one physical input require identifiable KIDs and stock FFmpeg support for its `decryption_keys` option. Key acquisition belongs to the application. The optional manifest adapter covers clear VOD.
 
