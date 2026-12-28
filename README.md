@@ -169,6 +169,12 @@ current AVIO buffer (`io.read`) and to a destination outside that buffer
 (`io.read_external`). External reads can skip an intermediate FFmpeg copy.
 The callback still copies from segment memory. A negative callback status
 includes FFmpeg's end-of-file code.
+For each separate reader the report groups packet preparations by handoff.
+It counts the partial batches passed to the mux thread before waiting for
+data or returning from the last read. A reader can hand off multiple batches
+in a single `reader.fill` call. On a successful run the combined packet and
+byte counts should match the submissions from that input. A single physical
+input runs on the mux thread and has no handoffs.
 Fetch counts use a common interval from the first segment attempt to the end of the last
 one, so mean activity per input adds up to the overall mean. Peaks can occur at different
 times. The report splits activity at the last segment dispatch to show how much of the

@@ -339,6 +339,47 @@ class FirstWrite:
 
 
 @dataclass
+class ReaderBatches:
+    """Reconstruct handoffs from a reader's preorder events, including partial fills."""
+    successful: bool = False
+    pending: int = 0
+    size: int = 0
+    batches: int = 0
+    partial: int = 0
+    packets: int = 0
+    total: int = 0
+    largest: int = 0
+
+    def finish(self, partial=False):
+        if self.pending and (partial or self.successful):
+            self.batches += 1
+            self.partial += partial
+            self.packets += self.pending
+            self.total += self.size
+            self.largest = max(self.largest, self.pending)
+        self.pending = self.size = 0
+
+    def observe(self, event):
+        name = event["operation"]
+        if name == "reader.fill":
+            self.finish()
+            self.successful = event["status"] >= 0
+        elif name == "packet.prepare":
+            self.pending += 1
+            self.size += event["bytes"]
+        elif name == "wait.reader_request" and event["function"] == "handoff_partial_batch":
+            # A spurious wake can start another wait for the same batch.
+            self.finish(partial=True)
+
+    def describe(self, index):
+        self.finish()
+        if self.batches:
+            print(f"Input {index} reader: {self.batches} handoffs, {self.partial} partial, "
+                  f"{self.packets} packets, {self.total} bytes, "
+                  f"mean {self.packets / self.batches:.2f} packets, peak {self.largest}")
+
+
+@dataclass
 class Track:
     count: int = 0
     located: int = 0
@@ -457,6 +498,7 @@ def report(args, trace):
     first_write = FirstWrite()
     segments = defaultdict(dict)
     queue_stats = QueueStats()
+    batches = defaultdict(ReaderBatches)
     input_reads = defaultdict(Counter)
     destinations = defaultdict(Counter)
     http = defaultdict(list)
@@ -500,6 +542,8 @@ def report(args, trace):
             segments[owner]["start"] = start
         if name in ("scheduler.dispatch", "wait.scheduler", "wait.window"):
             queue_stats.observe(e)
+        if role == "reader" and owner[0] >= 0 and name in ("reader.fill", "packet.prepare", "wait.reader_request"):
+            batches[owner[0]].observe(e)
         if name == "scheduler.dispatch":
             segments[owner]["assigned"] = start
             last_dispatch = max(last_dispatch, start)
@@ -622,6 +666,8 @@ def report(args, trace):
     pipeline_activity(intervals, transfers, last_dispatch)
     receive_rates(transfers, receipts)
     queue_stats.describe()
+    for index, counts in sorted(batches.items()):
+        counts.describe(index)
     if "first media write" in moments:
         lag = moments["first media write"] - moments["ffmpeg.write"]
         print(f"First packet submission to first media write: {lag / 1e6:.3f} ms")

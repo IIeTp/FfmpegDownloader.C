@@ -13,7 +13,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (events, FirstWrite, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
-                            receive_rates, split_waits, tail_activity)
+                            ReaderBatches, receive_rates, split_waits, tail_activity)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
 
 
@@ -241,6 +241,26 @@ def check_mux_stalls():
         raise AssertionError(out.getvalue())
 
 
+def check_reader_batches():
+    # A partial handoff can occur inside the read of the next packet.
+    # The final fill may return EOF after handing off its partial batch.
+    counts = ReaderBatches()
+    partial = dict(operation="wait.reader_request", function="handoff_partial_batch")
+    regular = dict(operation="wait.reader_request", function="run_reader")
+    for event in (dict(operation="reader.fill", status=0), dict(operation="packet.prepare", bytes=11),
+                  regular, dict(operation="reader.fill", status=0),
+                  dict(operation="packet.prepare", bytes=13), dict(operation="packet.prepare", bytes=17),
+                  partial, partial, dict(operation="packet.prepare", bytes=19),
+                  dict(operation="reader.fill", status=-1), dict(operation="packet.prepare", bytes=23),
+                  partial, dict(operation="packet.prepare", bytes=29)):
+        counts.observe(event)
+    out = StringIO()
+    with redirect_stdout(out):
+        counts.describe(3)
+    if "Input 3 reader: 4 handoffs, 2 partial, 5 packets, 83 bytes, mean 1.25 packets, peak 2" not in out.getvalue():
+        raise AssertionError(out.getvalue())
+
+
 def check_pages(trace):
     count = 0
     for row in events(trace):
@@ -326,6 +346,7 @@ def main():
     check_rates()
     check_concurrency()
     check_mux_stalls()
+    check_reader_batches()
     with tempfile.TemporaryDirectory() as folder:
         check_startup(Path(folder) / "startup.csv")
         full = Path(folder) / "complete.csv"

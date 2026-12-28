@@ -536,6 +536,14 @@ def benchmark(args, root, source, kind, base, stock):
                 if not copied or "0" in returned or returned != copied:
                     raise AssertionError(f"AVIO bytes differ from input copies: {returned} vs {copied}")
                 check_packet_sources(rows, kind)
+                if kind != "hls" and args.hls_interleave is None:
+                    for index in range(2):
+                        sizes = [int(row["bytes"]) for row in rows
+                                 if row["operation"] == "ffmpeg.write" and row["input"] == str(index + 1)]
+                        expected = f"{len(sizes)} packets, {sum(sizes)} bytes,"
+                        if not sizes or not any(line.startswith(f"Input {index} reader:") and expected in line
+                                                for line in summary.splitlines()):
+                            raise AssertionError(f"reader handoffs differ from submitted packets for input {index}")
                 if kind == "hls" and args.workers > 1:
                     work = [row["operation"] for row in rows
                             if row["operation"] in ("scheduler.grow", "scheduler.dispatch")]
