@@ -213,7 +213,12 @@ the last `download.segment` ends, their share of all AVIO copy bytes on
 that input and the number of distinct segments they touch. Copies already
 in progress and bytes already inside FFmpeg are excluded. The profile report
 shows each input separately with `--by-concurrency`.
-All four measurements end at the start of publication.
+
+`staging write calls`, `mean write KiB` and `staging write ms` cover nonempty
+output callbacks on the mux thread from the first packet submission onward.
+They include trailer writes and header rewrites, and exclude the initial header.
+One cluster can span several callbacks. Callback time measures `fwrite` and
+does not include subsequent flushing or closing of the file.
 
 The `to first write` columns count packets and their bytes submitted up to
 and including the call that triggers the first media write. The wait column

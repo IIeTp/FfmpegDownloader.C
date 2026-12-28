@@ -711,6 +711,7 @@ def report(args, trace):
     storage = []
     intervals = defaultdict(list)
     media_writes = []
+    staging_ns = 0
     plan = None
     manifest_fetches = []
     transfers = []
@@ -770,6 +771,7 @@ def report(args, trace):
                 name, e["thread"], start, end, e["bytes"]):
             moments.setdefault("first media write", start)
             media_writes.append((end, e["bytes"]))
+            staging_ns += end - start
         if args.by_concurrency and name == "packet.prepare" and e["track"]:
             prepared[e["track"] - 1].append((end, e["bytes"], e["segment"]))
         if name == "ffmpeg.write":
@@ -907,8 +909,12 @@ def report(args, trace):
     queue_stats.describe()
     for index, counts in sorted(batches.items()):
         counts.describe(index)
+    written = sum(size for _, size in media_writes)
     first_write = staging.first
     if first_write is not None:
+        calls = len(media_writes)
+        print(f"Staging after first packet: {calls} writes, mean {written / (1024 * calls):.3f} KiB, "
+              f"{staging_ns / 1e6:.3f} ms in callbacks")
         print(f"First packet submission to first media write: {first_write.duration / 1e6:.3f} ms")
         print(f"  By first media write: {first_write.packets} packets submitted, {first_write.size} bytes, "
               f"mux thread waiting for input {first_write.wait / 1e6:.3f} ms")
@@ -923,7 +929,6 @@ def report(args, trace):
         if duration:
             print(f"Segment payload: {payload} bytes, {payload * 1000 / duration:.3f} MB/s over {duration / 1e6:.3f} ms")
         if media_writes:
-            written = sum(size for _, size in media_writes)
             early = sum(size for end, size in media_writes if end <= moments["last download"])
             print(f"Staging writes by last download: {early}/{written} bytes ({100 * early / written:.2f}%)")
         if "output.publish" in moments:

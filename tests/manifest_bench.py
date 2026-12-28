@@ -275,7 +275,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "written at half %", "midpoint lag ms", "video open+probe bytes", "video open+probe ms",
                  "video open+probe wait ms", "to first write packets", "to first write bytes",
                  "to first write wait ms", "segment waits", "repeat waits", "segment timeouts", "repeats after timeout",
-                 "video tail read bytes", "video tail read %", "video tail segments")
+                 "video tail read bytes", "video tail read %", "video tail segments",
+                 "staging write calls", "mean write KiB", "staging write ms")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -400,7 +401,7 @@ def startup_times(path, kind, http=False, *, https=False):
             # short Matroska file may write its only cluster during the trailer.
             if name == "io.write":
                 start = int(event[col.start_ns])
-                media = int(event[col.bytes]) if "ffmpeg.write" in times else 0
+                media = int(event[col.bytes]) if event[col.thread] == staging.thread else 0
                 if media:
                     times.setdefault("media", start)
                 writes.append((start, start + int(event[col.wall_ns]), media))
@@ -507,6 +508,8 @@ def startup_times(path, kind, http=False, *, https=False):
     metrics += (first.packets, first.size, first.wait / 1e6, waits.count, waits.repeats if indexed else -1)
     metrics += (waits.timeouts, waits.after_timeout) if indexed and waits.known else (-1, -1)
     metrics += tail_reads(copies, last)
+    calls = len(media_writes)
+    metrics += (calls, written / (calls * 1024), sum(end - start for start, end in media_writes) / 1e6)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -798,6 +801,12 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             pending = metrics[TRACE_METRICS.index("peak pending media")]
             if pending < 1 or f"Scheduler peak pending media: {pending}," not in summary:
                 raise AssertionError("pending media counts differ from profile report")
+            writes = metrics[TRACE_METRICS.index("staging write calls")]
+            mean = metrics[TRACE_METRICS.index("mean write KiB")]
+            elapsed = metrics[TRACE_METRICS.index("staging write ms")]
+            expected = f"Staging after first packet: {writes} writes, mean {mean:.3f} KiB, {elapsed:.3f} ms in callbacks"
+            if expected not in summary:
+                raise AssertionError("staging writes differ from profile report")
             tail_io = metrics[TRACE_METRICS.index("tail output I/O ms")]
             packet_wait = metrics[TRACE_METRICS.index("tail packet wait ms")]
             trailer = metrics[TRACE_METRICS.index("tail trailer ms")]

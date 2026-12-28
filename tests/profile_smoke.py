@@ -136,6 +136,7 @@ def check_startup(path):
                 "written at half %": -1, "midpoint lag ms": -1, "segment waits": 0, "repeat waits": -1,
                 "segment timeouts": -1, "repeats after timeout": -1,
                 "video tail read bytes": 0, "video tail read %": 0, "video tail segments": 0,
+                "staging write calls": 1, "mean write KiB": 1000 / 1024, "staging write ms": 2,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
@@ -218,10 +219,15 @@ def check_startup(path):
 1,io.write,0,0,100000,3000000,1,0
 1,io.write,0,0,600000,3500000,0,500
 1,io.write,0,0,100000,4250000,0,400"""
-    path.write_text(sample.replace("1,io.write,0,0,2000000,2500000,0,1000", more) + footer)
+    with_header = sample.replace("1,ffmpeg.write", "1,io.write,0,0,500000,1500000,0,4096\n1,ffmpeg.write")
+    unrelated = "3,io.write,0,0,500000,3200000,0,4096\n"
+    path.write_text(with_header.replace("1,io.write,0,0,2000000,2500000,0,1000", more) + unrelated + footer)
     several = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     if several["max write gap ms"] != 0.8:
         raise AssertionError("incorrect gap between nonempty writes")
+    if [several[key] for key in ("staging write calls", "mean write KiB", "staging write ms")] != [
+            3, 1000 / (3 * 1024), 0.9]:
+        raise AssertionError("expected only nonempty mux thread writes after the first packet submission")
     # The second input stays active after the first fetch. Only count
     # packets from the first input and use the final attempt on a retry.
     attempts = """2,transport.fetch,1,1,100000,1000000,1,0
