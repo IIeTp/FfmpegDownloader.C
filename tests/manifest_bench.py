@@ -802,6 +802,12 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                         "scheduler.grow", "scheduler.dispatch", "scheduler.grow"
                     ]:
                         raise AssertionError("first media request did not overlap worker startup")
+                if args.hls_interleave is not None and args.workers > 1:
+                    work = [row for row in rows if row["operation"] in ("scheduler.grow", "scheduler.dispatch")]
+                    if ([row["operation"] for row in work[:3]] != [
+                            "scheduler.dispatch", "scheduler.dispatch", "scheduler.grow"
+                    ] or [row["segment"] for row in work[:2]] != ["1", "2"]):
+                        raise AssertionError("expected map and first media dispatches before worker startup")
                 if base:
                     if args.response in ("whole", "untagged") and before > 0:
                         raise AssertionError("buffered response submitted packets before its fetch returned")

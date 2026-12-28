@@ -364,16 +364,22 @@ static bool ensure_workers(struct fmd_session *session, size_t slots)
     return true;
 }
 
-static bool paired_fmp4_inputs(const struct fmd_session *session)
+static size_t fmp4_startup_requests(const struct fmd_session *session, size_t slots)
 {
-    if (!session->has_timeline || session->plan->input_count != 2) {
-        return false;
-    }
     const struct fmd_input_data *video = &session->inputs[0];
+    if (slots < 2 || !session->has_timeline || !video->video || video->cenc.key != NULL ||
+        video->first_media != 1 || video->segments[0].input_format != FMD_INPUT_FMP4) {
+        return 0;
+    }
+    if (session->plan->input_count == 1) {
+        return 2;
+    }
+    if (slots < 4 || session->plan->input_count != 2) {
+        return 0;
+    }
     const struct fmd_input_data *audio = &session->inputs[1];
-    return video->video && audio->av && !audio->video && video->cenc.key == NULL && audio->cenc.key == NULL &&
-        video->first_media == 1 && audio->first_media == 1 &&
-        video->segments[0].input_format == FMD_INPUT_FMP4 && audio->segments[0].input_format == FMD_INPUT_FMP4;
+    return audio->av && !audio->video && audio->cenc.key == NULL && audio->first_media == 1 &&
+        audio->segments[0].input_format == FMD_INPUT_FMP4 ? 4 : 0;
 }
 
 static void schedule(void *opaque)
@@ -393,14 +399,14 @@ static void schedule(void *opaque)
         bool start_first = starting && slots > 1 &&
             session->plan->input_count == 1 && session->work_count > 1 &&
             !session->plan->inputs[0].segments[0].initialization;
-        /* Queue both maps and the first media requests before starting the
-         * workers. The video can then reuse a warm manifest connection while
-         * the small maps arrive in parallel. Keep dispatch callbacks in order. */
-        bool queue_pair = starting && slots >= 4 && paired_fmp4_inputs(session);
+        /* Queue the maps and first media for one fMP4 video input with
+         * optional separate audio. Let video reuse a warm connection while
+         * the maps arrive in parallel. Keep dispatch callbacks in order. */
+        size_t startup = starting ? fmp4_startup_requests(session, slots) : 0;
         if (start_first) {
             slots = 1;
         }
-        bool workers = queue_pair || (slots != 0 && ensure_workers(session, slots));
+        bool workers = startup != 0 || (slots != 0 && ensure_workers(session, slots));
         fmd_lock(&session->mutex);
         if (fmd_session_cancelled(session)) {
             break;
@@ -422,7 +428,7 @@ static void schedule(void *opaque)
         if (!session->has_timeline && session->active_count < slots) {
             preferred = percentage_priority(session, slots - session->active_count);
         }
-        size_t limit = queue_pair ? 4 : slots;
+        size_t limit = startup != 0 ? startup : slots;
         while (!fmd_session_cancelled(session) && session->remaining_to_assign != 0 && session->active_count < limit) {
             if (session->has_timeline) {
                 observe_consumption(session);
@@ -451,7 +457,7 @@ static void schedule(void *opaque)
             ++session->active_count;
             FMD_QUEUE(slots, session);
             size_t position = session->work_write++;
-            if (queue_pair && index == 0 && work.ordinal == 1) {
+            if (startup != 0 && index == 0 && work.ordinal == 1) {
                 session->assigned_work[position] = session->assigned_work[0];
                 position = 0;
             }
@@ -465,7 +471,7 @@ static void schedule(void *opaque)
         if (fmd_session_cancelled(session) || downloaded) {
             break;
         }
-        if (!start_first && !queue_pair && session->finished_read == session->finished_count &&
+        if (!start_first && startup == 0 && session->finished_read == session->finished_count &&
             session->runtime_event == event && !session->progress_pending) {
             FMD_SCOPE(session->active_count < slots && session->remaining_to_assign ? "wait.window" : "wait.scheduler");
             FMD_QUEUE(slots, session);

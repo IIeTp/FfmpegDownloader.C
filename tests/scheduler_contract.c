@@ -493,7 +493,7 @@ static bool startup_cancel(void *context)
     return false;
 }
 
-static bool initialize_pair(struct scheduler_fixture *fixture, size_t slots)
+static bool initialize_fmp4(struct scheduler_fixture *fixture, size_t count, size_t slots)
 {
     static const struct fmd_segment first[] = {
         {.request = {.url = "http://fixture/A"}, .initialization = true},
@@ -507,7 +507,7 @@ static bool initialize_pair(struct scheduler_fixture *fixture, size_t slots)
         {.segments = first, .segment_count = 2, .format = FMD_INPUT_FMP4},
         {.segments = second, .segment_count = 2, .format = FMD_INPUT_FMP4}
     };
-    if (!initialize(fixture, inputs, slots)) {
+    if (!initialize_inputs(fixture, inputs, count, slots)) {
         return false;
     }
     fixture->inputs[0].video = true;
@@ -517,7 +517,7 @@ static bool initialize_pair(struct scheduler_fixture *fixture, size_t slots)
 static bool waits_for_first_media_headers(void)
 {
     struct scheduler_fixture fixture = {.hold_startup_payload = true};
-    if (!initialize_pair(&fixture, 1)) {
+    if (!initialize_fmp4(&fixture, 2, 1)) {
         return false;
     }
     struct fmd_session *session = &fixture.session;
@@ -601,25 +601,26 @@ static void wait_for_completions(struct fmd_session *session, size_t target)
     }
 }
 
-static void observe_pair_dispatch(void *opaque, const struct fmd_progress *progress)
+static void observe_fmp4_dispatch(void *opaque, const struct fmd_progress *progress)
 {
     size_t *next = opaque;
     if (progress->dispatched) {
         size_t ordinal = *next;
-        *next = ordinal < 4 && progress->input_index == ordinal % 2 && progress->segment_index == ordinal / 2 ?
-            ordinal + 1 : SIZE_MAX;
+        size_t count = progress->input_count;
+        *next = ordinal < 2 * count && progress->input_index == ordinal % count &&
+            progress->segment_index == ordinal / count ? ordinal + 1 : SIZE_MAX;
     }
 }
 
-static bool startup_queue(size_t slots, bool live, size_t first_ordinal)
+static bool startup_queue(size_t count, size_t slots, bool live, size_t first_ordinal)
 {
     struct scheduler_fixture fixture = {0};
-    if (!initialize_pair(&fixture, slots)) {
+    if (!initialize_fmp4(&fixture, count, slots)) {
         return false;
     }
-    /* Dispatch events must still list both maps before either media request. */
+    /* Dispatch events must still list all maps before media requests. */
     size_t dispatched = 0;
-    fixture.plan.progress = observe_pair_dispatch;
+    fixture.plan.progress = observe_fmp4_dispatch;
     fixture.plan.progress_context = &dispatched;
     fixture.session.progress_inputs = fixture.progress_inputs;
     if (live) {
@@ -632,17 +633,17 @@ static bool startup_queue(size_t slots, bool live, size_t first_ordinal)
     enum fmd_status status = fmd_start_downloads(session, &error);
     if (status == FMD_OK) {
         fmd_lock(&session->mutex);
-        wait_for_completions(session, 4);
+        wait_for_completions(session, 2 * count);
         /* Workers can reach the transport in any order after dequeueing. */
-        bool valid = session->completed == 4 && session->work_read == 4 &&
+        bool valid = session->completed == 2 * count && session->work_read == 2 * count &&
             session->assigned_work[0].input == 0 && session->assigned_work[0].ordinal == first_ordinal;
         fmd_unlock(&session->mutex);
         if (!valid || !consume_marker(session, 0, 0, 'A') || !consume_marker(session, 0, 1, 'a') ||
-            !consume_marker(session, 1, 0, 'B') || !consume_marker(session, 1, 1, 'b')) {
+            (count == 2 && (!consume_marker(session, 1, 0, 'B') || !consume_marker(session, 1, 1, 'b')))) {
             status = fmd_fail(&error, FMD_MEDIA_ERROR, "Unexpected fMP4 startup queue or payload");
         }
     }
-    return finish(&fixture, status, &error) && dispatched == 4;
+    return finish(&fixture, status, &error) && dispatched == 2 * count;
 }
 
 static bool overlaps_leading_request(void)
@@ -1116,8 +1117,10 @@ int main(void)
     bool explicit_slots = uses_runtime_overrides(true);
     bool timeline = uses_absolute_timeline();
     bool startup = waits_for_first_media_headers() && overlaps_leading_request() &&
-        startup_queue(3, false, 0) && startup_queue(4, true, 0) &&
-        startup_queue(4, false, 1) && startup_queue(20, false, 1);
+        startup_queue(2, 3, false, 0) && startup_queue(2, 4, true, 0) &&
+        startup_queue(2, 4, false, 1) && startup_queue(2, 20, false, 1) &&
+        startup_queue(1, 1, false, 0) && startup_queue(1, 2, true, 0) &&
+        startup_queue(1, 2, false, 1) && startup_queue(1, 20, false, 1);
     bool progress = reports_progress_before_transfer_completes();
     bool lookahead = bounds_lookahead(4, 6, 1, 0) && bounds_lookahead(20, 30, 32 * 1024, 0) &&
         bounds_lookahead(24, 34, 1, 0) && bounds_lookahead(20, 24, 80 * 1024, 0) &&

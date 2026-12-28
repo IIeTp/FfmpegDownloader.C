@@ -331,7 +331,7 @@ if(BUILD_TESTING)
             if(FMD_PROFILE)
                 add_test(NAME manifest-interleaved COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                     --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
-                    --runs 0 --seconds 6 --size 320x180 --prefer-avc --kinds hls-fmp4 --hls-interleave 4 --profile)
+                    --runs 0 --seconds 6 --size 320x180 --workers 20 --prefer-avc --kinds hls-fmp4 --hls-interleave 4 --profile)
                 list(APPEND media_tests manifest-interleaved)
                 foreach(codec IN ITEMS hevc av1)
                     add_test(NAME manifest-${codec} COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"

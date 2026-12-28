@@ -107,11 +107,15 @@ With a single input starting directly with media, such as a transport stream pla
 the scheduler can dispatch the first segment while it starts the remaining workers.
 That segment can reuse the playlist connection. Other requests can start before its
 response arrives. Live runtime settings keep the original worker startup sequence.
-With at least four slots, a timed pair of clear fMP4 inputs (video first,
-audio second, each starting with an initialization segment) can queue its
-first four requests before starting the workers. The first video fragment
-is then first in the worker queue if selected in that batch. This lets it
-reuse a manifest connection while the initialization requests run in parallel.
+With at least two slots, a timed, clear fMP4 video input starting with an
+initialization segment can queue the first two requests before starting the
+workers. This includes a single playlist carrying both video and audio.
+With separate video and audio inputs in that order, each starting with an
+initialization segment, the scheduler can queue four requests with at least
+four slots. In both cases the first video fragment goes to the front of the
+worker queue if selected in the batch. It can reuse a manifest connection
+while initialization requests run in parallel. FFmpeg reads initialization
+data first.
 The scheduler still reports dispatches in plan priority order. Actual HTTP
 request order depends on worker scheduling. Live runtime settings skip this step.
 
