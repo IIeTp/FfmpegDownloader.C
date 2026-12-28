@@ -1,5 +1,7 @@
 """Verify late annotations across page boundaries and exhaustion of the trace budget."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +9,21 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events
+from profile_report import events, pipeline_activity
+
+
+def check_concurrency():
+    # One request crosses the final dispatch. Two requests on input 1
+    # share an endpoint, so they never occupy two slots simultaneously.
+    transfers = [(1, 9, 0), (3, 5, 1), (5, 9, 1), (7, 7, 0)]
+    output = StringIO()
+    with redirect_stdout(output):
+        pipeline_activity({}, [(a * 1000000, b * 1000000, i) for a, b, i in transfers], 5000000)
+    for line in ("mean 1.75 active, peak 2", "Input 0 fetches: mean 1.00 active, peak 1",
+                 "Input 1 fetches: mean 0.75 active, peak 1", "Before last dispatch: 4.000 ms, mean 1.50",
+                 "After last dispatch: 4.000 ms, mean 2.00"):
+        if line not in output.getvalue():
+            raise AssertionError(output.getvalue())
 
 
 def check_pages(trace):
@@ -37,6 +53,7 @@ def check_pages(trace):
 
 
 def main():
+    check_concurrency()
     with tempfile.TemporaryDirectory() as folder:
         full = Path(folder) / "complete.csv"
         short = Path(folder) / "truncated.csv"

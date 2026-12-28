@@ -53,19 +53,27 @@ def events(path):
     raise ValueError("incomplete trace, check FMD_PROFILE_LIMIT_MIB and disk space")
 
 
-def pipeline_activity(intervals):
+def pipeline_activity(intervals, transfers, last_dispatch):
     """Measure simultaneous work by sweeping a common monotonic clock across threads."""
-    transfers = intervals["transport.fetch"]
     if not transfers:
         return
-    edges = [(time, change, key) for key, spans in intervals.items()
-             for start, end in spans for time, change in ((start, 1), (end, -1))]
+    edges = [(time, change, key, -1) for key, spans in intervals.items()
+             for start, end in spans if start < end for time, change in ((start, 1), (end, -1))]
+    input_busy, input_active, input_peak = Counter(), Counter(), Counter()
+    before = 0
+    for start, end, index in transfers:
+        if start < end:
+            edges.extend(((start, 1, "transport.fetch", index), (end, -1, "transport.fetch", index)))
+        input_busy[index] += end - start
+        before += max(0, min(end, last_dispatch) - start)
+    if not edges:
+        return
     edges.sort()
     previous = edges[0][0]
     active = Counter()
     peak = busy = total = 0
     window = window_busy = packet = waiting = writing = overlap = 0
-    for stamp, change, key in edges:
+    for stamp, change, key, index in edges:
         dt = stamp - previous
         count = active["transport.fetch"]
         if count:
@@ -83,11 +91,24 @@ def pipeline_activity(intervals):
             if count:
                 overlap += dt
         active[key] += change
+        if key == "transport.fetch":
+            input_active[index] += change
+            input_peak[index] = max(input_peak[index], input_active[index])
         peak = max(peak, active["transport.fetch"])
         previous = stamp
-    duration = max(end for _, end in transfers) - min(start for start, _ in transfers)
+    first = min(start for start, _, _ in transfers)
+    last = max(end for _, end, _ in transfers)
+    duration = last - first
     print(f"Segment fetches: {len(transfers)} attempts, mean {total / max(1, duration):.2f} active, "
           f"peak {peak}, {(duration - busy) / 1e6:.3f} ms idle within {duration / 1e6:.3f} ms")
+    for index, elapsed in sorted(input_busy.items()):
+        print(f"  Input {index} fetches: mean {elapsed / max(1, duration):.2f} active, peak {input_peak[index]}")
+    if last_dispatch and last > first:
+        split = min(last, max(first, last_dispatch))
+        if split > first:
+            print(f"  Before last dispatch: {(split - first) / 1e6:.3f} ms, mean {before / (split - first):.2f} active")
+        if split < last:
+            print(f"  After last dispatch: {(last - split) / 1e6:.3f} ms, mean {(total - before) / (last - split):.2f} active")
     if window:
         print(f"Full download window: {window / 1e6:.3f} ms, mean {window_busy / window:.2f} fetches active")
     if packet:
@@ -210,6 +231,8 @@ def report(args, trace):
     allocations = []
     storage = []
     intervals = defaultdict(list)
+    transfers = []
+    last_dispatch = 0
     responses = Counter()
     retry_waits = []
     failures = resumed = 0
@@ -235,6 +258,7 @@ def report(args, trace):
             segments[owner]["start"] = start
         if name == "scheduler.dispatch":
             segments[owner]["assigned"] = start
+            last_dispatch = max(last_dispatch, start)
         if name.startswith("response."):
             segments[owner]["mode"] = name.removeprefix("response.")
         if name == "download.receive" and e["bytes"]:
@@ -260,7 +284,7 @@ def report(args, trace):
                 responses[e["http_status"]] += 1
             if e.get("accepted_offset"):
                 resumed += 1
-            intervals[name].append((start, end))
+            transfers.append((start, end, owner[0]))
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
         if name == "io.copy" and owner[1] >= 0:
@@ -327,7 +351,7 @@ def report(args, trace):
     for (role, key), (count, wall, own, size, cpu) in sorted(totals.items(), key=lambda item: -item[1][2]):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
-    pipeline_activity(intervals)
+    pipeline_activity(intervals, transfers, last_dispatch)
     if "first media write" in moments:
         lag = moments["first media write"] - moments["ffmpeg.write"]
         print(f"First packet submission to first media write: {lag / 1e6:.3f} ms")

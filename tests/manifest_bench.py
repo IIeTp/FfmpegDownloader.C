@@ -418,6 +418,7 @@ def benchmark(args, root, source, kind, base, stock):
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
                         "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
+                        "Input 0 fetches: mean", "After last dispatch:",
                         "Storage including spares", "Response modes:", "First payload block", "publish to read"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")

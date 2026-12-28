@@ -94,6 +94,10 @@ fetches, and shows how often packet and segment waits coincide. Concurrent waits
 threads are counted once for these overlap measurements. Input AVIO byte counts distinguish
 opening the demuxer, probing stream information and reading packets. Each byte counts when
 copied from a segment, including data FFmpeg buffers for later use.
+Fetch counts use a common interval from the first segment attempt to the end of the last
+one, so mean activity per input adds up to the overall mean. Peaks can occur at different
+times. The report splits activity at the last segment dispatch to show how much of the
+download was spent finishing already assigned requests.
 For each input, the report breaks down the first block of each segment into worker
 start to first body bytes, first bytes to publication in memory, and publication to
 first read. These medians include initialization segments and any retry delays.
