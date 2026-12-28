@@ -350,7 +350,8 @@ if(BUILD_TESTING)
                 add_test(NAME manifest-http-${response} COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                     --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --response ${response} --reference-response range
                     --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --workers 20
-                    --profile --prefer-avc --seconds 8 --size 160x90 --segment-ms 4000 --stereo-kbps 160 --kinds hls-fmp4)
+                    --profile --prefer-avc --seconds 8 --size 160x90 --segment-ms 4000 --stereo-kbps 160
+                    --source-chunk-kib 64 --kinds hls-fmp4)
                 list(APPEND curl_tests manifest-http-${response})
             endforeach()
             list(APPEND curl_tests manifest-http)

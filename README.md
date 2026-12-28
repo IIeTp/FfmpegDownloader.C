@@ -48,7 +48,9 @@ With two builds, both use the same mode unless `--reference-response` overrides 
 For generated inputs, `--segment-ms 4000 --stereo-kbps 160` exercises four-second fragments
 and stereo AAC at 160 kbit/s. The default uses two-second segments and mono AAC. The
 30 fps generator accepts durations that correspond to a whole number of video frames.
-Use `--delay-us 4700` to add 4.7 ms per 16 KiB on each connection independently of the shared link.
+Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
+HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
+The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
 The curl test client keeps up to 32 idle handles to reuse connections between bursts. The
 application controls connection pooling in its own transport. The plan's parallelism limits
 active segment fetches independently of this cache.

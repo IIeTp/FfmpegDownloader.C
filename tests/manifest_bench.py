@@ -41,11 +41,12 @@ def files_for(folder, kind):
 
 
 @contextmanager
-def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0):
+def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0, chunk_kib=16):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
     line = Lock()
     available_ns = 0
+    chunk_bytes = chunk_kib * 1024
 
     def pace(length):
         # Reserve one slot on a single shared link. Sleep outside the lock so other
@@ -104,10 +105,10 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             if not untagged:
                 self.send_header("ETag", '"fixture"')
             self.end_headers()
-            for offset in range(0, len(body), 16384):
+            for offset in range(0, len(body), chunk_bytes):
                 if delay_us:
                     time.sleep(delay_us / 1e6)
-                chunk = body[offset:offset + 16384]
+                chunk = body[offset:offset + chunk_bytes]
                 if source_mbps:
                     pace(len(chunk))
                 self.wfile.write(chunk)
@@ -473,7 +474,8 @@ def main():
                         help="shared HTTP source speed in decimal MB/s across all requests (0 = unlimited)")
     parser.add_argument("--request-ms", type=int, default=0, help="HTTP latency before each response")
     parser.add_argument("--connection-ms", type=int, default=0, help="HTTP delay once per new connection")
-    parser.add_argument("--delay-us", type=int, default=0, help="delay before each 16 KiB chunk")
+    parser.add_argument("--source-chunk-kib", type=int, help="HTTP server write size in KiB (default 16)")
+    parser.add_argument("--delay-us", type=int, default=0, help="delay before each source chunk (default size 16 KiB)")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
     parser.add_argument("--candidate-mux-option", metavar="NAME=VALUE",
                         help="set one FFmpeg output option only on the candidate build")
@@ -489,6 +491,9 @@ def main():
         parser.error("invalid run count, worker count or delay")
     if args.http and args.progress:
         parser.error("--http does not support --progress")
+    if args.source_chunk_kib is not None and (not args.http or args.source_chunk_kib < 1):
+        parser.error("--source-chunk-kib requires --http and a positive size")
+    args.source_chunk_kib = args.source_chunk_kib or 16
     if not args.http and (args.response or args.reference_response):
         parser.error("HTTP response modes require --http")
     args.response = args.response or "range"
@@ -514,7 +519,8 @@ def main():
         stock = None
         if args.reference_ffmpeg and any(k != "hls" for k in args.kinds):
             stock = stock_remuxes(args, root, source)
-        server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms, args.connection_ms)
+        server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms,
+                       args.connection_ms, args.source_chunk_kib)
         with (server if args.http else nullcontext()) as base, \
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
@@ -522,7 +528,7 @@ def main():
                 labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
                 writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps",
                                  "source MB/s", "request ms", "connection ms",
-                                 "manifest delay ms", "chunk us", "pair", "build", "response", "mux option",
+                                 "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "response", "mux option",
                                  *labels, "output bytes"))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base, stock)
@@ -531,7 +537,7 @@ def main():
                         for label, metrics in zip(("reference", "candidate"), values):
                             writer.writerow((kind, args.container, args.workers,
                                              None if args.fixtures else args.segment_ms, args.stereo_kbps,
-                                             *network, args.delay_us,
+                                             *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, args.response if label == "candidate" else args.reference_response,
                                              args.candidate_mux_option if label == "candidate" else None,
                                              *metrics))
