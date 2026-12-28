@@ -992,6 +992,46 @@ static bool reuses_consumed_video_block(bool audio_first)
         strcmp(fixture.requests, audio_first ? "aAB" : "AaB") == 0;
 }
 
+static bool reports_track_clocks(void)
+{
+    const struct fmd_track tracks[] = {{.type = FMD_VIDEO}, {.type = FMD_AUDIO}, {.type = FMD_SUBTITLE}};
+    struct fmd_track_state states[3] = {0};
+    struct fmd_track_progress clocks[3] = {0};
+    struct fmd_progress observed = {0};
+    const struct fmd_plan plan = {
+        .tracks = tracks, .track_count = 3, .progress = record_progress, .progress_context = &observed
+    };
+    struct fmd_session session = {.plan = &plan, .track_states = states, .progress_tracks = clocks};
+    if (!fmd_sync_init(&session.mutex, &session.changed)) {
+        return false;
+    }
+
+    fmd_mux_track_accepted(&session, 2, 5000000);
+    fmd_report_stage(&session, FMD_DOWNLOADING);
+    bool subtitles = !observed.has_av_range && !clocks[0].started && !clocks[1].started &&
+        clocks[2].started && clocks[2].accepted_end_us == 5000000;
+
+    /* An initial negative clock is valid. An earlier packet cannot move it back. */
+    fmd_mux_track_accepted(&session, 0, -35000);
+    fmd_mux_track_accepted(&session, 0, -70000);
+    fmd_mux_track_accepted(&session, 1, 20000);
+    fmd_report_stage(&session, FMD_DOWNLOADING);
+    bool active = observed.has_av_range && observed.min_av_end_us == -35000 && observed.max_av_end_us == 20000 &&
+        clocks[0].started && clocks[0].accepted_end_us == -35000 &&
+        clocks[1].started && clocks[1].accepted_end_us == 20000;
+
+    fmd_mux_track_accepted(&session, 0, 90000);
+    fmd_mux_track_ended(&session, 1);
+    fmd_report_stage(&session, FMD_DOWNLOADING);
+    bool video = observed.has_av_range && observed.min_av_end_us == 90000 && observed.max_av_end_us == 90000 &&
+        clocks[1].ended && clocks[1].accepted_end_us == 20000;
+
+    fmd_mux_track_ended(&session, 0);
+    fmd_report_stage(&session, FMD_DOWNLOADING);
+    fmd_sync_destroy(&session.mutex, &session.changed);
+    return subtitles && active && video && !observed.has_av_range && clocks[0].ended && !clocks[2].ended;
+}
+
 static bool reports_wide_byte_progress(void)
 {
     struct fmd_progress observed = {0};
@@ -1121,7 +1161,7 @@ int main(void)
         startup_queue(2, 4, false, 1) && startup_queue(2, 20, false, 1) &&
         startup_queue(1, 1, false, 0) && startup_queue(1, 2, true, 0) &&
         startup_queue(1, 2, false, 1) && startup_queue(1, 20, false, 1);
-    bool progress = reports_progress_before_transfer_completes();
+    bool progress = reports_progress_before_transfer_completes() && reports_track_clocks();
     bool lookahead = bounds_lookahead(4, 6, 1, 0) && bounds_lookahead(20, 30, 32 * 1024, 0) &&
         bounds_lookahead(24, 34, 1, 0) && bounds_lookahead(20, 24, 80 * 1024, 0) &&
         bounds_lookahead(20, 23, 80 * 1024 + 1, 0) && bounds_lookahead(20, 22, 128 * 1024, 0) &&
