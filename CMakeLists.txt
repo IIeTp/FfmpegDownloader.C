@@ -324,8 +324,11 @@ if(BUILD_TESTING)
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
         add_test(NAME hls-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/hls_smoke.py"
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+        if(FMD_MPD_INCLUDE)
+            set(mux_smoke_options --dash)
+        endif()
         add_test(NAME mux-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/mux_smoke.py"
-            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${mux_smoke_options})
         add_test(NAME retry-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/retry_smoke.py"
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
         set(curl_tests media-smoke hls-smoke mux-smoke retry-smoke)
