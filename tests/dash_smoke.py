@@ -12,6 +12,7 @@ import tempfile
 import threading
 
 from hls_smoke import expect_status, packet_hashes
+from mux_smoke import packets as stream_packets
 from smoke import compare_remux, run
 
 
@@ -190,6 +191,19 @@ def make_routes(video, audio):
 def check_dash(options, folder):
     video, audio, reference = make_sources(options.ffmpeg, folder)
     routes = make_routes(video, audio)
+    run(options.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+        "-t", "2", "-c:v", "mpeg2video", "-g", "25", "-bf", "0", "-sc_threshold", "1000000000",
+        "-f", "hls", "-hls_time", "1", folder / "transport.m3u8")
+    for i in range(2):
+        routes[f"/asset/transport{i}.ts"] = (folder / f"transport{i}.ts").read_bytes()
+    routes["/asset/transport.mpd"] = b"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+        mediaPresentationDuration="PT2S"><Period><AdaptationSet mimeType="video/mp2t">
+        <Representation id="ts" bandwidth="1000000"><SegmentList timescale="1" duration="1">
+        <SegmentURL media="transport0.ts"/><SegmentURL media="transport1.ts"/>
+        </SegmentList></Representation></AdaptationSet></Period></MPD>"""
+    routes["/asset/auto-ts.mpd"] = routes["/asset/transport.mpd"].replace(
+        b'mimeType="video/mp2t"', b'contentType="video"')
+    ts_ranges = []
     ranged_paths = {"/asset/content/v/indexed.mp4", "/asset/content/a.m4a", "/asset/content/b.m4a"}
     ranged_paths.add("/asset/content/index-a.m4a")
     index_gate = None
@@ -217,11 +231,10 @@ def check_dash(options, folder):
             range_header = self.headers.get("Range")
             if self.path.endswith(".m4s"):
                 video_ranges.append(range_header)
-            if range_header == "bytes=0-" and self.path not in ranged_paths:
-                # The origin can ignore a discovery probe and send the same full resource.
-                range_header = None
-            if range_header == "bytes=0-":
-                range_header = None  # The fixture ignores optional whole-resource range probes.
+            if self.path.endswith(".ts"):
+                ts_ranges.append(range_header)
+            elif range_header == "bytes=0-":
+                range_header = None  # Other fixtures ignore optional whole-resource probes.
             if not self.path.endswith(".mpd"):
                 requested_media.append(self.path)
             if range_header is None:
@@ -241,6 +254,8 @@ def check_dash(options, folder):
                     return
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
+                if self.path.endswith(".ts"):
+                    self.send_header("ETag", '"transport"')
                 body = body[first:last + 1]
                 if body[4:8] == b"sidx":
                     index_requests.append(self.path)
@@ -267,6 +282,15 @@ def check_dash(options, folder):
         thread.start()
         try:
             base_url = f"http://127.0.0.1:{server.server_port}/asset"
+            for name, expected in (("auto-ts", None), ("transport", "bytes=0-")):
+                ts_ranges.clear()
+                run(options.cli, folder / f"{name}.mkv", "--dash", f"{base_url}/{name}.mpd",
+                    "--video-only", "--video-id", "ts", "--parallel", "20", env=env)
+                if ts_ranges != [expected, expected]:
+                    raise AssertionError(f"Unexpected DASH TS ranges for {name}: {ts_ranges}")
+            original_ts = stream_packets(options.ffprobe, folder / "auto-ts.mkv")
+            if len(original_ts) != 50 or stream_packets(options.ffprobe, folder / "transport.mkv") != original_ts:
+                raise AssertionError("DASH TS probe changed packets or timing")
             for video_id in ("templated", "numbered", "indexed", "open"):
                 output = folder / f"{video_id}.mkv"
                 run(

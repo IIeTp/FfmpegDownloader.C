@@ -163,6 +163,10 @@ static enum fmd_status select_track(const mpd_dash_snapshot *snapshot, int32_t p
                 attribute_matches(snapshot, metadata.mime_type, type == FMD_VIDEO ? "video/mp4" : "audio/mp4",
                                   false, scratch, capacity)) {
                 *format = FMD_INPUT_FMP4;
+            } else if (type != FMD_SUBTITLE &&
+                       attribute_matches(snapshot, metadata.mime_type, type == FMD_VIDEO ? "video/mp2t" : "audio/mp2t",
+                                         false, scratch, capacity)) {
+                *format = FMD_INPUT_MPEGTS;
             }
             *selected = i;
             return FMD_OK;
@@ -301,10 +305,13 @@ static enum fmd_status append_track(struct fmd_manifest *manifest, const mpd_das
 {
     bool single = track->kind == MPD_DASH_ADDRESS_SINGLE;
     size_t init_count = track->initialization.length > 0 ? 1u : 0u;
-    /* A MIME hint is local to the Period. Keep probing standalone files and
-     * other Periods, even if they reuse the same logical A/V input. */
-    bool fragmented_mp4 = type != FMD_SUBTITLE && format == FMD_INPUT_FMP4 && init_count != 0;
+    /* A MIME hint is local to the Period, even across a shared A/V input.
+     * MPEG-TS can start directly with media. Keep probing standalone MP4s. */
+    enum fmd_input_format group_format = FMD_INPUT_AUTO;
     if (type != FMD_SUBTITLE) {
+        if (format == FMD_INPUT_MPEGTS || (format == FMD_INPUT_FMP4 && init_count != 0)) {
+            group_format = format;
+        }
         format = FMD_INPUT_AUTO;
     }
     if (!single && (track->segment_count <= 0 || track->timescale <= 0)) {
@@ -357,13 +364,13 @@ static enum fmd_status append_track(struct fmd_manifest *manifest, const mpd_das
         return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate DASH media segments");
     }
     enum fmd_status status = FMD_OK;
+    if (group_format != FMD_INPUT_AUTO) {
+        segments[0].has_group_format = true;
+        segments[0].group_format = group_format;
+    }
     if (init_count != 0) {
         status = copy_request(track->initialization, work->urls, track->url_bytes, &segments[0].request, error);
         segments[0].initialization = true;
-        if (fragmented_mp4) {
-            segments[0].has_group_format = true;
-            segments[0].group_format = FMD_INPUT_FMP4;
-        }
         segments[0].sequence = sequence;
     }
     for (size_t i = 0; status == FMD_OK && i < media_count; ++i) {
