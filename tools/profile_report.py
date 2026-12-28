@@ -645,6 +645,7 @@ def report(args, trace):
     segments = defaultdict(dict)
     queue_stats = QueueStats()
     batches = defaultdict(ReaderBatches)
+    setup_time = Counter()
     input_reads = defaultdict(Counter)
     input_waits = defaultdict(Counter)
     destinations = defaultdict(Counter)
@@ -740,6 +741,8 @@ def report(args, trace):
             transfers.append((start, end, owner[0]))
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
+        if name in ("ffmpeg.open", "ffmpeg.probe") and owner[0] >= 0:
+            setup_time[owner[0]] += end - start
         if name == "io.copy" and owner[1] >= 0:
             input_reads[owner[0]][e["ffmpeg"] or "other"] += e["bytes"]
             s = segments[owner]
@@ -904,6 +907,12 @@ def report(args, trace):
             print("  Reader waits by operation: " + ", ".join(
                 f"{op} {duration / 1e6:.3f} ms" for op, duration in sorted(input_waits[index].items())))
         reads = input_reads[index]
+        if index in setup_time:
+            setup_bytes = reads["ffmpeg.open"] + reads["ffmpeg.probe"]
+            waits = input_waits[index]
+            setup_wait = waits["ffmpeg.open"] + waits["ffmpeg.probe"]
+            print(f"  Input {index} open and probe: {setup_bytes} bytes in {setup_time[index] / 1e6:.3f} ms, "
+                  f"including {setup_wait / 1e6:.3f} ms waiting for segments")
         if reads:
             print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))
         if index in destinations:

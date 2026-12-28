@@ -567,6 +567,7 @@ def check_http_details(trace):
     for detail in ("max TTFB 0.003 ms (1 new connection)", "800 bytes in 0.008 ms (100.000 MB/s)",
                    "TLS setup: median 0.001 ms, max 0.001 ms (1 request)",
                    "Blocked before first block 0.006 ms, after first block 0.002 ms",
+                   "Input 0 open and probe: 0 bytes in 0.004 ms, including 0.004 ms waiting for segments",
                    "Reader waits by operation: ffmpeg.open 0.001 ms, ffmpeg.probe 0.003 ms, ffmpeg.read 0.004 ms"):
         if detail not in text:
             raise AssertionError(text)

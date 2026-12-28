@@ -253,7 +253,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms",
                  "before own fetch %", "after last fetch %", "max write gap ms",
                  "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms",
-                 "written at half %", "midpoint lag ms")
+                 "written at half %", "midpoint lag ms", "video open+probe bytes", "video open+probe ms",
+                 "video open+probe wait ms")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -298,6 +299,8 @@ def startup_times(path, kind, http=False, *, https=False):
     connections = []
     handshakes = []
     video_wait = window_wait = free_slot_time = 0
+    setup_ns = setup_wait = setup_bytes = 0
+    setup_thread, setup_end = None, 0
     peak_pending = -1
     first_request = None
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
@@ -318,8 +321,18 @@ def startup_times(path, kind, http=False, *, https=False):
             if len(event) != len(header):
                 raise AssertionError(f"invalid startup trace row {reader.line_num}")
             name = event[col.operation]
+            # Only one reader owns input zero at a time. Traces are in
+            # preorder by thread. Count nested AVIO work across all epochs.
+            if name in ("ffmpeg.open", "ffmpeg.probe") and event[col.input] == "1":
+                duration = int(event[col.wall_ns])
+                setup_ns += duration
+                setup_thread = event[col.thread]
+                setup_end = int(event[col.start_ns]) + duration
             if name == "wait.segment" and event[col.input] == "1":
-                video_wait += int(event[col.wall_ns])
+                duration = int(event[col.wall_ns])
+                video_wait += duration
+                if event[col.thread] == setup_thread and int(event[col.start_ns]) < setup_end:
+                    setup_wait += duration
             if name == "wait.window":
                 duration = int(event[col.wall_ns])
                 window_wait += duration
@@ -338,6 +351,8 @@ def startup_times(path, kind, http=False, *, https=False):
                     continue
                 if event[col.input] != "1":
                     continue
+                if event[col.thread] == setup_thread and stamp < setup_end:
+                    setup_bytes += int(event[col.bytes])
                 if segment not in first_copies or first_copies[segment] > stamp:
                     first_copies[segment] = stamp
                 if segment != first_media:
@@ -449,6 +464,7 @@ def startup_times(path, kind, http=False, *, https=False):
                delivered or -1, 100 * unread / delivered if delivered else -1,
                tail_ms(tail_spans["wait.packet"]), tail_ms(tail_spans["ffmpeg.trailer"]), tail_ms(tail_spans["download.finish"]))
     metrics += (midpoint[0], midpoint[1] / 1e6) if midpoint else (-1, -1)
+    metrics += (setup_bytes, setup_ns / 1e6, setup_wait / 1e6) if setup_thread else (-1, -1, -1)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -740,6 +756,13 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             gap = metrics[TRACE_METRICS.index("max write gap ms")]
             if gap >= 0 and f"Longest gap between staging writes: {gap:.3f} ms" not in summary:
                 raise AssertionError("maximum write gap differs from profile report")
+            setup_bytes = metrics[TRACE_METRICS.index("video open+probe bytes")]
+            setup_ms = metrics[TRACE_METRICS.index("video open+probe ms")]
+            setup_wait = metrics[TRACE_METRICS.index("video open+probe wait ms")]
+            detail = (f"Input 0 open and probe: {setup_bytes} bytes in {setup_ms:.3f} ms, "
+                      f"including {setup_wait:.3f} ms waiting for segments")
+            if not 0 <= setup_wait <= setup_ms or detail not in summary:
+                raise AssertionError("AVIO bytes or wait time during open and probe differ from profile report")
             delivered = metrics[TRACE_METRICS.index("pre-packet bytes")]
             unread = metrics[TRACE_METRICS.index("unread at packet %")]
             line = next((s for s in summary.splitlines() if s.startswith("Input 0 before first packet:")), "")

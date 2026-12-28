@@ -300,6 +300,12 @@ including any initialization), scheduler window wait time, peak pending media
 and mean free slots during window waits. These waits can overlap. A free-slot
 mean of -1 indicates no window waits or a trace without slot counts. Older
 traces also report -1 for peak pending media.
+The three `video open+probe` columns count bytes copied into FFmpeg, total
+elapsed time, and time blocked on segment data within `ffmpeg.open` and
+`ffmpeg.probe` for input zero. They include initialization, read-ahead and
+repeated opens after a stream change. The wait is part of the elapsed time.
+A missing operation history for the input gives -1. The profile report
+shows this breakdown separately for every input.
 For input zero, `before own fetch %` reports the share of located packet
 bytes submitted before their own fetch ended. The share submitted after the
 last fetch across all inputs appears under `after last fetch %`. Both values
