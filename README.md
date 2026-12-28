@@ -39,6 +39,14 @@ counts the client process only. The server shares `--source-MBps` across connect
 default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
 `--request-ms` adds latency per HTTP response, `--connection-ms` adds a delay on the first
 request of each connection and `--manifest-delay-ms` adds playlist latency.
+For relative playlists, `--response range` serves HTTP 206 with a strong ETag,
+`--response untagged` omits the ETag and `--response whole` returns HTTP 200
+for an open-ended probe starting at byte zero. Explicit bounded ranges still work.
+With two builds, both use the same mode unless `--reference-response` overrides it.
+For generated inputs, `--segment-ms 4000 --stereo-kbps 160` exercises four-second fragments
+and stereo AAC at 160 kbit/s. The default uses two-second segments and mono AAC. The
+30 fps generator accepts durations that correspond to a whole number of video frames.
+Use `--delay-us 4700` to add 4.7 ms per 16 KiB on each connection independently of the shared link.
 The curl test client keeps up to 32 idle handles to reuse connections between bursts. The
 application controls connection pooling in its own transport. The plan's parallelism limits
 active segment fetches independently of this cache.

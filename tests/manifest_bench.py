@@ -19,17 +19,20 @@ import tempfile
 from smoke import compare_remux, probe, run
 
 
-def generate(ffmpeg, folder, seconds, size, avc):
+def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None):
+    duration = f"{segment_ms / 1000:g}"
     source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30",
               "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
-              "-threads:v", "2", "-g", "60", "-bf", "0", "-c:a", "aac"]
+              "-threads:v", "2", "-g", str(segment_ms * 30 // 1000), "-bf", "0", "-c:a", "aac"]
+    if stereo_kbps:
+        source.extend(["-ac:a", "2", "-b:a", f"{stereo_kbps}k"])
     video = (["-c:v", "libx264", "-preset", "ultrafast", "-sc_threshold", "0", "-crf", "24"]
              if avc else ["-c:v", "mpeg4", "-q:v", "5"])
-    run(*source, *video, "-f", "dash", "-seg_duration", "2", "-use_timeline", "1", "-use_template", "1",
+    run(*source, *video, "-f", "dash", "-seg_duration", duration, "-use_timeline", "1", "-use_template", "1",
         "-adaptation_sets", "id=0,streams=v id=1,streams=a", "-hls_playlist", "1",
         "-hls_master_name", "master.m3u8", "stream.mpd", cwd=folder)
     run(*source, *(video if avc else ["-c:v", "mpeg2video", "-q:v", "6"]),
-        "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "playlist.m3u8", cwd=folder)
+        "-f", "hls", "-hls_time", duration, "-hls_list_size", "0", "playlist.m3u8", cwd=folder)
 
 
 def files_for(folder, kind):
@@ -61,7 +64,14 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
         fresh = True
 
         def do_GET(self):
-            body = data.get(self.path)
+            # A path prefix selects the origin behavior for the entire relative
+            # playlist tree. Both runners share the same immutable corpus.
+            path = self.path
+            whole = path.startswith("/whole/")
+            untagged = path.startswith("/untagged/")
+            if whole or untagged:
+                path = path[path.index("/", 1):]
+            body = data.get(path)
             if body is None:
                 self.send_error(404)
                 return
@@ -73,6 +83,8 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             if manifest_delay_ms and self.path.endswith((".m3u8", ".mpd")):
                 time.sleep(manifest_delay_ms / 1000)
             header = self.headers.get("Range")
+            if whole and header == "bytes=0-":
+                header = None
             if header:
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
                 if not match:
@@ -89,7 +101,8 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             else:
                 self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("ETag", '"fixture"')
+            if not untagged:
+                self.send_header("ETag", '"fixture"')
             self.end_headers()
             for offset in range(0, len(body), 16384):
                 if delay_us:
@@ -116,11 +129,13 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             thread.join()
 
 
-def http_run(args, runner, base, out, kind, env, mux_option=None):
+def http_run(args, runner, base, out, kind, env, mux_option=None, response="range"):
     url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
     if mux_option:
         selection += ["--mux-option", mux_option]
+    if response != "range":
+        base += f"/{response}"
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -301,6 +316,18 @@ def check_packet_sources(rows, kind):
         raise AssertionError("payload blocks changed owner or size before release")
 
 
+def check_http_response(rows, kind, response):
+    """Only strong, validated ranges should make media bytes available early."""
+    first = "1" if kind == "hls" else "2"
+    events = [row for row in rows if row["input"] == "1" and row["segment"] == first]
+    codes = [row["http_status"] for row in events if row["operation"] == "transport.fetch"]
+    published = [row["status"] for row in events if row["operation"] == "buffer.publish"]
+    if codes != ["200" if response == "whole" else "206"]:
+        raise AssertionError(f"unexpected HTTP response for {response}: {codes}")
+    if not published or set(published) != {"1" if response == "range" else "0"}:
+        raise AssertionError(f"incorrect segment streaming mode for {response}")
+
+
 def benchmark(args, root, source, kind, base, stock):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
@@ -330,7 +357,8 @@ def benchmark(args, root, source, kind, base, stock):
                 env["FMD_PROFILE_CPU"] = "1"
             option = args.candidate_mux_option if i else None
             if base:
-                timing = http_run(args, runners[i], base, out, kind, env, option)
+                response = args.response if i else args.reference_response
+                timing = http_run(args, runners[i], base, out, kind, env, option, response)
             else:
                 if option:
                     flags.append(f"--mux-option={option}")
@@ -365,12 +393,14 @@ def benchmark(args, root, source, kind, base, stock):
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
             summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", path)
-            if args.avc and args.fixtures is None and kind != "hls" and args.seconds >= 2:
+            if args.avc and args.fixtures is None and kind != "hls" and args.seconds >= 2 and args.segment_ms >= 1000:
                 if "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             if args.fixtures is None:
                 check_packet_sources(rows, kind)
+                if base:
+                    check_http_response(rows, kind, args.response)
             if base:
                 calls = sum(e["operation"] == "http.perform" for e in rows)
                 if calls > args.workers and metrics[-1] >= calls:
@@ -415,12 +445,19 @@ def main():
     parser.add_argument("--reference-ffmpeg", type=Path,
                         help="check generated fMP4 to MKV timestamps against each version's stock CLI")
     parser.add_argument("--samples", type=Path, help="save raw paired measurements in a new CSV file")
-    parser.add_argument("--http", action="store_true", help="compare two curl CLI builds on loopback")
+    parser.add_argument("--http", action="store_true", help="use the curl CLI and a loopback origin")
+    parser.add_argument("--response", choices=["range", "whole", "untagged"],
+                        help="HTTP media response mode for both builds (default: range)")
+    parser.add_argument("--reference-response", choices=["range", "whole", "untagged"],
+                        help="override HTTP media responses for the reference run")
     parser.add_argument("--fixtures", type=Path, help="reuse generated test files")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--runs", type=int, default=5, help="paired runs following one warm-up pair")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--segment-ms", type=int, default=2000,
+                        help="generated segment length in milliseconds, aligned to 30 fps")
+    parser.add_argument("--stereo-kbps", type=int, help="generate stereo AAC at this bitrate in kbit/s")
     parser.add_argument("--size", default="640x360")
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
     parser.add_argument("--prefer-avc", action="store_true", help="use libx264 if the local FFmpeg provides it")
@@ -440,10 +477,18 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
+    if args.segment_ms <= 0 or args.segment_ms * 30 % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
+        parser.error("use a positive segment duration aligned to 30 fps and a positive audio bitrate")
+    if args.fixtures and (args.segment_ms != 2000 or args.stereo_kbps is not None):
+        parser.error("segment duration and audio bitrate apply only when generating fixtures")
     if args.runs < 0 or args.workers < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
         parser.error("invalid run count, worker count or delay")
-    if args.http and (not args.reference or args.progress):
-        parser.error("--http requires a reference CLI and does not support --progress")
+    if args.http and args.progress:
+        parser.error("--http does not support --progress")
+    if not args.http and (args.response or args.reference_response):
+        parser.error("HTTP response modes require --http")
+    args.response = args.response or "range"
+    args.reference_response = args.reference_response or (args.response if args.reference else "whole")
     if args.reference_runtime and not args.reference:
         parser.error("--reference-runtime requires --reference")
     if args.candidate_mux_option is not None and (
@@ -461,7 +506,7 @@ def main():
             source.mkdir()
             if args.prefer_avc:
                 args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
-            generate(args.ffmpeg, source, args.seconds, args.size, args.avc)
+            generate(args.ffmpeg, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps)
         stock = None
         if args.reference_ffmpeg and any(k != "hls" for k in args.kinds):
             stock = stock_remuxes(args, root, source)
@@ -471,15 +516,20 @@ def main():
             if stream:
                 writer = csv.writer(stream)
                 labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
-                writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "connection ms",
-                                 "manifest delay ms", "chunk us", "pair", "build", "mux option", *labels, "output bytes"))
+                writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps",
+                                 "source MB/s", "request ms", "connection ms",
+                                 "manifest delay ms", "chunk us", "pair", "build", "response", "mux option",
+                                 *labels, "output bytes"))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base, stock)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for label, metrics in zip(("reference", "candidate"), values):
-                            writer.writerow((kind, args.container, args.workers, *network, args.delay_us,
-                                             pair, label, args.candidate_mux_option if label == "candidate" else None,
+                            writer.writerow((kind, args.container, args.workers,
+                                             None if args.fixtures else args.segment_ms, args.stereo_kbps,
+                                             *network, args.delay_us,
+                                             pair, label, args.response if label == "candidate" else args.reference_response,
+                                             args.candidate_mux_option if label == "candidate" else None,
                                              *metrics))
 
 
