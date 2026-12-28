@@ -110,26 +110,29 @@ static bool window_full(const struct fmd_session *session, size_t slots)
     if (session->outstanding_media < window) {
         return false;
     }
-    enum { max_extra = 20, video_budget = 16 * 1024 * 1024, audio_budget = 320 * 1024 };
+    enum { max_extra = 20, pair_budget = 16 * 1024 * 1024 };
     size_t extra = session->outstanding_media - window;
     if (slots < 2 || !session->has_timeline || session->plan->input_count < 2 ||
         extra >= slots || extra >= max_extra || extra >= session->buffered_audio) {
         return true;
     }
-    /* With separate audio and video, estimate the cost of each extra position
-     * as a full video fragment. The largest observed size is a forecast only.
-     * Once all video is assigned, no additional video can benefit. */
+    /* Each extra position costs one mean audio fragment. With separate
+     * video still to fetch, also consider a larger allowance that pays
+     * for a video fragment of the largest size observed so far per position. */
+    size_t positions = extra + 1;
+    size_t allowance = extra < slots / 2 && extra < 10 ? FMD_AUDIO_LOOKAHEAD_BYTES : 0;
     if (session->plan->input_count == 2) {
         size_t index = session->inputs[0].video ? 0 : 1;
         const struct fmd_input_data *video = &session->inputs[index];
         if (video->largest_video_fragment != 0 && video->assigned < session->plan->inputs[index].segment_count &&
-            video->largest_video_fragment <= video_budget / (extra + 1)) {
-            return false;
+            video->largest_video_fragment <= pair_budget / positions) {
+            size_t remaining = pair_budget - positions * (size_t)video->largest_video_fragment;
+            if (remaining > allowance) {
+                allowance = remaining;
+            }
         }
     }
-    /* Preserve the small audio allowance for larger or unknown video sizes. */
-    return extra >= slots / 2 || extra >= 10 ||
-        (extra + 1) * session->buffered_audio_bytes > (unsigned _BitInt(128))session->buffered_audio * audio_budget;
+    return positions * session->buffered_audio_bytes > (unsigned _BitInt(128))session->buffered_audio * allowance;
 }
 
 static size_t choose_input(const struct fmd_session *session, size_t slots,

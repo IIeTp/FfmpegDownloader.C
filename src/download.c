@@ -417,7 +417,7 @@ static void share_initialization(struct fmd_input_data *input, const struct fmd_
 static bool small_audio(const struct fmd_input_data *input, const struct fmd_ready_segment *segment)
 {
     return input->av && !input->video && segment->input_format == FMD_INPUT_FMP4 &&
-        segment->body_length <= 2 * block_size;
+        segment->body_length <= FMD_AUDIO_LOOKAHEAD_BYTES;
 }
 
 void fmd_download_worker(void *opaque)

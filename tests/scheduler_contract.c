@@ -614,7 +614,7 @@ static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t vi
                !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
             fmd_poll_wait(&session->changed, &session->mutex);
         }
-        size_t eligible = bytes > 128 * 1024 ? 0 : limit - 1;
+        size_t eligible = bytes > 320 * 1024 ? 0 : limit - 1;
         bool bounded = session->outstanding_media == limit && session->buffered_audio == eligible &&
             session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == videos;
         fmd_unlock(&session->mutex);
@@ -826,10 +826,12 @@ int main(void)
     bool lookahead = bounds_lookahead(4, 6, 1, 0) && bounds_lookahead(20, 30, 32 * 1024, 0) &&
         bounds_lookahead(24, 34, 1, 0) && bounds_lookahead(20, 24, 80 * 1024, 0) &&
         bounds_lookahead(20, 23, 80 * 1024 + 1, 0) && bounds_lookahead(20, 22, 128 * 1024, 0) &&
-        bounds_lookahead(20, 20, 128 * 1024 + 1, 0) && bounds_lookahead(4, 8, 1, 1024) &&
-        bounds_lookahead(24, 44, 1, 1024) && bounds_lookahead(20, 36, 80 * 1024, 1024 * 1024) &&
-        bounds_lookahead(20, 35, 80 * 1024, 1024 * 1024 + 1) &&
-        bounds_lookahead(20, 30, 1, 2 * 1024 * 1024) && bounds_lookahead(20, 20, 128 * 1024 + 1, 1024);
+        bounds_lookahead(20, 22, 128 * 1024 + 1, 0) && bounds_lookahead(20, 21, 320 * 1024, 0) &&
+        bounds_lookahead(20, 20, 320 * 1024 + 1, 0) && bounds_lookahead(4, 8, 1, 1024) &&
+        bounds_lookahead(24, 44, 1, 1024) && bounds_lookahead(20, 36, 80 * 1024, 944 * 1024) &&
+        bounds_lookahead(20, 35, 80 * 1024 + 1, 944 * 1024) && bounds_lookahead(20, 35, 80 * 1024, 944 * 1024 + 1) &&
+        bounds_lookahead(20, 30, 144 * 1024, 1360 * 1024) && bounds_lookahead(20, 30, 1, 2 * 1024 * 1024) &&
+        bounds_lookahead(20, 20, 320 * 1024 + 1, 1024);
     bool reuse = reuses_consumed_video_block(false) && reuses_consumed_video_block(true);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
