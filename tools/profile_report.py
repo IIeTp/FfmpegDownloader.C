@@ -157,6 +157,20 @@ def pipeline_activity(intervals, transfers, last_dispatch):
         print(f"Output I/O: {writing / 1e6:.3f} ms, {overlap / 1e6:.3f} ms concurrent with segment fetches")
 
 
+def tail_activity(start, end, intervals):
+    """Clip caller operations to the time from the final download to publication."""
+    if "mux" not in intervals:
+        return
+
+    def elapsed(key):
+        return sum(max(0, min(b, end) - max(a, start)) for a, b in intervals.get(key, ())) / 1e6
+
+    print(f"  Tail: mux {elapsed('mux'):.3f} ms, download shutdown {elapsed('download.finish'):.3f} ms, "
+          f"close {elapsed('io.close'):.3f} ms")
+    print(f"  Within mux: output I/O {elapsed('io.write'):.3f} ms, packet wait {elapsed('wait.packet'):.3f} ms, "
+          f"trailer {elapsed('ffmpeg.trailer'):.3f} ms including its I/O")
+
+
 def payload_usage(allocations, storage):
     """Measure simultaneous retention, including the owner of the last shared reference."""
     allocations.sort()
@@ -408,7 +422,8 @@ def report(args, trace):
             segments[owner].setdefault("received", start)
         if name == "buffer.publish":
             segments[owner].setdefault("published", end)
-        if name in ("wait.packet", "wait.segment", "wait.window", "io.write"):
+        if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
+                    "mux", "ffmpeg.trailer", "download.finish", "io.close"):
             intervals[name].append((start, end))
         if name == "io.write" and e["bytes"] and "ffmpeg.write" in moments:
             moments.setdefault("first media write", start)
@@ -527,6 +542,7 @@ def report(args, trace):
         if "output.publish" in moments:
             tail = moments["output.publish"] - moments["last download"]
             print(f"After last download to publication start: {tail / 1e6:.3f} ms")
+            tail_activity(moments["last download"], moments["output.publish"], intervals)
     if responses:
         print("Segment HTTP responses:", ", ".join(f"{key} x {n}" for key, n in sorted(responses.items())))
     if failures or retry_waits or resumed:

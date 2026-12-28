@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events, manifest_activity, pipeline_activity, QueueStats, read_ahead, split_waits
+from profile_report import events, manifest_activity, pipeline_activity, QueueStats, read_ahead, split_waits, tail_activity
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels
 
 
@@ -40,6 +40,22 @@ def check_usage():
     args.http = False
     if sample_labels(args) != ("wall ms", "cpu ms"):
         raise AssertionError("memory transport does not collect child usage")
+
+
+def check_tail():
+    # Output writes may straddle the last download or happen inside
+    # the trailer. The trailer is a subset of the mux operation.
+    ms = 1000000
+    spans = {"mux": [(1, 18)], "io.write": [(1, 3), (9, 12), (16, 17)], "wait.packet": [(12, 14)],
+             "ffmpeg.trailer": [(15, 18)], "download.finish": [(18, 19)], "io.close": [(19, 21)]}
+    intervals = {key: [(a * ms, b * ms) for a, b in values] for key, values in spans.items()}
+    out = StringIO()
+    with redirect_stdout(out):
+        tail_activity(10 * ms, 21 * ms, intervals)
+    for metric in ("mux 8.000 ms", "output I/O 3.000 ms", "packet wait 2.000 ms", "trailer 3.000 ms",
+                   "download shutdown 1.000 ms", "close 2.000 ms"):
+        if metric not in out.getvalue():
+            raise AssertionError(out.getvalue())
 
 
 def check_queue():
@@ -198,6 +214,7 @@ def check_http_details(trace):
 def main():
     check_pairs()
     check_usage()
+    check_tail()
     check_queue()
     check_waits()
     check_read_ahead()

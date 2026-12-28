@@ -511,7 +511,8 @@ def benchmark(args, root, source, kind, base, stock):
             for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding",
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
-                        "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
+                        "Segment payload:", "Output I/O:", "After last download", "Within mux: output I/O",
+                        "AVIO bytes by operation:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
                         "Input 0 fetches: mean", "After last dispatch:", "Scheduler peak pending media:",
                         "Storage including spares", "Response modes:", "First payload block", "publish to read"):
