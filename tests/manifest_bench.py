@@ -24,11 +24,11 @@ from profile_report import delivery_midpoint, SegmentWaits, StagingWrites, tail_
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
-             *, codec=None, transport_stream=True, b_frames=None):
+             *, codec=None, transport_stream=True, b_frames=None, fps=30):
     duration = f"{segment_ms / 1000:g}"
-    source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30",
+    source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}",
               "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
-              "-threads:v", "2", "-g", str(segment_ms * 30 // 1000), "-c:a", "aac"]
+              "-threads:v", "2", "-g", str(segment_ms * fps // 1000), "-c:a", "aac"]
     if codec != "av1":
         if b_frames is None:
             b_frames = 3 if codec == "hevc" else 0
@@ -772,8 +772,8 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                 if (args.avc or args.codec) and args.fixtures is None and kind != "hls":
                     rates = run(args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                                 "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", outputs[1]).strip()
-                    if rates != "30/1,30/1":
-                        raise AssertionError(f"generated 30 fps video changed rate to {rates}")
+                    if rates != f"{args.fps}/1,{args.fps}/1":
+                        raise AssertionError(f"generated {args.fps} fps video changed rate to {rates}")
                 # FFmpeg releases can write distinct HEVC configuration records.
                 # Require each to match the corresponding stock muxer exactly.
                 if stock:
@@ -861,7 +861,7 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                         not submission[1].endswith(f"({after:.2f}%)")):
                     raise AssertionError("packet submission timing differs from profile report")
             if ((args.avc or args.codec) and args.fixtures is None and kind != "hls"
-                    and args.seconds >= 2 and args.segment_ms >= 1000):
+                    and min(args.seconds * 1000, args.segment_ms) * args.fps >= 21000):
                 # For larger interleave limits the actual first AAC position
                 # depends on the encoder and the muxer's packet ordering.
                 early_audio = args.hls_interleave is None or 0 < args.hls_interleave < 20
@@ -1017,8 +1017,10 @@ def main():
     parser.add_argument("--reference-workers", type=int,
                         help="compare another parallelism setting, reusing --cli if --reference is omitted")
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--fps", type=int, choices=(15, 24, 25, 30, 48, 50, 60, 120),
+                        help="generated video frame rate (default 30)")
     parser.add_argument("--segment-ms", type=int, default=2000,
-                        help="generated segment length in milliseconds, aligned to 30 fps")
+                        help="generated segment length in milliseconds, aligned to whole frames")
     parser.add_argument("--stereo-kbps", type=int, help="generate stereo AAC at this bitrate in kbit/s")
     parser.add_argument("--b-frames", type=int, help="maximum consecutive B-frames in generated video except AV1")
     parser.add_argument("--hls-interleave", type=int, metavar="N",
@@ -1061,8 +1063,11 @@ def main():
         parser.error("--b-frames requires a nonnegative value and generated video other than AV1")
     if args.runner_timeout <= 0:
         parser.error("--runner-timeout must be a positive number of seconds")
-    if args.segment_ms <= 0 or args.segment_ms * 30 % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
-        parser.error("use a positive segment duration aligned to 30 fps and a positive audio bitrate")
+    if args.fps is not None and args.fixtures:
+        parser.error("--fps applies only when generating fixtures")
+    args.fps = args.fps or 30
+    if args.segment_ms <= 0 or args.segment_ms * args.fps % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
+        parser.error(f"use a positive segment duration aligned to {args.fps} fps and a positive audio bitrate")
     if args.fixtures and (args.segment_ms != 2000 or args.stereo_kbps is not None):
         parser.error("segment duration and audio bitrate apply only when generating fixtures")
     if args.hls_interleave is not None and (args.fixtures or args.hls_interleave < 0 or args.kinds != ["hls-fmp4"]):
@@ -1107,7 +1112,8 @@ def main():
                     print(f"{args.codec} fixtures need FFmpeg with {required} ({variable})", file=sys.stderr)
                     sys.exit(77)
             generate(encoder, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps,
-                     args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds, b_frames=args.b_frames)
+                     args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds, b_frames=args.b_frames,
+                     fps=args.fps)
         stock_ts = stock_mp4 = None
         if args.reference_ffmpeg:
             if "hls" in args.kinds:
@@ -1124,7 +1130,7 @@ def main():
                 writer = csv.writer(stream)
                 labels = sample_labels(args)
                 writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave", "b-frames",
-                                 "source MB/s", "request ms", "connection ms",
+                                 "fps", "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
                                  "transport", *labels, "output bytes"))
             for kind in args.kinds:
@@ -1135,7 +1141,7 @@ def main():
                             writer.writerow((kind, args.container, args.workers if index else args.reference_workers,
                                              int(args.progress), None if args.fixtures else args.segment_ms,
                                              args.stereo_kbps, args.hls_interleave, args.b_frames,
-                                             *network, args.source_chunk_kib, args.delay_us,
+                                             None if args.fixtures else args.fps, *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, run_order(pair).index(index) + 1,
                                              args.response if label == "candidate" else args.reference_response,
                                              args.candidate_mux_option if label == "candidate" else args.reference_mux_option,

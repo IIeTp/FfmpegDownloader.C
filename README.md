@@ -85,7 +85,10 @@ for an open-ended probe starting at byte zero. Explicit bounded ranges still wor
 With two builds, both use the same mode unless `--reference-response` overrides it.
 For generated inputs, `--segment-ms 4000 --stereo-kbps 160` exercises four-second fragments
 and stereo AAC at 160 kbit/s. The default uses two-second segments and mono AAC. The
-30 fps generator accepts durations that correspond to a whole number of video frames.
+generator uses 30 fps by default. Choose a rate with `--fps` and a segment
+duration that corresponds to a whole number of video frames. For example,
+`--fps 48 --segment-ms 2000 --b-frames 3 --avc` generates H.264 with 96 frames
+per full segment.
 Use `--kinds hls-fmp4 --hls-interleave 4 --avc` to generate one fMP4 playlist with
 interleaved H.264 and AAC samples. A value of zero groups each track's samples.
 Use `--hevc` to generate HEVC with B-frames or `--av1` for AV1 in fMP4.
@@ -95,6 +98,9 @@ libsvtav1, respectively. If needed, set `FMD_TEST_HEVC_ENCODER` or
 generation. This leaves the downloader's FFmpeg runtime unchanged.
 For clear fMP4 with a single H.264, HEVC or AV1 video stream, the reader can supply
 a missing common frame rate when 20 indexed DTS intervals match the declared average.
+This applies to 15, 24, 25, 30, 48, 50, 60 and 120 fps, plus 15000, 24000,
+30000, 48000 and 60000 divided by 1001. Shorter indices and inconsistent
+intervals use regular probing.
 For any of those video codecs, a single additional AAC stream is supported when
 its first indexed packet precedes the end of that span. If audio only begins
 later in the fragment, the reader leaves frame rate detection to FFmpeg.

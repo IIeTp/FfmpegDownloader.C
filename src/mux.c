@@ -532,9 +532,10 @@ static bool indexed_frame_rate(AVStream *stream)
         base.num <= 0 || base.den <= 0 || (int64_t)base.num * 2000 > base.den) {
         return false;
     }
-    bool standard = (rate.den == 1 && (rate.num == 24 || rate.num == 25 || rate.num == 30 ||
-                                      rate.num == 50 || rate.num == 60)) ||
-                    (rate.den == 1001 && (rate.num == 24000 || rate.num == 30000 || rate.num == 60000));
+    bool standard = (rate.den == 1 && (rate.num == 15 || rate.num == 24 || rate.num == 25 || rate.num == 30 ||
+                                      rate.num == 48 || rate.num == 50 || rate.num == 60 || rate.num == 120)) ||
+                    (rate.den == 1001 && (rate.num == 15000 || rate.num == 24000 || rate.num == 30000 ||
+                                         rate.num == 48000 || rate.num == 60000));
     if (!standard || avformat_index_get_entries_count(stream) <= probe_intervals) {
         return false;
     }

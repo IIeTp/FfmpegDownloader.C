@@ -333,6 +333,12 @@ if(BUILD_TESTING)
                     --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                     --runs 0 --seconds 6 --size 320x180 --workers 20 --prefer-avc --kinds hls-fmp4 --hls-interleave 4 --profile)
                 list(APPEND media_tests manifest-interleaved)
+                add_test(NAME manifest-index-rate COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                    --runs 0 --seconds 6 --size 320x180 --fps 48 --b-frames 3 --prefer-avc --kinds hls-fmp4 --profile
+                    --workers 20 --reference-workers 1 --reference-ffmpeg "${FFMPEG_EXECUTABLE}"
+                    --reference-runtime "${fmd_test_runtime_dir}")
+                list(APPEND media_tests manifest-index-rate)
                 foreach(codec IN ITEMS hevc av1)
                     set(codec_test "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                         --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
