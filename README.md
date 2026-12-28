@@ -38,6 +38,9 @@ for comparisons.
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
+Run `manifest_bench.py --startup` with profiling builds to compare the time from the first segment
+request to the first video read, first packet submitted to FFmpeg, and start of file publication.
+These times exclude CSV export. Generated fMP4 fixtures place initialization before media.
 
 ```sh
 FMD_PROFILE=run.csv FMD_PROFILE_PACKETS=1 build/ffmpeg-downloader output.mkv --hls "$URL"

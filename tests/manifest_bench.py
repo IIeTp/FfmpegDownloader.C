@@ -102,6 +102,26 @@ def http_run(args, runner, base, out, kind, env):
     return wall * 1000, cpu * 1000
 
 
+def startup_times(path, kind):
+    """Use timestamps inside the runner, excluding post-run trace export."""
+    times = {}
+    first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
+    with path.open(newline="") as stream:
+        for event in csv.DictReader(stream):
+            if event["thread"] == "# complete":
+                break
+            name = event["operation"]
+            if name == "io.copy" and (event["input"] != "1" or event["segment"] != first_media):
+                continue
+            if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
+                stamp = int(event["start_ns"])
+                times[name] = min(stamp, times.get(name, stamp))
+        else:
+            raise AssertionError("incomplete startup trace")
+    return tuple((times[key] - times["download.segment"]) / 1e6
+                 for key in ("io.copy", "ffmpeg.write", "output.publish"))
+
+
 def benchmark(args, root, source, kind, base):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
@@ -119,8 +139,12 @@ def benchmark(args, root, source, kind, base):
                 flags.append(f"--delay-us={args.delay_us}")
             env = os.environ.copy()
             env.pop("FMD_PROFILE", None)
+            trace = root / f"{kind}.csv"
+            if args.startup and cycle:
+                trace.unlink(missing_ok=True)
+                env["FMD_PROFILE"] = str(trace)
             if args.profile and not cycle and i:
-                env["FMD_PROFILE"] = str(root / f"{kind}.csv")
+                env["FMD_PROFILE"] = str(trace)
                 env["FMD_PROFILE_PACKETS"] = "1"
             if base:
                 timing = http_run(args, runners[i], base, out, kind, env)
@@ -128,7 +152,7 @@ def benchmark(args, root, source, kind, base):
                 raw = run(runners[i], out, kind, str(args.workers), args.container, *flags, *files, env=env)
                 timing = tuple(map(float, raw.split()))
             if cycle:
-                samples[i].append(timing)
+                samples[i].append(startup_times(trace, kind) if args.startup else timing)
         if not cycle or cycle == args.runs:
             compare_remux(args.ffprobe, outputs[1], outputs[0])
         if not cycle and args.profile:
@@ -149,7 +173,12 @@ def benchmark(args, root, source, kind, base):
             broken = root / "truncated.csv"
             broken.write_text(text[:-12])
             run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", broken, expect_success=False)
-    if args.runs:
+    if args.startup and args.runs:
+        print(f"{kind:9} ms from first segment request (n={args.runs})")
+        for k, label in enumerate(("first video bytes", "first mux packet", "publication start")):
+            before, after = [median(row[k] for row in sample) for sample in samples]
+            print(f"  {label:18} {before:9.3f} -> {after:9.3f}")
+    elif args.runs:
         wall, cpu = (
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
@@ -169,6 +198,7 @@ def main():
     parser.add_argument("--size", default="640x360")
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
     parser.add_argument("--progress", action="store_true")
+    parser.add_argument("--startup", action="store_true", help="compare startup timings with two profiling builds")
     parser.add_argument("--profile", action="store_true", help="check the first trace for each workload")
     parser.add_argument("--manifest-delay-ms", type=int, default=0, help="HTTP delay for each playlist response")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each 16 KiB chunk")
@@ -177,6 +207,8 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
+    if args.runs < 0 or args.workers < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
+        parser.error("invalid run count, worker count or delay")
     if args.http and (not args.reference or args.progress):
         parser.error("--http requires a reference CLI and does not support --progress")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:

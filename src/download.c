@@ -230,14 +230,20 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
     return false;
 }
 
-enum { block_size = 64 * 1024 };
+enum { block_size = 64 * 1024, first_block_size = 16 * 1024 };
 
 static struct fmd_block *allocate_block(const struct transfer_sink *sink)
 {
     /* Cap allocations even when the response advertises an untrusted size. */
     uint64_t total = sink->body_length != 0 ? sink->body_length : sink->expected_length;
-    size_t capacity = total > sink->received && total - sink->received < block_size ?
-        (size_t)(total - sink->received) : block_size;
+    const struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+    size_t limit = block_size;
+    if (sink->streaming && sink->received < block_size && sink->segment == &input->segments[input->first_media]) {
+        /* Publish at 16, 32 and 64 KiB before returning to regular block boundaries. */
+        limit = sink->received < first_block_size ? first_block_size : (size_t)sink->received;
+    }
+    size_t capacity = total > sink->received && total - sink->received < limit ?
+        (size_t)(total - sink->received) : limit;
     FMD_SCOPE("buffer.alloc");
     struct fmd_block *block = malloc(sizeof(*block) + capacity);
     FMD_VALUES(sizeof(*block) + capacity, block == NULL);
@@ -301,7 +307,7 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         }
         source += chunk;
         length -= chunk;
-        if (sink->streaming && tail->length == block_size) {
+        if (sink->streaming && tail->length == tail->capacity && sink->received < sink->body_length) {
             fmd_lock(&sink->session->mutex);
             const struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
             bool requested = input->demand != SIZE_MAX && &input->segments[input->demand] == sink->segment;
