@@ -336,7 +336,10 @@ static void schedule(void *opaque)
             }
             struct fmd_input_data *input = &session->inputs[index];
             struct fmd_work work = {index, input->assigned++};
-            --session->remaining_to_assign;
+            if (--session->remaining_to_assign == 0) {
+                /* No future work, including when the last ordinal is an initialization alias. */
+                fmd_signal(&session->work_ready);
+            }
             if (input->segments[work.ordinal].initialization_alias) {
                 continue;
             }
@@ -349,7 +352,9 @@ static void schedule(void *opaque)
             FMD_VALUES(0, reason);
             ++session->active_count;
             session->assigned_work[session->work_write++] = work;
-            fmd_signal(&session->changed);
+            if (session->remaining_to_assign != 0) {
+                fmd_notify_one(&session->work_ready);
+            }
             report_work(session, work, reason, true);
         }
         downloaded = session->remaining_to_assign == 0 && session->active_count == 0;
@@ -391,6 +396,9 @@ void fmd_stop_session_locked(struct fmd_session *session)
 {
     atomic_store_explicit(&session->stopped, true, memory_order_release);
     fmd_signal(&session->changed);
+    if (session->work_ready_initialized) {
+        fmd_signal(&session->work_ready);
+    }
     if (session->mux_result_ready != NULL) {
         fmd_notify_one(session->mux_result_ready);
     }
@@ -414,6 +422,10 @@ enum fmd_status fmd_start_downloads(struct fmd_session *session, struct fmd_erro
     if (session->assigned_work == NULL || session->finished_work == NULL) {
         return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate download queues");
     }
+    if (!fmd_condition_init(&session->work_ready)) {
+        return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize download notification");
+    }
+    session->work_ready_initialized = true;
     if (session->plan->watch_runtime != NULL) {
         enum fmd_status status = session->plan->watch_runtime(session->plan->runtime_context, notify_runtime, session);
         if (status != FMD_OK) {
@@ -436,7 +448,7 @@ bool fmd_take_work(struct fmd_session *session, struct fmd_work *work)
     while (session->work_read == session->work_write && !fmd_session_cancelled(session) &&
            session->remaining_to_assign != 0) {
         FMD_SCOPE("wait.work");
-        fmd_wait(&session->changed, &session->mutex);
+        fmd_wait(&session->work_ready, &session->mutex);
     }
     bool ready = !fmd_session_cancelled(session) && session->work_read != session->work_write;
     if (ready) {
@@ -474,6 +486,10 @@ enum fmd_status fmd_finish_downloads(struct fmd_session *session, enum fmd_statu
             *error = session->failure;
         }
         status = session->failure.code;
+    }
+    if (session->work_ready_initialized) {
+        fmd_condition_destroy(&session->work_ready);
+        session->work_ready_initialized = false;
     }
     free(session->workers);
     free(session->assigned_work);

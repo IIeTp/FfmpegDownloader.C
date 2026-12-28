@@ -101,6 +101,8 @@ struct fmd_session {
     struct fmd_input_data *inputs;
     fmd_mutex mutex;
     fmd_condition changed;
+    fmd_condition work_ready;
+    bool work_ready_initialized;
     fmd_condition *mux_result_ready; /* Registered by the muxer under the session mutex. */
     fmd_thread *workers;
     struct fmd_thread_call download_call;

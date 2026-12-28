@@ -283,8 +283,13 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         length -= chunk;
         if (sink->streaming && tail->length == sizeof(tail->data)) {
             fmd_lock(&sink->session->mutex);
+            const struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+            bool requested = input->demand != SIZE_MAX && &input->segments[input->demand] == sink->segment;
+            bool empty = sink->segment->published.head == NULL;
             publish(sink, buffer);
-            fmd_signal(&sink->session->changed);
+            if (requested && empty) {
+                fmd_signal(&sink->session->changed);
+            }
             fmd_unlock(&sink->session->mutex);
         }
     }
