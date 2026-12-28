@@ -28,7 +28,8 @@ struct fmd_event {
  * or transport details when needed, from the back. A detail can be added
  * after nested calls have moved to another page. Export visits pages in
  * allocation order, so the detail always outlives the event that uses it. */
-enum { page_size = 512, details_per_slot = sizeof(struct fmd_event) / sizeof(union event_detail) };
+/* Each worker keeps its last page, even on a short manifest download. */
+enum { page_size = 128, details_per_slot = sizeof(struct fmd_event) / sizeof(union event_detail) };
 struct page {
     struct page *previous;
     size_t thread, first, count, details;

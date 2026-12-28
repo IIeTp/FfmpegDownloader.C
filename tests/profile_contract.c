@@ -1,4 +1,7 @@
 #include "profile.h"
+#include "platform.h"
+
+#include <string.h>
 
 /* Finish recording details after child scopes have consumed enough slots
  * to move to a later page. No network or FFmpeg runtime is needed here. */
@@ -13,10 +16,44 @@ static void nested(int64_t index)
     fmd_profile_http(fmd_scope_, times);
 }
 
-int main(void)
+// fmd_thread_call uses a mutable worker context.
+// cppcheck-suppress constParameterCallback
+static void short_trace(void *opaque)
+{
+    const int *index = opaque;
+    FMD_SCOPE("worker", .input = (size_t)*index + 1);
+    nested(*index);
+}
+
+static int run_workers(void)
+{
+    /* A scheduler, two readers and twenty concurrent transfers. */
+    enum { count = 23 };
+    int indices[count];
+    struct fmd_thread_call calls[count];
+    fmd_thread threads[count];
+    int started = 0;
+    while (started < count) {
+        indices[started] = started;
+        calls[started] = (struct fmd_thread_call){short_trace, &indices[started]};
+        if (!fmd_thread_start(&threads[started], &calls[started])) {
+            break;
+        }
+        ++started;
+    }
+    for (int i = 0; i < started; ++i) {
+        fmd_thread_join(threads[i]);
+    }
+    return started != count;
+}
+
+int main(int argc, char **argv)
 {
     fmd_profile_start();
     FMD_SCOPE("run");
+    if (argc == 2 && strcmp(argv[1], "--workers") == 0) {
+        return run_workers();
+    }
     for (int i = 0; i < 10000; ++i) {
         FMD_SCOPE("outer", .input = 1, .segment = (size_t)i + 1);
         nested(i);

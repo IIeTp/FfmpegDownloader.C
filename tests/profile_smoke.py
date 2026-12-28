@@ -57,6 +57,13 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         full = Path(folder) / "complete.csv"
         short = Path(folder) / "truncated.csv"
+        workers = Path(folder) / "workers.csv"
+        env = dict(os.environ, FMD_PROFILE=str(workers), FMD_PROFILE_LIMIT_MIB="1")
+        subprocess.run([sys.argv[1], "--workers"], env=env, check=True, timeout=30)
+        responses = [row for row in events(workers) if row["operation"] == "http.perform"]
+        if (len({row["thread"] for row in responses}) != 23 or
+                sorted((row["input"], row["lookup_us"]) for row in responses) != [(i + 1, i) for i in range(23)]):
+            raise AssertionError("incorrect per-thread trace ownership")
         for trace, limit in ((full, 16), (short, 1)):
             env = dict(os.environ, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1", FMD_PROFILE_LIMIT_MIB=str(limit))
             subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)
