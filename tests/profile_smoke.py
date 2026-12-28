@@ -13,7 +13,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
-                            ReaderBatches, receive_rates, split_waits, StagingWrites, tail_activity)
+                            ReaderBatches, receive_rates, split_waits, StagingWrites, tail_activity, unread_payloads)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
 
 
@@ -206,6 +206,24 @@ def check_read_ahead():
         raise AssertionError(out.getvalue())
     if "Input 1" in out.getvalue():
         raise AssertionError("current segment counted as read-ahead")
+
+    # Finished workers hold complete payloads until the first copy. Ignore
+    # failed requests, segments without a known read, and early streaming.
+    segments = {owner: dict(start=0, download=a * ms, first_copy=b * ms, success=True, bytes=size)
+                for a, b, size, owner in reversed(sizes)}
+    segments[0, 5] = dict(start=1, download=ms, first_copy=9 * ms, success=False, bytes=999)
+    segments[0, 6] = dict(start=0, download=ms, success=True, bytes=999)
+    segments[0, 7] = dict(start=ms, download=4 * ms, first_copy=3 * ms, success=True, bytes=999)
+    segments[0, 8] = dict(start=ms, download=4 * ms, first_copy=5 * ms, success=True, bytes=999)
+    segments[0, 3].update(start=ms, download=3 * ms)
+    if sorted(unread_payloads(segments)) != sorted(blocks):
+        raise AssertionError("incorrect unread payload intervals")
+    out = StringIO()
+    with redirect_stdout(out):
+        read_ahead(unread_payloads(segments), waits, "later segments downloaded but unread")
+    if out.getvalue() != ("Input 0 waited 6.000 ms with later segments downloaded but unread, "
+                          "peak 250 bytes while waiting for segment 1\n"):
+        raise AssertionError(out.getvalue())
 
 
 def check_manifest():

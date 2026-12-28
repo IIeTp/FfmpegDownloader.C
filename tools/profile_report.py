@@ -295,8 +295,18 @@ def payload_usage(allocations, storage, start, end):
         f"input {i} segment {s} {n} bytes" for (i, s), n in by_segment.most_common(5) if n))
 
 
-def read_ahead(allocations, waits):
-    """Measure later block capacity only while a reader waits for an earlier segment."""
+def unread_payloads(segments):
+    """Whole payloads between successful worker completion and the first AVIO copy."""
+    for owner, row in segments.items():
+        if row.get("success") and "first_copy" in row:
+            end = row["start"] + row["download"]
+            if end < row["first_copy"]:
+                yield end, row["bytes"], owner
+                yield row["first_copy"], -row["bytes"], owner
+
+
+def read_ahead(allocations, waits, label="later blocks reserved"):
+    """Count bytes for later segments only while a reader waits for an earlier segment."""
     edges = defaultdict(list)
     for stamp, change, (index, ordinal) in allocations:
         if index in waits and ordinal >= 0:
@@ -332,7 +342,7 @@ def read_ahead(allocations, waits):
                 ahead = 0
             previous = stamp
         if overlap:
-            print(f"Input {index} waited {overlap / 1e6:.3f} ms with later blocks reserved, "
+            print(f"Input {index} waited {overlap / 1e6:.3f} ms with {label}, "
                   f"peak {peak} bytes while waiting for segment {peak_segment}")
 
 
@@ -738,6 +748,8 @@ def report(args, trace):
     if allocations:
         payload_usage(allocations, storage, moments.get("download.segment", 0), moments.get("last download", 0))
         read_ahead(allocations, reader_waits)
+    if args.by_concurrency:
+        read_ahead(unread_payloads(segments), reader_waits, "later segments downloaded but unread")
     for index, track in sorted(tracks.items()):
         track.describe(index)
     if connections:

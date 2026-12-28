@@ -233,6 +233,11 @@ For each reader, it measures the time spent waiting for a segment while blocks
 were allocated to later segments of the same input. It reports the largest such
 allocation and the segment the reader was waiting for. This counts block capacity
 including headers and unfilled space. Idle spare blocks are excluded.
+With `--by-concurrency` the report also shows waits with later segments
+already downloaded but unread. It counts whole payload bytes from successful
+worker completion to the first AVIO copy on the same input. A segment read
+while downloading or without a recorded first copy contributes nothing.
+Each interval counts once even when several later segments are ready.
 The report also shows time-weighted mean block capacity in use and, when
 available, capacity including idle spares. Both averages cover the interval
 from the first segment worker starting a request to the last download ending.
