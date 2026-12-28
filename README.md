@@ -50,7 +50,9 @@ python3 tools/profile_report.py run.csv --segment 0 1 --trace timeline.json
 The report uses zero-based input, segment ordinal and track indices. CSV indices start at one
 and zero means unknown. A packet can span reads, so segment attribution is limited to known
 byte transfers. Thread times overlap. Self time excludes nested events on the same thread.
-Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Traces are held in memory until exit
+Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Sampling CPU clocks adds per-event overhead.
+The report separates outstanding payload allocations from the overall process high-water mark
+(Linux or macOS), which includes preloaded resources and the trace itself. Traces are held in memory until exit
 (default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). The report rejects incomplete traces.
 
 ## Supply the transport

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 
 /* A page belongs exclusively to its producer until all workers have joined.
  * Only page allocation touches shared counters. Export happens after the run. */
@@ -38,6 +39,57 @@ static size_t limit;
 static uint64_t origin;
 static bool cpu, packets;
 
+struct usage {
+    struct rusage process;
+    uint64_t peak;
+};
+
+static struct usage before, after;
+
+static void snapshot(struct usage *usage)
+{
+    if (getrusage(RUSAGE_SELF, &usage->process) != 0) {
+        atomic_store(&incomplete, true);
+        return;
+    }
+#ifdef __linux__
+    /* ru_maxrss may include the parent process before exec. VmHWM describes
+     * only this address space, including preloaded inputs and trace pages. */
+    FILE *status = fopen("/proc/self/status", "r");
+    if (status != NULL) {
+        char line[256];
+        while (fgets(line, sizeof(line), status)) {
+            if (strncmp(line, "VmHWM:", 6) == 0) {
+                char *end;
+                uintmax_t value = strtoumax(line + 6, &end, 10);
+                if (strcmp(end, " kB\n") == 0 && value <= UINT64_MAX / 1024)
+                    usage->peak = value * 1024;
+                break;
+            }
+        }
+        fclose(status);
+    }
+#elif defined(__APPLE__)
+    usage->peak = (uint64_t)usage->process.ru_maxrss;
+#endif
+}
+
+static int64_t micros(struct timeval time)
+{
+    return (int64_t)time.tv_sec * 1000000 + time.tv_usec;
+}
+
+static void export_usage(FILE *file)
+{
+    const struct rusage *a = &before.process, *b = &after.process;
+    fprintf(file, ",%" PRId64 ",%" PRId64 ",%ld,%ld,%ld,%ld,%ld,%ld,%" PRIu64 ",%" PRIu64 ",%zu,%zu",
+            micros(b->ru_utime) - micros(a->ru_utime), micros(b->ru_stime) - micros(a->ru_stime),
+            b->ru_minflt - a->ru_minflt, b->ru_majflt - a->ru_majflt,
+            b->ru_nvcsw - a->ru_nvcsw, b->ru_nivcsw - a->ru_nivcsw,
+            b->ru_inblock - a->ru_inblock, b->ru_oublock - a->ru_oublock,
+            before.peak, after.peak, atomic_load(&reserved) * sizeof(struct page), limit * sizeof(struct page));
+}
+
 static uint64_t now(clockid_t id)
 {
     struct timespec time;
@@ -61,7 +113,9 @@ static void export_profile(void)
     }
     if (file != NULL)
         fputs("thread,id,parent,operation,function,start_ns,wall_ns,cpu_ns,input,segment,track,bytes,status,"
-              "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us\n", file);
+              "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us,"
+              "user_us,system_us,minor_faults,major_faults,voluntary_switches,involuntary_switches,"
+              "input_blocks,output_blocks,peak_rss_start_bytes,peak_rss_end_bytes,trace_bytes,trace_limit_bytes\n", file);
     for (struct page *p = first, *next; p != NULL; p = next) {
         next = p->previous;
         for (size_t i = 0; file != NULL && i < p->count; ++i) {
@@ -81,6 +135,10 @@ static void export_profile(void)
                     fprintf(file, ",%" PRId64, e->http[j]);
             else
                 fputs(",,,,,", file);
+            if (p->thread == 1 && p->first + i == 1)
+                export_usage(file);
+            else
+                fputs(",,,,,,,,,,,,", file);
             fputc('\n', file);
         }
         free(p);
@@ -115,6 +173,7 @@ void fmd_profile_start(void)
     cpu = enabled("FMD_PROFILE_CPU");
     packets = enabled("FMD_PROFILE_PACKETS");
     path = output;
+    snapshot(&before);
     origin = now(CLOCK_MONOTONIC);
 }
 
@@ -124,6 +183,7 @@ static struct page *new_page(void)
         return NULL;
     struct page *p = atomic_fetch_add(&reserved, 1) < limit ? calloc(1, sizeof(*p)) : NULL;
     if (p == NULL) {
+        atomic_fetch_sub(&reserved, 1);
         atomic_store(&incomplete, true);
         return NULL;
     }
@@ -160,9 +220,9 @@ struct fmd_scope fmd_profile_enter(const char *name, const char *function, struc
     struct fmd_scope scope = {e, current};
     current = e;
     current_id = page->first + page->count++;
+    e->start = now(CLOCK_MONOTONIC);
     if (cpu || !e->parent)
         e->cpu = now(CLOCK_THREAD_CPUTIME_ID);
-    e->start = now(CLOCK_MONOTONIC);
     return scope;
 }
 
@@ -171,9 +231,11 @@ void fmd_profile_leave(struct fmd_scope *scope)
     struct fmd_event *e = scope->event;
     if (e == NULL)
         return;
-    e->wall = now(CLOCK_MONOTONIC) - e->start;
     if (cpu || !e->parent)
         e->cpu = now(CLOCK_THREAD_CPUTIME_ID) - e->cpu;
+    e->wall = now(CLOCK_MONOTONIC) - e->start;
+    if (!e->parent && page->thread == 1)
+        snapshot(&after);
     current = scope->parent;
     current_id = e->parent;
 }

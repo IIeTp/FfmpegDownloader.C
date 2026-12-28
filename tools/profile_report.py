@@ -65,7 +65,10 @@ def transport_activity(intervals):
 
 
 def report(args, trace):
-    totals = defaultdict(lambda: [0, 0, 0, 0])
+    totals = defaultdict(lambda: [0, 0, 0, 0, 0])
+    has_cpu = False
+    usage = None
+    selected = []
     roots = defaultdict(int)
     tracks = defaultdict(lambda: [0, 0])
     moments = {}
@@ -82,6 +85,10 @@ def report(args, trace):
         start, end = e["start_ns"], e["end"]
         if not e["parent"]:
             roots[role] += e["cpu_ns"]
+            if e.get("trace_bytes"):
+                usage = e
+        elif e["cpu_ns"]:
+            has_cpu = True
         if name in ("run", "download.segment", "ffmpeg.write", "output.publish"):
             moments[name] = min(moments.get(name, start), start)
         if name == "download.segment":
@@ -116,11 +123,12 @@ def report(args, trace):
         row[1] += e["wall_ns"]
         row[2] += e["wall_ns"]
         row[3] += e["bytes"]
+        row[4] += e["cpu_ns"]
         if e["caller"]:
             totals[role, e["caller"]][2] -= e["wall_ns"]
+            totals[role, e["caller"]][4] -= e["cpu_ns"]
         if args.segment and owner == tuple(args.segment):
-            print(f"{start / 1e6:10.3f} ms  {e['thread']:3}  {name:24} {e['wall_ns'] / 1e3:10.2f} us"
-                  f"  bytes={e['bytes']} status={e['status']}")
+            selected.append(e)
         if trace:
             trace.write(separator)
             separator = ",\n"
@@ -128,12 +136,24 @@ def report(args, trace):
                            name=name, cat=role, args={k: v for k, v in e.items() if v != ""}), trace)
     if trace:
         trace.write("]\n")
-    print("From trace start (ms):", ", ".join(f"{key} {t / 1e6:.3f}" for key, t in sorted(moments.items(),
-                                                                                           key=lambda x: x[1])))
+    for e in sorted(selected, key=lambda event: event["start_ns"]):
+        print(f"{e['start_ns'] / 1e6:10.3f} ms  {e['thread']:3}  {e['operation']:24} {e['wall_ns'] / 1e3:10.2f} us"
+              f"  bytes={e['bytes']} status={e['status']}")
+    milestones = sorted(moments.items(), key=lambda item: item[1])
+    print("From trace start (ms):", ", ".join(f"{key} {t / 1e6:.3f}" for key, t in milestones))
+    if usage:
+        print(f"Process: user {usage['user_us'] / 1e3:.3f} ms, system {usage['system_us'] / 1e3:.3f} ms, "
+              f"switches {usage['voluntary_switches']} voluntary / {usage['involuntary_switches']} involuntary, "
+              f"faults {usage['minor_faults']} minor / {usage['major_faults']} major")
+        if usage["peak_rss_end_bytes"]:
+            print(f"Peak RSS including trace: {usage['peak_rss_start_bytes']} -> {usage['peak_rss_end_bytes']} bytes")
+        print(f"Trace allocation: {usage['trace_bytes']} of {usage['trace_limit_bytes']} bytes")
     print("Thread CPU (ms):", ", ".join(f"{k} {v / 1e6:.3f}" for k, v in roots.items()))
-    print("Role         Operation                   Count    Total ms     Self ms        Bytes")
-    for (role, key), (count, wall, own, size) in sorted(totals.items(), key=lambda item: -item[1][2]):
-        print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}")
+    extra = "  Self CPU ms" if has_cpu else ""
+    print(f"Role         Operation                   Count    Total ms     Self ms        Bytes{extra}")
+    for (role, key), (count, wall, own, size, cpu) in sorted(totals.items(), key=lambda item: -item[1][2]):
+        extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
+        print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     if transfers:
         transport_activity(transfers)
     if allocations:

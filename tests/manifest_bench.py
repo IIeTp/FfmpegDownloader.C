@@ -156,6 +156,7 @@ def benchmark(args, root, source, kind, base):
             if args.profile and not cycle and i:
                 env["FMD_PROFILE"] = str(trace)
                 env["FMD_PROFILE_PACKETS"] = "1"
+                env["FMD_PROFILE_CPU"] = "1"
             if base:
                 timing = http_run(args, runners[i], base, out, kind, env)
             else:
@@ -189,7 +190,8 @@ def benchmark(args, root, source, kind, base):
                 payload = sum(int(e["bytes"]) for e in rows if e["operation"] == "download.segment")
                 if not blocks or not payload <= sum(blocks) <= payload + 64 * len(blocks):
                     raise AssertionError("known lengths should only need the payload plus block headers")
-            for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding"):
+            for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding",
+                        "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"
