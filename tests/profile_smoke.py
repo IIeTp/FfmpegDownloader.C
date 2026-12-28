@@ -13,7 +13,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import events, manifest_activity, pipeline_activity, QueueStats, read_ahead, split_waits, tail_activity
-from manifest_bench import http_usage, paired_timing, run_order, sample_labels
+from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
 
 
 def check_pairs():
@@ -40,6 +40,38 @@ def check_usage():
     args.http = False
     if sample_labels(args) != ("wall ms", "cpu ms"):
         raise AssertionError("memory transport does not collect child usage")
+
+
+def check_startup(path):
+    # A legacy header with reordered columns, without HTTP or queue fields.
+    sample = """thread,operation,segment,input,wall_ns,start_ns,status,bytes
+1,manifest.hls,0,0,1000000,0,0,0
+2,download.segment,1,1,2000000,1000000,0,3000
+2,transport.fetch,1,1,2000000,1000000,0,3000
+2,buffer.alloc,1,1,0,1100000,0,4096
+1,wait.window,0,0,500000,1200000,0,0
+1,io.copy,1,1,1000,2000000,0,1000
+1,ffmpeg.write,1,1,1000,2100000,0,1000
+1,io.write,0,0,2000000,2500000,0,1000
+1,buffer.free,1,1,0,4600000,0,4096
+1,output.publish,0,0,10000,5000000,0,0
+"""
+    footer = "# complete\n"
+    path.write_text(sample + footer)
+    labels = sample_labels(SimpleNamespace(http=True, startup=True))
+    result = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    expected = {"planning ms": 1, "first video read ms": 1, "download MB/s": 1.5, "tail output I/O ms": 1.5,
+                "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1}
+    for key, value in expected.items():
+        if result[key] != value:
+            raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
+    for invalid in (sample, sample + footer * 2, sample + "2,wait.segment\n" + footer):
+        path.write_text(invalid)
+        try:
+            startup_times(path, "hls")
+        except AssertionError:
+            continue
+        raise AssertionError("invalid startup trace accepted")
 
 
 def check_tail():
@@ -221,6 +253,7 @@ def main():
     check_manifest()
     check_concurrency()
     with tempfile.TemporaryDirectory() as folder:
+        check_startup(Path(folder) / "startup.csv")
         full = Path(folder) / "complete.csv"
         short = Path(folder) / "truncated.csv"
         workers = Path(folder) / "workers.csv"

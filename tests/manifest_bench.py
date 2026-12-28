@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from statistics import median
 import tempfile
+from types import SimpleNamespace
 
 from smoke import compare_remux, probe, run
 
@@ -199,57 +200,69 @@ def startup_times(path, kind, http=False):
     first_request = None
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
-        for event in csv.DictReader(stream):
-            if event["thread"] == "# complete":
+        reader = csv.reader(stream)
+        header = next(reader, [])
+        columns = {name: index for index, name in enumerate(header)}
+        if "thread" not in columns or len(columns) != len(header):
+            raise AssertionError("invalid startup trace header")
+        # Resolve indices once instead of building a full dictionary for
+        # every packet, buffer and I/O operation. Old traces lack queue data.
+        col = SimpleNamespace(**columns)
+        for event in reader:
+            if event == ["# complete"]:
+                if next(reader, None) is not None:
+                    raise AssertionError("unexpected data after startup trace")
                 break
-            name = event["operation"]
-            if name == "wait.segment" and event["input"] == "1":
-                video_wait += int(event["wall_ns"])
+            if len(event) != len(header):
+                raise AssertionError(f"invalid startup trace row {reader.line_num}")
+            name = event[col.operation]
+            if name == "wait.segment" and event[col.input] == "1":
+                video_wait += int(event[col.wall_ns])
             if name == "wait.window":
-                duration = int(event["wall_ns"])
+                duration = int(event[col.wall_ns])
                 window_wait += duration
-                if event.get("worker_limit"):
-                    free_slot_time += duration * (int(event["worker_limit"]) - int(event["occupied_slots"]))
-            if event.get("pending_media"):
-                peak_pending = max(peak_pending, int(event["pending_media"]))
-            if name == "io.copy" and (event["input"] != "1" or event["segment"] != first_media):
+                if "worker_limit" in columns and event[col.worker_limit]:
+                    free_slot_time += duration * (int(event[col.worker_limit]) - int(event[col.occupied_slots]))
+            if "pending_media" in columns and event[col.pending_media]:
+                peak_pending = max(peak_pending, int(event[col.pending_media]))
+            if name == "io.copy" and (event[col.input] != "1" or event[col.segment] != first_media):
                 continue
             if name in ("manifest.dash", "manifest.hls"):
-                times["manifest"] = int(event["start_ns"])
-                times["planning"] = int(event["wall_ns"])
+                times["manifest"] = int(event[col.start_ns])
+                times["planning"] = int(event[col.wall_ns])
             # The mux thread flushes the header before submitting packets. A
             # short Matroska file may write its only cluster during the trailer.
             if name == "io.write":
-                start = int(event["start_ns"])
-                media = int(event["bytes"]) if "ffmpeg.write" in times else 0
+                start = int(event[col.start_ns])
+                media = int(event[col.bytes]) if "ffmpeg.write" in times else 0
                 if media:
                     times.setdefault("media", start)
-                writes.append((start, start + int(event["wall_ns"]), media))
+                writes.append((start, start + int(event[col.wall_ns]), media))
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
-                stamp = int(event["start_ns"])
+                stamp = int(event[col.start_ns])
                 times[name] = min(stamp, times.get(name, stamp))
                 if name == "download.segment":
-                    payload += int(event["bytes"])
-                    last = max(last, stamp + int(event["wall_ns"]))
-            elif name == "http.perform" and event.get("new_connections", "") != "":
-                connections.append(int(event["new_connections"]))
-                if event["input"] == "1" and event["segment"] == first_media:
-                    start = int(event["start_ns"])
+                    payload += int(event[col.bytes])
+                    last = max(last, stamp + int(event[col.wall_ns]))
+            elif name == "http.perform" and "new_connections" in columns and event[col.new_connections]:
+                connections.append(int(event[col.new_connections]))
+                if event[col.input] == "1" and event[col.segment] == first_media:
+                    start = int(event[col.start_ns])
                     if first_request is None or start < first_request[0]:
-                        first_request = start, connections[-1], int(event["first_byte_us"] or -1)
-            elif name == "transport.fetch" and int(event["segment"]):
-                start = int(event["start_ns"])
-                duration = int(event["wall_ns"])
+                        first_request = start, connections[-1], int(event[col.first_byte_us] or -1)
+            elif name == "transport.fetch" and int(event[col.segment]):
+                start = int(event[col.start_ns])
+                duration = int(event[col.wall_ns])
                 busy += duration
                 requests.extend(((start, 1), (start + duration, -1)))
-            elif name == "buffer.alloc" and not int(event["status"]):
-                allocations.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
+            elif name == "buffer.alloc" and not int(event[col.status]):
+                allocations.append((int(event[col.start_ns]) + int(event[col.wall_ns]), int(event[col.bytes])))
             elif name == "buffer.free":
-                allocations.append((int(event["start_ns"]), -int(event["bytes"])))
-            elif name == "buffer.reserve" and not int(event["status"]):
-                storage.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
+                allocations.append((int(event[col.start_ns]), -int(event[col.bytes])))
+            elif name == "buffer.reserve" and not int(event[col.status]):
+                storage.append((int(event[col.start_ns]) + int(event[col.wall_ns]), int(event[col.bytes])))
             elif name == "buffer.discard":
-                storage.append((int(event["start_ns"]), -int(event["bytes"])))
+                storage.append((int(event[col.start_ns]), -int(event[col.bytes])))
         else:
             raise AssertionError("incomplete startup trace")
     active = peak = 0
