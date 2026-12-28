@@ -77,7 +77,8 @@ def check_startup(path):
     result = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     expected = {"planning ms": 1, "first video read ms": 1, "download MB/s": 1.5, "tail output I/O ms": 1.5,
                 "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1,
-                "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1}
+                "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1,
+                "pre-packet bytes": -1, "unread at packet %": -1}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
@@ -109,6 +110,23 @@ def check_startup(path):
     missing = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     if missing["before own fetch %"] != -1 or missing["after last fetch %"] != -1:
         raise AssertionError("missing packet locations must not be reported as zero overlap")
+    # Rows are grouped by thread. A copy simultaneous with the first
+    # submission cannot have supplied that packet. Ignore other inputs.
+    early = """2,download.receive,2,1,1,1600000,0,500
+2,download.receive,1,1,1,1100000,0,750
+2,download.receive,3,1,1,2100000,0,2000
+2,download.receive,2,2,1,1200000,0,1000
+3,io.copy,2,1,1,2100000,0,200
+3,io.copy,1,1,1,2200000,0,500
+4,download.receive,2,1,1,2050000,0,250
+"""
+    path.write_text(sample + early + footer)
+    received = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if received["pre-packet bytes"] != 1500 or received["unread at packet %"] != 50:
+        raise AssertionError("incorrect delivery before first packet")
+    path.write_text(sample.replace("2,buffer.alloc", early + "2,buffer.alloc") + footer)
+    if dict(zip(labels, startup_times(path, "hls", True), strict=True)) != received:
+        raise AssertionError("startup delivery depends on thread order")
     for invalid in (sample, sample + footer * 2, sample + "2,wait.segment\n" + footer):
         path.write_text(invalid)
         try:

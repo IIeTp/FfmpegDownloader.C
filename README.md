@@ -240,6 +240,10 @@ bytes submitted before their own fetch ended. The share submitted after the
 last fetch across all inputs appears under `after last fetch %`. Both values
 are -1 when no packet bytes could be matched to a fetch. A single input can
 carry both video and audio.
+For the same input, `pre-packet bytes` sums segment receive callbacks that
+started before the first packet submission. `unread at packet %` gives the
+share received for segments whose first AVIO copy had yet to start. Both
+values are -1 when no early payload was recorded.
 For each reader, it measures the time spent waiting for a segment while blocks
 were allocated to later segments of the same input. It reports the largest such
 allocation and the segment the reader was waiting for. This counts block capacity

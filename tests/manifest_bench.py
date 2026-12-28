@@ -193,7 +193,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
                  "peak storage MiB", "block reuses", "written by download %", "video wait ms",
                  "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms",
-                 "before own fetch %", "after last fetch %", "max write gap ms")
+                 "before own fetch %", "after last fetch %", "max write gap ms",
+                 "pre-packet bytes", "unread at packet %")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -219,6 +220,8 @@ def startup_times(path, kind, http=False):
     writes = []
     packets = []
     fetch_ends = {}
+    receipts = []
+    first_copies = {}
     connections = []
     video_wait = window_wait = free_slot_time = 0
     peak_pending = -1
@@ -250,8 +253,19 @@ def startup_times(path, kind, http=False):
                     free_slot_time += duration * (int(event[col.worker_limit]) - int(event[col.occupied_slots]))
             if "pending_media" in columns and event[col.pending_media]:
                 peak_pending = max(peak_pending, int(event[col.pending_media]))
-            if name == "io.copy" and (event[col.input] != "1" or event[col.segment] != first_media):
-                continue
+            if name in ("io.copy", "download.receive"):
+                segment = event[col.segment]
+                if event[col.input] != "1" or segment == "0":
+                    continue
+                stamp = int(event[col.start_ns])
+                if name == "download.receive":
+                    if "ffmpeg.write" not in times or stamp < times["ffmpeg.write"]:
+                        receipts.append((stamp, segment, int(event[col.bytes])))
+                    continue
+                if segment not in first_copies or first_copies[segment] > stamp:
+                    first_copies[segment] = stamp
+                if segment != first_media:
+                    continue
             if name in ("manifest.dash", "manifest.hls"):
                 times["manifest"] = int(event[col.start_ns])
                 times["planning"] = int(event[col.wall_ns])
@@ -318,6 +332,13 @@ def startup_times(path, kind, http=False):
     longest_gap = max(((b[0] - a[1]) / 1e6 for a, b in zip(media_writes, media_writes[1:])), default=-1)
     # Mux and transport events are grouped by thread, not by timestamp.
     last_fetch = max(requests)[0]
+    first_packet = times["ffmpeg.write"]
+    delivered = unread = 0
+    for stamp, segment, size in receipts:
+        if stamp < first_packet:
+            delivered += size
+            if first_copies.get(segment, first_packet) >= first_packet:
+                unread += size
     located = before = after = 0
     for segment, stamp, size in packets:
         if segment in fetch_ends:
@@ -334,7 +355,8 @@ def startup_times(path, kind, http=False):
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
                reserved / 1048576, reuses, 100 * early / written, video_wait / 1e6, window_wait / 1e6,
                free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io / 1e6,
-               100 * before / located if located else -1, 100 * after / located if located else -1, longest_gap)
+               100 * before / located if located else -1, 100 * after / located if located else -1, longest_gap,
+               delivered or -1, 100 * unread / delivered if delivered else -1)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -570,6 +592,11 @@ def benchmark(args, root, source, kind, base, stock):
             gap = metrics[TRACE_METRICS.index("max write gap ms")]
             if gap >= 0 and f"Longest gap between staging writes: {gap:.3f} ms" not in summary:
                 raise AssertionError("maximum write gap differs from profile report")
+            delivered = metrics[TRACE_METRICS.index("pre-packet bytes")]
+            unread = metrics[TRACE_METRICS.index("unread at packet %")]
+            line = next((s for s in summary.splitlines() if s.startswith("Input 0 before first packet:")), "")
+            if delivered <= 0 or f": {delivered} bytes received," not in line or f"({unread:.2f}%)" not in line:
+                raise AssertionError("delivery before first packet differs from profile report")
             before = metrics[TRACE_METRICS.index("before own fetch %")]
             after = metrics[TRACE_METRICS.index("after last fetch %")]
             if before >= 0:
