@@ -284,6 +284,77 @@ def delivery_midpoint(receipts, writes):
     return 100 * early / written, halfway(writes, written) - cutoff
 
 
+class BodyGaps:
+    """Longest gap between nonempty receive callbacks within one fetch, per input."""
+
+    def __init__(self):
+        self.fetches = {}
+        self.peak = None
+        self.spans = defaultdict(lambda: array("Q"))
+
+    def begin(self, thread, ordinal, end):
+        # A retry starts a new response, even on the same thread and segment.
+        self.fetches[thread] = ordinal, end, None, 0
+
+    def receive(self, thread, ordinal, start, end, size):
+        if not size or thread not in self.fetches:
+            return
+        owner, limit, previous, received = self.fetches[thread]
+        if owner != ordinal or end > limit:
+            return
+        if previous is not None:
+            duration = start - previous
+            if duration > 0:
+                self.spans[ordinal].extend((previous, start, received))
+            if self.peak is None or duration > self.peak[0]:
+                self.peak = duration, ordinal, previous, start, received
+        self.fetches[thread] = ordinal, limit, end, received + size
+
+    def startup_overlap(self, startup):
+        """Overlap of the longest gap with the session waiting to start the mux."""
+        if self.peak is None or not startup:
+            return -1
+        _, _, start, end, _ = self.peak
+        return sum(max(0, min(b, end) - max(a, start)) for a, b in startup) / 1e6
+
+    def impact(self, waits):
+        """Count only gaps overlapping waits for the segment being received."""
+        by_segment = defaultdict(list)
+        for start, end, ordinal in waits:
+            if end > start and ordinal in self.spans:
+                by_segment[ordinal].append((start, end))
+        total = count = 0
+        worst = None
+        for ordinal, intervals in by_segment.items():
+            # One reader per input. The first wait that can overlap a gap
+            # is the first with an end time strictly past the gap start.
+            intervals.sort()
+            ends = [end for _, end in intervals]
+            gaps = iter(self.spans[ordinal])
+            for start, end, prefix in zip(gaps, gaps, gaps, strict=True):
+                pos = bisect_right(ends, start)
+                overlap = 0
+                while pos < len(intervals) and intervals[pos][0] < end:
+                    a, b = intervals[pos]
+                    overlap += min(b, end) - max(a, start)
+                    pos += 1
+                if overlap > 0:
+                    count += 1
+                    total += overlap
+                    if worst is None or overlap > worst[0]:
+                        worst = overlap, ordinal, end - start, prefix
+        return count, total, worst
+
+    def metrics(self, waits, first_write):
+        if self.peak is None:
+            return -1, -1, -1, -1
+        duration, ordinal, start, end, size = self.peak
+        # The sole reader of this input can be waiting on a different segment.
+        blocked = sum(max(0, min(b, end) - max(a, start)) for a, b, n in waits if n == ordinal)
+        early = -1 if first_write is None else int(first_write < end)
+        return duration / 1e6, blocked / 1e6, size, early
+
+
 def wait_delivery(receipts, waits):
     """Split bytes received on a blocked input by the ordinal its reader needs."""
     timelines = {}
@@ -820,6 +891,7 @@ def report(args, trace):
     queue_stats = QueueStats()
     batches = defaultdict(ReaderBatches)
     io_position = {}
+    gaps = defaultdict(BodyGaps)
     setup_time = Counter()
     input_reads = defaultdict(Counter)
     copies = defaultdict(list)
@@ -891,13 +963,14 @@ def report(args, trace):
         if name == "download.receive" and e["bytes"]:
             segments[owner].setdefault("received", start)
             if args.by_concurrency and owner[1] >= 0:
+                gaps[owner[0]].receive(e["thread"], owner[1], start, end, e["bytes"])
                 receipts[owner].append((start, e["bytes"]))
                 byte_timing[owner].receive(start, e["bytes"])
         if name == "buffer.publish":
             segments[owner].setdefault("published", end)
             if args.by_concurrency and owner[1] >= 0:
                 byte_timing[owner].publish(end, e["bytes"])
-        if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
+        if name in ("wait.packet", "wait.segment", "wait.window", "wait.first_media", "io.write",
                     "mux", "ffmpeg.trailer", "download.finish", "io.close"):
             direct = name == "wait.segment" and role != "reader" and e["ffmpeg"] == "ffmpeg.read"
             intervals["wait.direct" if direct else name].append((start, end))
@@ -931,6 +1004,8 @@ def report(args, trace):
                 responses[e["http_status"]] += 1
             if e.get("accepted_offset"):
                 resumed += 1
+            if args.by_concurrency:
+                gaps[owner[0]].begin(e["thread"], owner[1], end)
             transfers.append((start, end, owner[0]))
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
@@ -1046,6 +1121,9 @@ def report(args, trace):
                   f"{stats.busy_ns / 1e6:.3f} ms total, {stats.longest_ns / 1e6:.3f} ms max")
     receive_rates(transfers, receipts)
     startup_delivery(receipts, segments, moments.get("ffmpeg.write"))
+    startup = intervals.get("wait.first_media", ())
+    if startup:
+        print(f"Waiting to start mux for first media: {sum(b - a for a, b in startup) / 1e6:.3f} ms")
     if args.by_concurrency:
         midpoint = delivery_midpoint(chain.from_iterable(receipts.values()), media_writes)
         if midpoint is not None:
@@ -1165,6 +1243,22 @@ def report(args, trace):
             print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
                   f"median last submission minus fetch end {median(last):.3f} ms")
         if args.by_concurrency:
+            gap = gaps[index]
+            if gap.peak is not None:
+                duration, blocked, size, early = gap.metrics(reader_waits[index], moments.get("first media write"))
+                print(f"  Input {index} longest body gap: {duration:.3f} ms, reader waiting {blocked:.3f} ms, "
+                      f"after {size} bytes of this attempt for segment {gap.peak[1]}")
+                overlap = gap.startup_overlap(startup)
+                if overlap >= 0:
+                    print(f"  Input {index} gap during first media wait: {overlap:.3f} ms")
+                if early >= 0:
+                    print(f"  First media write before input {index} gap ended: {'yes' if early else 'no'}")
+            count, total, worst = gap.impact(reader_waits[index])
+            if worst is not None:
+                blocked, ordinal, span, prefix = worst
+                print(f"  Input {index} reader waited {total / 1e6:.3f} ms across {count} body gaps, "
+                      f"max {blocked / 1e6:.3f} ms of {span / 1e6:.3f} ms on segment {ordinal} "
+                      f"after {prefix} bytes of this attempt")
             ByteTiming.describe(index, rows)
             size, share, count = tail_reads(copies[index], moments["last download"])
             if size >= 0:

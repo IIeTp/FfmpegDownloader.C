@@ -393,6 +393,28 @@ reported as timed out. `repeats after timeout` counts those followed by
 another wait for the same data. The reader can also resume with data after
 a timeout. For `wait.segment`, CSV status 2 records a timeout, 1 any other
 return and 0 an older trace with no distinction. Unknown counts appear as -1.
+With `--by-concurrency` the report shows the longest interval between the end
+of one nonempty receive callback and the start of the next within a single
+fetch on each input. A retry starts a new interval sequence. The gap can
+include server, transport and scheduling delays. For input zero, `--startup`
+records its length in `video body gap ms`, the overlap with reader waits for
+that segment in `video gap wait ms` and bytes received on that attempt before
+the gap in `video pre-gap bytes`. `first write before gap end` is 1 if the
+first media write started before delivery resumed, including writes before
+the gap began, and 0 otherwise. All four values are -1 without two nonempty
+callbacks in a single fetch.
+The longest gap can occur while FFmpeg is still reading earlier segments.
+`video blocking gaps` counts intervals that overlap a wait for the same
+segment. `video blocked in gaps ms` adds those overlaps and
+`video worst gap wait ms` takes the largest overlap for any one gap, summing
+multiple waits within that gap first. These three values are zero when no
+overlap is observed. The report identifies the segment and byte count for
+the gap with the longest reader wait.
+Before any reader runs, the session can be waiting for the first usable media
+on any input. `waiting for first media ms` measures this session-wide wait.
+`video gap during startup ms` is its overlap with the longest gap on input zero.
+An overlap indicates concurrent events. Another input can be the one that
+allows the mux to start. Missing wait or gap information gives -1.
 The three `video open+probe` columns count bytes copied into FFmpeg, total
 elapsed time, and time blocked on segment data within `ffmpeg.open` and
 `ffmpeg.probe` for input zero. They include initialization, read-ahead and

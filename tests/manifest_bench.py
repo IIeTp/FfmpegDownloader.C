@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (ByteTiming, delivery_midpoint, SegmentWaits, StagingWrites, tail_reads, tls_handshake_us,
+from profile_report import (BodyGaps, ByteTiming, delivery_midpoint, SegmentWaits, StagingWrites, tail_reads, tls_handshake_us,
                             write_delays)
 
 
@@ -299,7 +299,10 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "video tail read bytes", "video tail read %", "video tail segments",
                  "staging write calls", "mean write KiB", "staging write ms",
                  "median write ms", "p95 write ms", "max write ms", "slow write share %",
-                 "video matched bytes", "video receive to publish ms", "video publish to AVIO ms")
+                 "video matched bytes", "video receive to publish ms", "video publish to AVIO ms",
+                 "video body gap ms", "video gap wait ms", "video pre-gap bytes", "first write before gap end",
+                 "video blocking gaps", "video blocked in gaps ms", "video worst gap wait ms",
+                 "waiting for first media ms", "video gap during startup ms")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -344,6 +347,8 @@ def startup_times(path, kind, http=False, *, https=False):
     first_copies = {}
     copies = []
     video_sizes = {}
+    gaps = BodyGaps()
+    video_waits = []
     byte_timing = defaultdict(ByteTiming)
     connections = []
     handshakes = []
@@ -397,6 +402,8 @@ def startup_times(path, kind, http=False, *, https=False):
                 if event[col.input] == "1":
                     duration = int(event[col.wall_ns])
                     video_wait += duration
+                    stamp = int(event[col.start_ns])
+                    video_waits.append((stamp, stamp + duration, event[col.segment]))
                     if event[col.thread] == setup_thread and int(event[col.start_ns]) < setup_end:
                         setup_wait += duration
             if name == "wait.window":
@@ -418,6 +425,7 @@ def startup_times(path, kind, http=False, *, https=False):
                 if name == "download.receive":
                     video_segment = segment if event[col.input] == "1" else None
                     if video_segment is not None:
+                        gaps.receive(event[col.thread], segment, stamp, stamp + int(event[col.wall_ns]), size)
                         byte_timing[segment].receive(stamp, size)
                     receipts.append((stamp, video_segment, size))
                     continue
@@ -442,7 +450,7 @@ def startup_times(path, kind, http=False, *, https=False):
                 if media:
                     times.setdefault("media", start)
                 writes.append((start, start + int(event[col.wall_ns]), media))
-            elif name in ("wait.packet", "ffmpeg.trailer", "download.finish"):
+            elif name in ("wait.packet", "ffmpeg.trailer", "download.finish", "wait.first_media"):
                 start = int(event[col.start_ns])
                 tail_spans[name].append((start, start + int(event[col.wall_ns])))
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
@@ -475,6 +483,7 @@ def startup_times(path, kind, http=False, *, https=False):
                 requests.extend(((start, 1), (start + duration, -1)))
                 if event[col.input] == "1":
                     segment = event[col.segment]
+                    gaps.begin(event[col.thread], segment, start + duration)
                     fetch_ends[segment] = max(fetch_ends.get(segment, 0), start + duration)
             elif name == "buffer.alloc" and not int(event[col.status]):
                 allocations.append((int(event[col.start_ns]) + int(event[col.wall_ns]), int(event[col.bytes])))
@@ -555,6 +564,11 @@ def startup_times(path, kind, http=False, *, https=False):
     samples = ((byte_timing.get(segment), size) for segment, size in video_sizes.items())
     _, matched, to_publish, to_copy, _ = ByteTiming.totals(samples)
     metrics += (matched, to_publish, to_copy)
+    metrics += gaps.metrics(video_waits, times["media"])
+    count, total, worst = gaps.impact(video_waits)
+    metrics += (count, total / 1e6, worst[0] / 1e6 if worst else 0)
+    startup = tail_spans["wait.first_media"]
+    metrics += (sum(b - a for a, b in startup) / 1e6 if startup else -1, gaps.startup_overlap(startup))
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -908,6 +922,23 @@ def benchmark(args, root, source, kind, base, stock, activity=None, pause=None):
             line = f"Write duration: median {middle:.3f} ms, p95 {p95:.3f} ms, max {maximum:.3f} ms"
             if line not in summary or (share >= 0 and f"Slowest 5% of writes: {share:.2f}%" not in summary):
                 raise AssertionError("write latencies differ from profile report")
+            pos = TRACE_METRICS.index("video body gap ms")
+            duration, blocked, size, early = metrics[pos:pos + 4]
+            if duration >= 0:
+                line = (f"Input 0 longest body gap: {duration:.3f} ms, reader waiting {blocked:.3f} ms, "
+                        f"after {size} bytes of this attempt")
+                gap_line = f"First media write before input 0 gap ended: {'yes' if early else 'no'}"
+                if not 0 <= blocked <= duration or line not in summary or gap_line not in summary:
+                    raise AssertionError("body gap differs from profile report")
+            count, total, worst = metrics[pos + 4:pos + 7]
+            line = f"Input 0 reader waited {total:.3f} ms across {count} body gaps, max {worst:.3f} ms"
+            if count and line not in summary:
+                raise AssertionError("blocking body gaps differ from profile report")
+            startup, overlap = metrics[pos + 7:pos + 9]
+            if f"Waiting to start mux for first media: {startup:.3f} ms" not in summary:
+                raise AssertionError("session startup wait differs from profile report")
+            if overlap >= 0 and f"Input 0 gap during first media wait: {overlap:.3f} ms" not in summary:
+                raise AssertionError("body gap during mux startup differs from profile report")
             tail_io = metrics[TRACE_METRICS.index("tail output I/O ms")]
             packet_wait = metrics[TRACE_METRICS.index("tail packet wait ms")]
             trailer = metrics[TRACE_METRICS.index("tail trailer ms")]

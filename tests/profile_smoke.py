@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (ByteTiming, delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay,
+from profile_report import (BodyGaps, ByteTiming, delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay,
                             PacketTail, pipeline_activity, QueueStats, read_ahead, ReaderBatches, receive_rates,
                             split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery, write_delays)
@@ -587,6 +587,38 @@ def check_midpoint():
         raise AssertionError("missing input or output should have no midpoint")
 
 
+def check_body_gaps():
+    gaps = BodyGaps()
+    gaps.receive(2, 1, 0, 5, 25)
+    gaps.begin(2, 1, 1000000000)
+    gaps.receive(2, 1, 5, 10, 10)
+    gaps.receive(2, 1, 12, 14, 8)
+    gaps.begin(2, 1, 2000000000)
+    gaps.receive(2, 1, 1100000000, 1100000005, 20)
+    if gaps.metrics([], None) != (0.000002, 0, 10, -1):
+        raise AssertionError("retry or initial wait included in body gap")
+    gaps.begin(3, 0, 50000000)
+    gaps.receive(3, 0, 0, 1000000, 15)
+    gaps.receive(3, 0, 2000000, 3000000, 10)
+    gaps.receive(3, 0, 4000000, 6000000, 0)
+    gaps.receive(3, 0, 13000000, 14000000, 25)
+    waits = [(0, 5000000, 0), (6000000, 10000000, 1), (10000000, 17000000, 0)]
+    if gaps.metrics(waits, 12999999) != (10, 5, 25, 1) or gaps.metrics([], 13000000) != (10, 0, 25, 0):
+        raise AssertionError("body gap must exclude callback time and waits for other ordinals")
+    if gaps.startup_overlap([(0, 7000000)]) != 4 or gaps.startup_overlap([]) != -1:
+        raise AssertionError("session wait before mux startup is separate from reader waits")
+    if gaps.impact(reversed(waits)) != (2, 6000000, (5000000, 0, 10000000, 25)):
+        raise AssertionError("a single gap can overlap more than one reader wait")
+    adjacent = [(0, 1000000, 0), (2000000, 3000000, 0), (13000000, 15000000, 0)]
+    if gaps.impact(adjacent) != (0, 0, None):
+        raise AssertionError("touching boundaries are disjoint")
+    # The longest gap is on segment zero, but only segment one blocks.
+    if gaps.impact([(5, 15, 1)]) != (1, 2, (2, 1, 2, 10)):
+        raise AssertionError("a shorter gap can cause a longer wait")
+    if BodyGaps().metrics([], 0) != (-1, -1, -1, -1):
+        raise AssertionError("body gap needs two callbacks")
+
+
 def check_wait_delivery():
     # One reader per input. The first wait ends exactly when the next
     # starts. Ignore interleaved audio, empty waits and bytes outside waits.
@@ -884,6 +916,7 @@ def main():
     check_byte_timing()
     check_midpoint()
     check_wait_delivery()
+    check_body_gaps()
     check_startup_delivery()
     check_concurrency()
     check_mux_stalls()
