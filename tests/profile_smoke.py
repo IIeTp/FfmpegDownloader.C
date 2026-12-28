@@ -138,10 +138,27 @@ def check_startup(path):
                 "segment timeouts": -1, "repeats after timeout": -1,
                 "video tail read bytes": 0, "video tail read %": 0, "video tail segments": 0,
                 "staging write calls": 1, "mean write KiB": 1000 / 1024, "staging write ms": 2,
+                "video matched bytes": 0, "video receive to publish ms": -1, "video publish to AVIO ms": -1,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
+    # The first third reaches the receiver at 1.1 ms, the rest at 1.4.
+    # All bytes are published at 1.7 ms and copied at 2 or 2.6 ms.
+    blocks = """2,download.receive,1,1,1,1100000,0,1000
+2,download.receive,1,1,1,1400000,0,2000
+2,buffer.publish,1,1,100000,1600000,0,3000
+1,io.copy,1,1,1000,2600000,0,2000
+2,download.receive,1,2,1,1500000,0,100
+"""
+    path.write_text(sample + blocks + footer)
+    delays = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if (delays["video matched bytes"] != 3000 or delays["video receive to publish ms"] != 0.4 or
+            delays["video publish to AVIO ms"] != 0.7):
+        raise AssertionError("incorrect byte-weighted delays")
+    path.write_text(sample + blocks + "2,download.receive,1,1,1,1100000,0,100\n" + footer)
+    if dict(zip(labels, startup_times(path, "hls", True), strict=True))["video matched bytes"]:
+        raise AssertionError("included a discarded prefix in mean byte delay")
     # Keep only time between the last segment completion at 3 ms and publication at 5 ms.
     # A trailer can contain writes. Their time is included in both metrics.
     tail = """1,wait.packet,0,0,100000,2200000,0,0

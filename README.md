@@ -324,7 +324,10 @@ stage the report weights timestamps by the number of bytes, so callback,
 block and copy boundaries can differ. The report shows coverage and only
 includes successful segments whose received, published and copied totals
 all equal the final size. A retry that discards data or a partial read
-excludes that segment.
+excludes that segment. The benchmark's `--startup` summary reports these
+two byte-weighted means for input zero as `video receive to publish ms`
+and `video publish to AVIO ms`. This includes audio on a combined input.
+If `video matched bytes` is zero, both delays are -1.
 For each of the five segments with the most reader wait time, the report
 also splits bytes received on that input during its waits. It distinguishes
 the requested segment from later and earlier ordinals. Each callback counts

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import delivery_midpoint, SegmentWaits, StagingWrites, tail_reads, tls_handshake_us
+from profile_report import ByteTiming, delivery_midpoint, SegmentWaits, StagingWrites, tail_reads, tls_handshake_us
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
@@ -276,7 +276,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "video open+probe wait ms", "to first write packets", "to first write bytes",
                  "to first write wait ms", "segment waits", "repeat waits", "segment timeouts", "repeats after timeout",
                  "video tail read bytes", "video tail read %", "video tail segments",
-                 "staging write calls", "mean write KiB", "staging write ms")
+                 "staging write calls", "mean write KiB", "staging write ms",
+                 "video matched bytes", "video receive to publish ms", "video publish to AVIO ms")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -320,6 +321,8 @@ def startup_times(path, kind, http=False, *, https=False):
     receipts = []
     first_copies = {}
     copies = []
+    video_sizes = {}
+    byte_timing = defaultdict(ByteTiming)
     connections = []
     handshakes = []
     video_wait = window_wait = free_slot_time = 0
@@ -381,18 +384,24 @@ def startup_times(path, kind, http=False, *, https=False):
                     free_slot_time += duration * (int(event[col.worker_limit]) - int(event[col.occupied_slots]))
             if "pending_media" in columns and event[col.pending_media]:
                 peak_pending = max(peak_pending, int(event[col.pending_media]))
+            if name == "buffer.publish" and event[col.input] == "1":
+                end = int(event[col.start_ns]) + int(event[col.wall_ns])
+                byte_timing[event[col.segment]].publish(end, int(event[col.bytes]))
             if name in ("io.copy", "download.receive"):
                 segment = event[col.segment]
                 if segment == "0":
                     continue
                 stamp = int(event[col.start_ns])
+                size = int(event[col.bytes])
                 if name == "download.receive":
                     video_segment = segment if event[col.input] == "1" else None
-                    receipts.append((stamp, video_segment, int(event[col.bytes])))
+                    if video_segment is not None:
+                        byte_timing[segment].receive(stamp, size)
+                    receipts.append((stamp, video_segment, size))
                     continue
                 if event[col.input] != "1":
                     continue
-                size = int(event[col.bytes])
+                byte_timing[segment].copy(stamp, size)
                 copies.append((stamp, segment, size))
                 if event[col.thread] == setup_thread and stamp < setup_end:
                     setup_bytes += size
@@ -418,7 +427,10 @@ def startup_times(path, kind, http=False, *, https=False):
                 stamp = int(event[col.start_ns])
                 times[name] = min(stamp, times.get(name, stamp))
                 if name == "download.segment":
-                    payload += int(event[col.bytes])
+                    size = int(event[col.bytes])
+                    payload += size
+                    if event[col.input] == "1" and int(event[col.status]) == 0:
+                        video_sizes[event[col.segment]] = size
                     last = max(last, stamp + int(event[col.wall_ns]))
                 elif name == "ffmpeg.write" and event[col.input] == "1":
                     if int(event[col.segment]) and int(event[col.status]) >= 0:
@@ -516,6 +528,9 @@ def startup_times(path, kind, http=False, *, https=False):
     metrics += tail_reads(copies, last)
     calls = len(media_writes)
     metrics += (calls, written / (calls * 1024), sum(end - start for start, end in media_writes) / 1e6)
+    samples = ((byte_timing.get(segment), size) for segment, size in video_sizes.items())
+    _, matched, to_publish, to_copy, _ = ByteTiming.totals(samples)
+    metrics += (matched, to_publish, to_copy)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -890,6 +905,13 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             if (f"By first media write: {n} packets submitted, {size} bytes, "
                     f"mux thread waiting for input {wait:.3f} ms") not in summary:
                 raise AssertionError("first media write counters differ from profile report")
+            matched = metrics[TRACE_METRICS.index("video matched bytes")]
+            publish = metrics[TRACE_METRICS.index("video receive to publish ms")]
+            copy = metrics[TRACE_METRICS.index("video publish to AVIO ms")]
+            delay = next((s for s in summary.splitlines() if "Input 0 mean byte delay" in s), "")
+            if (not matched or f"({matched} bytes," not in delay or
+                    f"receive to publish {publish:.3f} ms, publish to AVIO {copy:.3f} ms" not in delay):
+                raise AssertionError("mean byte delay differs from profile report")
             setup_bytes = metrics[TRACE_METRICS.index("video open+probe bytes")]
             setup_ms = metrics[TRACE_METRICS.index("video open+probe ms")]
             setup_wait = metrics[TRACE_METRICS.index("video open+probe wait ms")]

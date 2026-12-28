@@ -238,24 +238,30 @@ class ByteTiming:
         self.to_copy += start * size
 
     @staticmethod
-    def describe(index, rows):
+    def totals(samples):
         count = size = first = second = 0
-        for segment in rows:
-            timing = segment.get("timing")
+        for timing, expected in samples:
             # A discarded retry prefix or a partial read breaks the byte match.
-            if (timing is None or not segment["success"] or
-                    not (timing.received == timing.published == timing.copied == segment["bytes"] > 0) or
+            if (timing is None or
+                    not (timing.received == timing.published == timing.copied == expected > 0) or
                     timing.to_publish < 0 or timing.to_copy < 0):
                 continue
             count += 1
             size += timing.copied
             first += timing.to_publish
             second += timing.to_copy
+        if not size:
+            return 0, 0, -1, -1, -1
+        scale = size * 1000000
+        return count, size, first / scale, second / scale, (first + second) / scale
+
+    @staticmethod
+    def describe(index, rows):
+        samples = ((r.get("timing"), r["bytes"]) for r in rows if r["success"])
+        count, size, first, second, total = ByteTiming.totals(samples)
         if size:
-            scale = size * 1000000
             print(f"  Input {index} mean byte delay ({size} bytes, {count}/{len(rows)} downloads): "
-                  f"receive to publish {first / scale:.3f} ms, publish to AVIO {second / scale:.3f} ms, "
-                  f"total {(first + second) / scale:.3f} ms")
+                  f"receive to publish {first:.3f} ms, publish to AVIO {second:.3f} ms, total {total:.3f} ms")
 
 
 def delivery_midpoint(receipts, writes):
