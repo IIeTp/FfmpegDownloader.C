@@ -64,6 +64,7 @@ def files_for(folder, kind):
 
 
 SOURCE_METRICS = ("source bytes", "source chunks", "source busy ms", "source gap ms")
+SOURCE_EDGES = ("before source ms", "after source ms")
 
 
 class SourceActivity:
@@ -72,6 +73,7 @@ class SourceActivity:
     def __init__(self):
         self.lock = Lock()
         self.size = self.chunks = self.busy = self.gaps = self.end = 0
+        self.process_ns = None
 
     def record(self, start, end, size):
         # Called inside the same critical section that reserves the chunk.
@@ -87,6 +89,14 @@ class SourceActivity:
             if not self.chunks:
                 raise AssertionError("no response body reservations on the simulated link")
             sample = self.size, self.chunks, self.busy / 1e6, self.gaps / 1e6
+            if self.process_ns is not None:
+                # Reservations and intervening gaps partition the span exactly.
+                started, finished = self.process_ns
+                first = self.end - self.busy - self.gaps
+                if not started <= first <= self.end <= finished:
+                    raise AssertionError("source reservation outside the client run")
+                sample += ((first - started) / 1e6, (finished - self.end) / 1e6)
+                self.process_ns = None
             self.size = self.chunks = self.busy = self.gaps = self.end = 0
             return sample
 
@@ -229,7 +239,8 @@ def http_progress(summary, seconds):
     return size, size / (seconds * 1e6)
 
 
-def http_run(args, runner, base, out, kind, env, mux_option=None, response="range", workers=None, timeout=60):
+def http_run(args, runner, base, out, kind, env, mux_option=None, response="range", workers=None, timeout=60,
+             *, activity=None):
     url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
     if mux_option:
@@ -241,12 +252,15 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
         base += f"/{response}"
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    start = time.perf_counter()
+    start = time.monotonic_ns()
     summary = run(runner, out, "--dash" if kind == "dash" else "--hls", f"{base}/{url}", *selection,
                   "--parallel", str(args.workers if workers is None else workers), "--container", args.container,
                   env=env, timeout=timeout)
-    wall = time.perf_counter() - start
+    end = time.monotonic_ns()
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if activity is not None:
+        activity.process_ns = start, end
+    wall = (end - start) / 1e9
     payload = http_progress(summary, wall) if progress else ()
     return (wall * 1000, *http_usage(before, after), *payload)
 
@@ -507,7 +521,11 @@ def sample_labels(args):
         labels = TIMING_METRICS + (USAGE_METRICS if args.http else ())
         if args.http and getattr(args, "progress", False):
             labels += PROGRESS_METRICS
-    return labels + (SOURCE_METRICS if getattr(args, "source_mbps", 0) else ())
+    if getattr(args, "source_mbps", 0):
+        labels += SOURCE_METRICS
+        if not args.startup:
+            labels += SOURCE_EDGES
+    return labels
 
 
 def run_order(pair):
@@ -715,7 +733,7 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             if base:
                 response = args.response if i else args.reference_response
                 timing = http_run(args, runners[i], base, out, kind, env, option, response, workers,
-                                  timeout=args.runner_timeout)
+                                  timeout=args.runner_timeout, activity=None if args.startup else activity)
             else:
                 if option:
                     flags.append(f"--mux-option={option}")

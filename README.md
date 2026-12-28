@@ -109,6 +109,12 @@ shared link, including any gaps for requests, connections and server scheduling.
 It excludes time before the first reservation, time after the last and pauses
 between runs. These are server-side timings. Socket delivery and file publication
 can finish later.
+For whole-process measurements, `before source ms` runs from CLI launch to
+the first body reservation, usually for the manifest. `after source ms`
+runs from the end of the last reservation until process exit. This includes
+any remaining network delivery, mux work and shutdown. Together with the
+busy and gap times these account for the entire wall time. Both extra columns
+are omitted with `--startup` because that mode excludes trace export.
 The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
 With a single input starting directly with media, such as a transport stream playlist,
 the scheduler can dispatch the first segment while it starts the remaining workers.

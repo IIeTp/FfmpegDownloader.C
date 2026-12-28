@@ -16,7 +16,7 @@ from profile_report import (delivery_midpoint, events, manifest_activity, mean_c
                             QueueStats, read_ahead, ReaderBatches, receive_rates, split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery)
 from manifest_bench import (check_source_activity, http_progress, http_usage, paired_timing, run_order, sample_labels,
-                            SourceActivity, SOURCE_METRICS, startup_times, video_connections)
+                            SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
 
 
 def check_pairs():
@@ -79,10 +79,26 @@ def check_reservations():
     row = dict(zip(SOURCE_METRICS, activity.take(), strict=True))
     if row != {"source bytes": 24000, "source chunks": 3, "source busy ms": 2.4, "source gap ms": 2.0}:
         raise AssertionError(row)
+    # The server clock is the same monotonic clock that bounds the client run.
+    activity.record(6000000, 6200000, 2000)
+    activity.record(6300000, 6800000, 5000)
+    activity.process_ns = (5000000, 7100000)
+    sample = activity.take()
+    if sample != (7000, 2, 0.7, 0.1, 1, 0.3) or abs(sum(sample[2:]) - 2.1) > 1e-9:
+        raise AssertionError("incorrect time around the source reservations")
     # Exclude the pause between processes from the next measurement.
     activity.record(10000000, 11000000, 10000)
     if activity.take() != (10000, 1, 1.0, 0.0):
         raise AssertionError("source reservations leaked into the next run")
+    for outside in ((2, 4), (0, 2)):
+        activity = SourceActivity()
+        activity.record(1, 3, 1)
+        activity.process_ns = outside
+        try:
+            activity.take()
+        except AssertionError:
+            continue
+        raise AssertionError("accepted a reservation outside the client lifetime")
     rows = [dict(operation="manifest.fetch", bytes="10"), dict(operation="download.segment", bytes="1025")]
     # Round up each reservation separately at 3 MB/s, including the final one-byte chunk.
     check_source_activity(rows, (1035, 3, (3334 + 341334 + 334) / 1e6, 0), 1, 3)
@@ -90,7 +106,7 @@ def check_reservations():
         args = SimpleNamespace(http=True, startup=startup, source_mbps=0)
         original = sample_labels(args)
         args.source_mbps = 10
-        if sample_labels(args) != original + SOURCE_METRICS:
+        if sample_labels(args) != original + SOURCE_METRICS + (() if startup else SOURCE_EDGES):
             raise AssertionError("missing source statistics")
 
 
