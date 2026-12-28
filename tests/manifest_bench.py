@@ -6,7 +6,7 @@ from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import resource
-from threading import Thread
+from threading import Lock, Thread
 import time
 import os
 import sys
@@ -36,9 +36,22 @@ def files_for(folder, kind):
 
 
 @contextmanager
-def serve(source, delay_us, manifest_delay_ms):
+def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
+    line = Lock()
+    available_ns = 0
+
+    def pace(length):
+        # Reserve one slot on a single shared link. Sleep outside the lock so other
+        # connections can queue the next chunk even if this thread wakes up late.
+        nonlocal available_ns
+        with line:
+            available_ns = max(available_ns, time.monotonic_ns()) + (length * 1000 + source_mbps - 1) // source_mbps
+            due = available_ns
+        delay = due - time.monotonic_ns()
+        if delay > 0:
+            time.sleep(delay / 1e9)
 
     class Origin(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -49,6 +62,8 @@ def serve(source, delay_us, manifest_delay_ms):
             if body is None:
                 self.send_error(404)
                 return
+            if request_ms:
+                time.sleep(request_ms / 1000)
             if manifest_delay_ms and self.path.endswith((".m3u8", ".mpd")):
                 time.sleep(manifest_delay_ms / 1000)
             header = self.headers.get("Range")
@@ -73,7 +88,10 @@ def serve(source, delay_us, manifest_delay_ms):
             for offset in range(0, len(body), 16384):
                 if delay_us:
                     time.sleep(delay_us / 1e6)
-                self.wfile.write(body[offset:offset + 16384])
+                chunk = body[offset:offset + 16384]
+                if source_mbps:
+                    pace(len(chunk))
+                self.wfile.write(chunk)
 
         def log_message(self, *args):
             pass
@@ -106,9 +124,16 @@ def http_run(args, runner, base, out, kind, env):
     return wall * 1000, cpu * 1000
 
 
+TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
+                 "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB")
+
+
 def startup_times(path, kind):
     """Use timestamps inside the runner, excluding post-run trace export."""
     times = {}
+    payload = last = busy = 0
+    requests = []
+    allocations = []
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
         for event in csv.DictReader(stream):
@@ -120,10 +145,36 @@ def startup_times(path, kind):
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
                 stamp = int(event["start_ns"])
                 times[name] = min(stamp, times.get(name, stamp))
+                if name == "download.segment":
+                    payload += int(event["bytes"])
+                    last = max(last, stamp + int(event["wall_ns"]))
+            elif name == "transport.fetch" and int(event["segment"]):
+                start = int(event["start_ns"])
+                duration = int(event["wall_ns"])
+                busy += duration
+                requests.extend(((start, 1), (start + duration, -1)))
+            elif name == "buffer.alloc" and not int(event["status"]):
+                allocations.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
+            elif name == "buffer.free":
+                allocations.append((int(event["start_ns"]), -int(event["bytes"])))
         else:
             raise AssertionError("incomplete startup trace")
-    return tuple((times[key] - times["download.segment"]) / 1e6
-                 for key in ("io.copy", "ffmpeg.write", "output.publish"))
+    active = peak = live = high = 0
+    for _, delta in sorted(requests):
+        active += delta
+        peak = max(active, peak)
+    for _, delta in sorted(allocations):
+        live += delta
+        high = max(live, high)
+    if live or not payload or not peak:
+        raise AssertionError(f"invalid segment trace: {live} bytes outstanding, {payload} downloaded, peak {peak}")
+    origin = times["download.segment"]
+    transfer_ns = last - origin
+    publication_ns = times["output.publish"] - origin
+    return ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
+            publication_ns / 1e6, (publication_ns - transfer_ns) / 1e6,
+            payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
+            busy / transfer_ns, peak, high / 1048576)
 
 
 def video_info(ffprobe, path):
@@ -148,6 +199,8 @@ def benchmark(args, root, source, kind, base):
             if args.delay_us:
                 flags.append(f"--delay-us={args.delay_us}")
             env = os.environ.copy()
+            if not i and args.reference_runtime:
+                env["FMD_TEST_FFMPEG_DIR"] = str(args.reference_runtime.resolve())
             env.pop("FMD_PROFILE", None)
             trace = root / f"{kind}.csv"
             if args.startup and cycle:
@@ -177,6 +230,9 @@ def benchmark(args, root, source, kind, base):
                     raise AssertionError(f"video metadata changed: {previous!r} -> {current!r}")
         if not cycle and args.profile:
             path = root / f"{kind}.csv"
+            metrics = startup_times(path, kind)
+            if metrics[TRACE_METRICS.index("peak active fetches")] > args.workers:
+                raise AssertionError("segment concurrency exceeded the selected number of workers")
             text = path.read_text()
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
@@ -199,21 +255,24 @@ def benchmark(args, root, source, kind, base):
             broken.write_text(text[:-12])
             run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", broken, expect_success=False)
     if args.startup and args.runs:
-        print(f"{kind:9} ms from first segment request (n={args.runs})")
-        for k, label in enumerate(("first video bytes", "first mux packet", "publication start")):
+        print(f"{kind:9} from first segment request (n={args.runs})")
+        for k, label in enumerate(TRACE_METRICS):
             before, after = [median(row[k] for row in sample) for sample in samples]
-            print(f"  {label:18} {before:9.3f} -> {after:9.3f}")
+            print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
     elif args.runs:
         wall, cpu = (
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
+    return samples
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--reference", type=Path, help="another manifest-memory build, default: full response mode")
+    parser.add_argument("--reference-runtime", type=Path, help="FFmpeg shared library directory for --reference")
+    parser.add_argument("--samples", type=Path, help="save raw paired measurements in a new CSV file")
     parser.add_argument("--http", action="store_true", help="compare two curl CLI builds on loopback")
     parser.add_argument("--fixtures", type=Path, help="reuse generated test files")
     parser.add_argument("--work-dir", type=Path)
@@ -227,6 +286,9 @@ def main():
     parser.add_argument("--startup", action="store_true", help="compare startup timings with two profiling builds")
     parser.add_argument("--profile", action="store_true", help="check the first trace for each workload")
     parser.add_argument("--manifest-delay-ms", type=int, default=0, help="HTTP delay for each playlist response")
+    parser.add_argument("--source-MBps", dest="source_mbps", type=int, default=0,
+                        help="shared HTTP source speed in decimal MB/s across all requests (0 = unlimited)")
+    parser.add_argument("--request-ms", type=int, default=0, help="HTTP latency before each response")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each 16 KiB chunk")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
     parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"], default=["hls", "hls-fmp4", "dash"])
@@ -237,6 +299,10 @@ def main():
         parser.error("invalid run count, worker count or delay")
     if args.http and (not args.reference or args.progress):
         parser.error("--http requires a reference CLI and does not support --progress")
+    if args.reference_runtime and not args.reference:
+        parser.error("--reference-runtime requires --reference")
+    if args.source_mbps < 0 or args.request_ms < 0 or ((args.source_mbps or args.request_ms) and not args.http):
+        parser.error("--source-MBps and --request-ms require --http and nonnegative values")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         root = Path(directory)
         if args.fixtures is None:
@@ -244,9 +310,20 @@ def main():
                 args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
             generate(args.ffmpeg, root, args.seconds, args.size, args.avc)
         source = args.fixtures or root
-        with (serve(source, args.delay_us, args.manifest_delay_ms) if args.http else nullcontext()) as base:
+        server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms)
+        with (server if args.http else nullcontext()) as base, \
+                (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
+            if stream:
+                writer = csv.writer(stream)
+                labels = TRACE_METRICS if args.startup else ("wall ms", "cpu ms")
+                writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "pair", "build", *labels))
             for kind in args.kinds:
-                benchmark(args, root, source, kind, base)
+                samples = benchmark(args, root, source, kind, base)
+                if stream:
+                    for pair, values in enumerate(zip(*samples), 1):
+                        for label, metrics in zip(("reference", "candidate"), values):
+                            writer.writerow((kind, args.container, args.workers, args.source_mbps, args.request_ms,
+                                             pair, label, *metrics))
 
 
 if __name__ == "__main__":

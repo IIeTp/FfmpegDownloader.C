@@ -26,21 +26,29 @@ For DASH, configure MPDParser.C as described below. Use `--kinds hls hls-fmp4` f
 ```sh
 python3 tests/manifest_bench.py --cli build/manifest-memory --reference baseline/manifest-memory --runs 7
 python3 tests/manifest_bench.py --cli build/manifest-memory --avc --workers 4 --delay-us 250 --progress
-python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference baseline/ffmpeg-downloader
+python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference baseline/ffmpeg-downloader \
+    --avc --workers 20 --container matroska --source-MBps 60 --request-ms 20 --samples results.csv
 ```
 
 Set `FMD_TEST_FFMPEG_DIR` to the runtime library directory. The script alternates build order
 and compares packet hashes, PTS, DTS and durations after warm-up and at the end.
 Without a reference it compares whole responses to validated ranges. Timings include output I/O.
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
-counts the client process only. Pass `--manifest-delay-ms 35` to simulate playlist latency. Use the same filesystem and a Release build with tracing disabled
-for comparisons.
+counts the client process only. The server shares `--source-MBps` across connections (decimal MB/s,
+default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
+`--request-ms` adds latency per HTTP response and `--manifest-delay-ms` adds playlist latency.
+For FFmpeg comparisons, pass `--reference-runtime` with the reference build's shared library
+directory. A single executable built for both ABIs can be used as both runners. The same
+`ffprobe` checks both outputs. Use the same filesystem and Release builds with tracing disabled
+for wall and CPU comparisons. `--samples` writes all measured pairs to a new CSV.
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
 Run `manifest_bench.py --startup` with profiling builds to compare the time from the first segment
 request to the first video read, first packet submitted to FFmpeg, and start of file publication.
-These times exclude CSV export. Generated fMP4 fixtures place initialization before media.
+These times exclude CSV export. The report also shows segment throughput through the last
+download and up to publication, the remaining time after downloads, concurrent segment
+fetches and peak segment buffer allocation. Generated fMP4 fixtures place initialization before media.
 
 ```sh
 FMD_PROFILE=run.csv FMD_PROFILE_PACKETS=1 build/ffmpeg-downloader output.mkv --hls "$URL"
