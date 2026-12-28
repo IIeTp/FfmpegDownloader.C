@@ -301,6 +301,30 @@ def read_ahead(allocations, waits):
 
 
 @dataclass
+class FirstWrite:
+    thread: int | None = None
+    written: bool = False
+    packets: int = 0
+    size: int = 0
+    wait: int = 0
+
+    def observe(self, name, thread, wall, size):
+        # Events are in preorder within a thread. Include the packet whose
+        # submission invokes the first write, but exclude the file header.
+        if self.written:
+            return
+        if name == "ffmpeg.write":
+            self.thread = thread
+            self.packets += 1
+            self.size += size
+        elif self.thread == thread:
+            if name == "io.write" and size:
+                self.written = True
+            elif name in ("wait.segment", "wait.packet"):
+                self.wait += wall
+
+
+@dataclass
 class Track:
     count: int = 0
     located: int = 0
@@ -416,6 +440,7 @@ def report(args, trace):
     roots = defaultdict(int)
     tracks = defaultdict(Track)
     moments = {}
+    first_write = FirstWrite()
     segments = defaultdict(dict)
     queue_stats = QueueStats()
     input_reads = defaultdict(Counter)
@@ -474,7 +499,9 @@ def report(args, trace):
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
                     "mux", "ffmpeg.trailer", "download.finish", "io.close"):
             intervals[name].append((start, end))
-        if name == "io.write" and e["bytes"] and "ffmpeg.write" in moments:
+        if not first_write.written:
+            first_write.observe(name, e["thread"], e["wall_ns"], e["bytes"])
+        if name == "io.write" and e["bytes"] and first_write.written:
             moments.setdefault("first media write", start)
             media_writes.append((end, e["bytes"]))
         if name == "ffmpeg.write":
@@ -580,6 +607,8 @@ def report(args, trace):
     if "first media write" in moments:
         lag = moments["first media write"] - moments["ffmpeg.write"]
         print(f"First packet submission to first media write: {lag / 1e6:.3f} ms")
+        print(f"  By first media write: {first_write.packets} packets submitted, {first_write.size} bytes, "
+              f"mux thread waiting for input {first_write.wait / 1e6:.3f} ms")
     if "last download" in moments:
         duration = moments["last download"] - moments["download.segment"]
         payload = sum(s.get("bytes", 0) for s in segments.values())

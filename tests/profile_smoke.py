@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
+from profile_report import (events, FirstWrite, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
                             receive_rates, split_waits, tail_activity)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
 
@@ -119,6 +119,20 @@ def check_waits():
         raise AssertionError("incorrect split of reader stalls across milestones")
     if split_waits(1, [(0, 2, 0)], segments) != (0, 0, 1, 1, 0):
         raise AssertionError("reader stall attributed to the wrong input")
+
+
+def check_first_write():
+    first = FirstWrite()
+    # A worker's segment wait may run concurrently with the mux thread.
+    # Only the latter should contribute to the delay before output.
+    for tid, op, duration, size in ((1, "io.write", 1, 1000), (1, "wait.segment", 5, 0),
+                                    (1, "ffmpeg.write", 2, 5000), (1, "wait.packet", 9, 0),
+                                    (2, "wait.segment", 7, 0), (1, "io.write", 1, 0),
+                                    (1, "wait.segment", 4, 0), (1, "ffmpeg.write", 3, 8000),
+                                    (1, "io.write", 2, 4096), (1, "ffmpeg.write", 1, 1500)):
+        first.observe(op, tid, duration, size)
+    if not first.written or (first.packets, first.size, first.wait) != (2, 13000, 13):
+        raise AssertionError(f"incorrect initial submissions or wait time {first}")
 
 
 def check_capacity():
@@ -275,6 +289,7 @@ def main():
     check_tail()
     check_queue()
     check_waits()
+    check_first_write()
     check_capacity()
     check_read_ahead()
     check_manifest()

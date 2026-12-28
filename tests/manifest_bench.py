@@ -539,6 +539,7 @@ def benchmark(args, root, source, kind, base, stock):
                         "AVIO bytes by operation:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
                         "Mean block capacity during download:", "MiB including spares",
+                        "By first media write:", "mux thread waiting for input",
                         "Segment body delivery by concurrent fetches:", " active for ",
                         "Input 0 fetches: mean", "After last dispatch:", "Scheduler peak pending media:",
                         "Storage including spares", "Response modes:", "First payload block", "publish to read"):
