@@ -20,8 +20,8 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (BodyGaps, ByteTiming, delivery_midpoint, ReceiveGap, SegmentWaits, StagingWrites, tail_reads,
-                            tls_handshake_us, write_delays)
+from profile_report import (BodyGaps, ByteTiming, delivery_midpoint, mux_wait_metrics, ReceiveGap, SegmentWaits,
+                            StagingWrites, tail_reads, tls_handshake_us, write_delays)
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
@@ -304,7 +304,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "video blocking gaps", "video blocked in gaps ms", "video worst gap wait ms",
                  "waiting for first media ms", "video gap during startup ms",
                  "max receive gap ms", "gap mean fetches", "gap without fetch ms",
-                 "gap reader wait ms", "gap window wait ms")
+                 "gap reader wait ms", "gap window wait ms", "mux waits", "mux timeouts")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -358,6 +358,7 @@ def startup_times(path, kind, http=False, *, https=False):
     handshakes = []
     video_wait = window_wait = free_slot_time = 0
     waits = SegmentWaits()
+    mux_waits = Counter()
     mutex_events = Counter()
     setup_ns = setup_wait = setup_bytes = 0
     setup_thread, setup_end = None, 0
@@ -395,6 +396,8 @@ def startup_times(path, kind, http=False, *, https=False):
                 setup_ns += duration
                 setup_thread = event[col.thread]
                 setup_end = int(event[col.start_ns]) + duration
+            if name in ("wait.reader_open", "wait.packet"):
+                mux_waits[int(event[col.status])] += 1
             if name == "wait.segment":
                 stamp = int(event[col.start_ns])
                 duration = int(event[col.wall_ns])
@@ -581,6 +584,7 @@ def startup_times(path, kind, http=False, *, https=False):
     metrics += (sum(b - a for a, b in startup) / 1e6 if startup else -1, gaps.startup_overlap(startup))
     gap = ReceiveGap.measure(((a, b) for a, _, _, b in receipts), fetches, reader_waits, window_waits)
     metrics += gap.metrics() if gap is not None else (-1,) * 5
+    metrics += mux_wait_metrics(mux_waits)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -971,6 +975,12 @@ def benchmark(args, root, source, kind, base, stock, activity=None, pause=None):
             startup, overlap = metrics[pos + 7:pos + 9]
             if f"Waiting to start mux for first media: {startup:.3f} ms" not in summary:
                 raise AssertionError("session startup wait differs from profile report")
+            pos = TRACE_METRICS.index("mux waits")
+            count, expired = metrics[pos:pos + 2]
+            if count and expired >= 0:
+                line = f"Mux waits for readers: {count}, timeouts: {expired}"
+                if line not in summary or not 0 <= expired <= count:
+                    raise AssertionError("mux reader waits differ from profile report")
             if overlap >= 0 and f"Input 0 gap during first media wait: {overlap:.3f} ms" not in summary:
                 raise AssertionError("body gap during mux startup differs from profile report")
             pos = TRACE_METRICS.index("max receive gap ms")

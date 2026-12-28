@@ -1439,6 +1439,19 @@ static void run_reader(void *opaque)
     fmd_unlock(&session->mutex);
 }
 
+/* Keep the polling interval unchanged. Older traces used status zero
+ * for both notifications and timeouts. */
+static void wait_for_reader(struct fmd_session *session, const char *operation)
+{
+    (void)operation;
+    FMD_SCOPE(operation);
+    if (fmd_poll_wait(session->mux_result_ready, &session->mutex)) {
+        FMD_VALUES(0, 2);
+    } else {
+        FMD_VALUES(0, 1);
+    }
+}
+
 static int await_open(const struct fmd_plan *plan, struct mux_input *inputs, struct fmd_session *session)
 {
     for (;;) {
@@ -1462,7 +1475,7 @@ static int await_open(const struct fmd_plan *plan, struct mux_input *inputs, str
             fmd_unlock(&session->mutex);
             return result < 0 || !stopped ? result : AVERROR_EXIT;
         }
-        FMD_MEASURE("wait.reader_open", fmd_poll_wait(session->mux_result_ready, &session->mutex));
+        wait_for_reader(session, "wait.reader_open");
         fmd_unlock(&session->mutex);
     }
 }
@@ -1622,7 +1635,7 @@ static int next_packet(struct fmd_session *session, struct mux_input *inputs, co
         }
     }
     if (next == NULL) {
-        FMD_MEASURE("wait.packet", fmd_poll_wait(session->mux_result_ready, &session->mutex));
+        wait_for_reader(session, "wait.packet");
         fmd_unlock(&session->mutex);
         return 0;
     }

@@ -145,7 +145,8 @@ runs from the end of the last reservation until process exit. This includes
 any remaining network delivery, mux work and shutdown. Together with the
 busy and gap times these account for the entire wall time. Both extra columns
 are omitted with `--startup` because that mode excludes trace export.
-The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
+The transport may deliver one server write in several callbacks. The memory runner
+uses the configured source chunk size, with a default of 16 KiB.
 With a single input starting directly with media, such as a transport stream playlist,
 the scheduler can dispatch the first segment while it starts the remaining workers.
 That segment can reuse the playlist connection. Other requests can start before its
@@ -405,6 +406,12 @@ reported as timed out. `repeats after timeout` counts those followed by
 another wait for the same data. The reader can also resume with data after
 a timeout. For `wait.segment`, CSV status 2 records a timeout, 1 any other
 return and 0 an older trace with no distinction. Unknown counts appear as -1.
+The mux thread also waits for reader threads to open their inputs and
+provide packets. For `wait.reader_open` and `wait.packet`, status 2 means
+the 50 ms timer expired and 1 means the wait returned without a timeout.
+The `mux waits` and `mux timeouts` columns cover both operations. The timeout
+count is -1 when any of these events lacks status information.
+
 With `--by-concurrency` the report shows the longest interval between the end
 of one nonempty receive callback and the start of the next within a single
 fetch on each input. A retry starts a new interval sequence. The gap can

@@ -160,6 +160,16 @@ def check_startup(path):
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
+    # Older reader-result waits do not identify use or expiry of a timer.
+    timer_labels = ("mux waits", "mux timeouts")
+    for statuses, expected_counts in (([], (0, 0)), ([0, 2], (2, -1)),
+                                      ([1, 2, 1], (3, 1)), ([1, 1], (2, 0))):
+        extra = "".join(f"1,{op},0,0,10,1100000,{status},0\n" for op, status in
+                        zip(("wait.reader_open", "wait.packet", "wait.packet"), statuses))
+        path.write_text(sample + extra + footer)
+        timed = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+        if tuple(timed[key] for key in timer_labels) != expected_counts:
+            raise AssertionError("incorrect cancellation polling during reader-result waits")
     # The first third reaches the receiver at 1.1 ms, the rest at 1.4.
     # All bytes are published at 1.7 ms and copied at 2 or 2.6 ms.
     blocks = """2,download.receive,1,1,1,1100000,0,1000

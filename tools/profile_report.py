@@ -888,6 +888,13 @@ class SegmentWaits:
         return True
 
 
+def mux_wait_metrics(statuses):
+    """Return the number of reader-result waits and timer expirations."""
+    count = sum(statuses.values())
+    # Older traces have status zero even if a timer expired.
+    return count, statuses[2] if count == statuses[1] + statuses[2] else -1
+
+
 def split_waits(index, waits, segments):
     """Split only time spent blocked, even across a series of short waits."""
     before = body = buffer = later = unknown = 0
@@ -954,6 +961,7 @@ def report(args, trace):
     allocations = []
     reader_waits = defaultdict(list)
     wait_stats = defaultdict(SegmentWaits)
+    mux_waits = Counter()
     mutex_events = Counter()
     locks = defaultdict(MutexStats)
     storage = []
@@ -974,6 +982,8 @@ def report(args, trace):
     separator = ""
     for e in events(args.profile):
         name, role = e["operation"], e["role"]
+        if name in ("wait.reader_open", "wait.packet"):
+            mux_waits[e["status"]] += 1
         if name == "mutex.acquire":
             mutex_events[e["thread"]] += 1
             locks[role, e["function"]].observe(e["status"], e["wall_ns"])
@@ -1166,6 +1176,9 @@ def report(args, trace):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     pipeline_activity(intervals, transfers, last_dispatch)
+    count, expired = mux_wait_metrics(mux_waits)
+    if count and expired >= 0:
+        print(f"Mux waits for readers: {count}, timeouts: {expired}")
     if locks:
         print("Mutex acquisitions by role and calling function (busy time summed over threads)")
         for (role, function), stats in sorted(locks.items(), key=lambda item: (-item[1].busy_ns, item[0])):
