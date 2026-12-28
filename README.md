@@ -244,7 +244,12 @@ so adding the rows can exceed the elapsed time until publication.
 output callbacks on the mux thread from the first packet submission onward.
 They include trailer writes and header rewrites, and exclude the initial header.
 One cluster can span several callbacks. Callback time measures `fwrite` and
-does not include subsequent flushing or closing of the file.
+does not include subsequent flushing or closing of the file. The report
+and `--startup` also show median, nearest-rank p95 and maximum duration
+per callback. `slow write share %` measures the fraction of total callback
+time spent in the slowest 5% of writes, rounding the call count up.
+A single write therefore accounts for 100% in a one-write run. If total
+callback time is zero, the report omits the share and the CSV uses -1.
 
 The `to first write` columns count packets and their bytes submitted up to
 and including the call that triggers the first media write. The wait column

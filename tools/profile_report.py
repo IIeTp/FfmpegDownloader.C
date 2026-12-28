@@ -539,6 +539,18 @@ def read_ahead(allocations, waits, label="later blocks reserved"):
                   f"peak {peak} bytes while waiting for segment {peak_segment}")
 
 
+def write_delays(durations):
+    """Median, nearest-rank p95, maximum and time share of the slowest 5%."""
+    ordered = sorted(durations)
+    count = len(ordered)
+    if not count:
+        return -1, -1, -1, -1
+    total = sum(ordered)
+    slow = sum(ordered[95 * count // 100:])
+    p95 = ordered[(95 * count - 1) // 100]
+    return median(ordered) / 1e6, p95 / 1e6, ordered[-1] / 1e6, 100 * slow / total if total else -1
+
+
 @dataclass
 class WriteGap:
     start: int
@@ -825,7 +837,7 @@ def report(args, trace):
     storage = []
     intervals = defaultdict(list)
     media_writes = []
-    staging_ns = 0
+    staging_times = array("Q")
     plan = None
     manifest_fetches = []
     transfers = []
@@ -893,7 +905,7 @@ def report(args, trace):
                 name, e["thread"], start, end, e["bytes"]):
             moments.setdefault("first media write", start)
             media_writes.append((end, e["bytes"]))
-            staging_ns += end - start
+            staging_times.append(end - start)
         if args.by_concurrency and name == "packet.prepare" and e["track"]:
             prepared[e["track"] - 1].append((end, e["bytes"], e["segment"]))
         if (name == "ffmpeg.read" and e["status"] >= 0 and e["track"] and
@@ -1047,7 +1059,11 @@ def report(args, trace):
     if first_write is not None:
         calls = len(media_writes)
         print(f"Staging after first packet: {calls} writes, mean {written / (1024 * calls):.3f} KiB, "
-              f"{staging_ns / 1e6:.3f} ms in callbacks")
+              f"{sum(staging_times) / 1e6:.3f} ms in callbacks")
+        middle, p95, maximum, share = write_delays(staging_times)
+        print(f"  Write duration: median {middle:.3f} ms, p95 {p95:.3f} ms, max {maximum:.3f} ms")
+        if share >= 0:
+            print(f"  Slowest 5% of writes: {share:.2f}% of callback time")
         print(f"First packet submission to first media write: {first_write.duration / 1e6:.3f} ms")
         print(f"  By first media write: {first_write.packets} packets submitted, {first_write.size} bytes, "
               f"mux thread waiting for input {first_write.wait / 1e6:.3f} ms")

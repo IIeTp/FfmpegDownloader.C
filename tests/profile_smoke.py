@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (ByteTiming, delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay,
                             PacketTail, pipeline_activity, QueueStats, read_ahead, ReaderBatches, receive_rates,
                             split_waits, StagingWrites,
-                            startup_delivery, tail_activity, unread_payloads, wait_delivery)
+                            startup_delivery, tail_activity, unread_payloads, wait_delivery, write_delays)
 from manifest_bench import (check_source_activity, http_progress, http_usage, paired_timing, run_order, sample_labels,
                             SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
 
@@ -139,6 +139,7 @@ def check_startup(path):
                 "video tail read bytes": 0, "video tail read %": 0, "video tail segments": 0,
                 "staging write calls": 1, "mean write KiB": 1000 / 1024, "staging write ms": 2,
                 "video matched bytes": 0, "video receive to publish ms": -1, "video publish to AVIO ms": -1,
+                "median write ms": 2, "p95 write ms": 2, "max write ms": 2, "slow write share %": 100,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
@@ -418,6 +419,14 @@ def check_waits():
 
 
 def check_staging_writes():
+    ms = 1000000
+    if write_delays([]) != (-1, -1, -1, -1) or write_delays([0]) != (0, 0, 0, -1):
+        raise AssertionError("missing write durations or zero total time")
+    times = [21 * ms, *([ms] * 19)]
+    if write_delays(times) != (1, 1, 21, 52.5):
+        raise AssertionError("expected only the longest of 20 writes")
+    if write_delays(times + [10 * ms]) != (1, 10, 21, 62):
+        raise AssertionError("expected the two longest of 21 writes")
     writes = StagingWrites()
 
     def event(op, start, end, size=0, thread=1):
