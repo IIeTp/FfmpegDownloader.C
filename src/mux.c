@@ -527,7 +527,7 @@ static bool indexed_frame_rate(AVStream *stream)
 {
     AVRational rate = stream->avg_frame_rate;
     AVRational base = stream->time_base;
-    if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->codecpar->codec_id != AV_CODEC_ID_H264 ||
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
         stream->r_frame_rate.num != 0 || (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
         base.num <= 0 || base.den <= 0 || (int64_t)base.num * 2000 > base.den) {
         return false;
@@ -560,7 +560,8 @@ static AVStream *indexed_video(const AVFormatContext *format)
 {
     if (format->nb_streams == 1) {
         AVStream *stream = format->streams[0];
-        return indexed_frame_rate(stream) ? stream : NULL;
+        enum AVCodecID codec = stream->codecpar->codec_id;
+        return (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC) && indexed_frame_rate(stream) ? stream : NULL;
     }
     if (format->nb_streams != 2) {
         return NULL;
@@ -569,7 +570,7 @@ static AVStream *indexed_video(const AVFormatContext *format)
     AVStream *video = format->streams[index];
     AVStream *audio = format->streams[1u - index];
     if (audio->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || audio->codecpar->codec_id != AV_CODEC_ID_AAC ||
-        !indexed_frame_rate(video)) {
+        video->codecpar->codec_id != AV_CODEC_ID_H264 || !indexed_frame_rate(video)) {
         return NULL;
     }
     /* If the first AAC packet follows the probe span, FFmpeg must read that

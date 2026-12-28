@@ -74,10 +74,13 @@ and stereo AAC at 160 kbit/s. The default uses two-second segments and mono AAC.
 30 fps generator accepts durations that correspond to a whole number of video frames.
 Use `--kinds hls-fmp4 --hls-interleave 4 --avc` to generate one fMP4 playlist with
 interleaved H.264 and AAC samples. A value of zero groups each track's samples.
-For clear H.264 with a common constant rate confirmed by 20 indexed DTS intervals,
-the reader can supply the missing rate before FFmpeg analyzes the streams. This applies
-to a single video stream or to video with one AAC stream whose first indexed packet
-precedes the end of that span. FFmpeg still checks stream parameters.
+Use `--hevc` to generate HEVC with B-frames. The optional profile test `manifest-hevc`
+needs libx265 in the fixture generator. Set `FMD_TEST_HEVC_ENCODER` to a separate
+FFmpeg executable if needed. This leaves the downloader's FFmpeg runtime unchanged.
+For clear fMP4 containing a single H.264 or HEVC video stream, the reader can supply
+a missing common frame rate when 20 indexed DTS intervals match the declared average.
+This also applies to H.264 with one AAC stream if its first indexed packet precedes
+the end of that span. FFmpeg still checks stream parameters.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
 HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
 The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
