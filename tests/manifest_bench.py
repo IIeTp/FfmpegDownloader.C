@@ -403,6 +403,10 @@ def benchmark(args, root, source, kind, base, stock):
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
             summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", path)
+            planning = metrics[TRACE_METRICS.index("planning ms")]
+            publication = metrics[TRACE_METRICS.index("manifest to publish ms")]
+            if f"planning took {planning:.3f} ms" not in summary or f"publication start {publication:.3f} ms" not in summary:
+                raise AssertionError("manifest timings differ from profile report")
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")

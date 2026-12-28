@@ -95,7 +95,13 @@ python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference
 
 Pass `--mux-option cluster_size_limit=131072` to the curl CLI to use that setting for one download.
 
-The trace report counts new connections from libcurl, measures how much output I/O overlaps
+The trace report measures HLS and DASH planning from the first manifest operation.
+It separates elapsed time fetching playlists and indexes from time outside those requests.
+Concurrent requests count once, with the overlap and peak request count shown separately.
+The milestones include the elapsed time from manifest start to the first segment request,
+first packet, first media write and start of publication.
+
+The report counts new connections from libcurl, measures how much output I/O overlaps
 fetches, and shows how often packet and segment waits coincide. Concurrent waits on separate
 threads are counted once for these overlap measurements. Input AVIO byte counts distinguish
 opening the demuxer, probing stream information and reading packets. Each byte counts when

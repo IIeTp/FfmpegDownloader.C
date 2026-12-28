@@ -56,6 +56,33 @@ def events(path):
     raise ValueError("incomplete trace, check FMD_PROFILE_LIMIT_MIB and disk space")
 
 
+def manifest_activity(plan, fetches, moments):
+    """Count wall time only once across concurrent playlist or index requests."""
+    kind, start, end = plan
+    active = peak = busy = overlap = 0
+    previous = start
+    edges = [(stamp, change) for a, b in fetches if a < b for stamp, change in ((a, 1), (b, -1))]
+    for stamp, change in sorted(edges):
+        if not start <= stamp <= end:
+            raise ValueError("manifest request outside planning interval")
+        if active:
+            busy += stamp - previous
+        if active > 1:
+            overlap += stamp - previous
+        active += change
+        peak = max(active, peak)
+        previous = stamp
+    unit = "request" if len(fetches) == 1 else "requests"
+    print(f"{kind.upper()} planning took {(end - start) / 1e6:.3f} ms across {len(fetches)} {unit}, peak {peak}")
+    print(f"  {busy / 1e6:.3f} ms fetching, {overlap / 1e6:.3f} ms with concurrent requests, "
+          f"{(end - start - busy) / 1e6:.3f} ms outside fetches")
+    labels = (("download.segment", "first segment request"), ("ffmpeg.write", "first packet"),
+              ("first media write", "first media write"), ("output.publish", "publication start"))
+    times = [f"{label} {(moments[key] - start) / 1e6:.3f} ms" for key, label in labels if key in moments]
+    if times:
+        print("  From manifest start to " + ", ".join(times))
+
+
 def pipeline_activity(intervals, transfers, last_dispatch):
     """Measure simultaneous work by sweeping a common monotonic clock across threads."""
     if not transfers:
@@ -235,6 +262,8 @@ def report(args, trace):
     storage = []
     intervals = defaultdict(list)
     media_writes = []
+    plan = None
+    manifest_fetches = []
     transfers = []
     last_dispatch = 0
     responses = Counter()
@@ -253,6 +282,10 @@ def report(args, trace):
                 usage = e
         elif e["cpu_ns"]:
             has_cpu = True
+        if name in ("manifest.hls", "manifest.dash"):
+            plan = name.removeprefix("manifest."), start, end
+        elif name == "manifest.fetch":
+            manifest_fetches.append((start, end))
         if name in ("run", "download.segment", "ffmpeg.write", "output.publish"):
             moments[name] = min(moments.get(name, start), start)
         if name == "download.segment":
@@ -344,6 +377,8 @@ def report(args, trace):
               f"  bytes={e['bytes']} status={e['status']}{detail}")
     milestones = sorted(moments.items(), key=lambda item: item[1])
     print("From trace start (ms):", ", ".join(f"{key} {t / 1e6:.3f}" for key, t in milestones))
+    if plan:
+        manifest_activity(plan, manifest_fetches, moments)
     if usage:
         print(f"Process: user {usage['user_us'] / 1e3:.3f} ms, system {usage['system_us'] / 1e3:.3f} ms, "
               f"switches {usage['voluntary_switches']} voluntary / {usage['involuntary_switches']} involuntary, "

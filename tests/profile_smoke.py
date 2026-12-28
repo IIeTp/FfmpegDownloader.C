@@ -10,7 +10,29 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events, pipeline_activity
+from profile_report import events, manifest_activity, pipeline_activity
+
+
+def check_manifest():
+    # Fetches arrive in thread order. Two cross the same boundary while
+    # a third request is still in flight. A zero-duration fetch uses no slot.
+    ms = 1000000
+    spans = [(7, 9), (2, 4), (5, 7), (6, 8), (6, 6)]
+    moments = {"download.segment": 12 * ms, "ffmpeg.write": 15 * ms, "output.publish": 30 * ms}
+    output = StringIO()
+    with redirect_stdout(output):
+        manifest_activity(("hls", ms, 10 * ms), [(a * ms, b * ms) for a, b in spans], moments)
+    for metric in ("HLS planning took 9.000 ms", "5 requests", "peak 2", "6.000 ms fetching",
+                   "2.000 ms with concurrent requests", "3.000 ms outside fetches",
+                   "first segment request 11.000 ms", "first packet 14.000 ms", "publication start 29.000 ms"):
+        if metric not in output.getvalue():
+            raise AssertionError(output.getvalue())
+
+    output = StringIO()
+    with redirect_stdout(output):
+        manifest_activity(("dash", 0, ms), [], {})
+    if "DASH planning took 1.000 ms" not in output.getvalue() or "first packet" in output.getvalue():
+        raise AssertionError(output.getvalue())
 
 
 def check_concurrency():
@@ -68,6 +90,7 @@ def check_export(trace):
 
 
 def main():
+    check_manifest()
     check_concurrency()
     with tempfile.TemporaryDirectory() as folder:
         full = Path(folder) / "complete.csv"
