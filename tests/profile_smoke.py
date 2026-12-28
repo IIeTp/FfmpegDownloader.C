@@ -135,6 +135,7 @@ def check_startup(path):
                 "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0,
                 "written at half %": -1, "midpoint lag ms": -1, "segment waits": 0, "repeat waits": -1,
                 "segment timeouts": -1, "repeats after timeout": -1,
+                "video tail read bytes": 0, "video tail read %": 0, "video tail segments": 0,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
@@ -154,6 +155,18 @@ def check_startup(path):
         raise AssertionError(clipped)
     if clipped["to first write wait ms"] != 1.2:
         raise AssertionError("incorrect packet wait before the first write")
+    # Count the copy at the boundary, exclude one already underway and
+    # ignore another input. Multiple copies can come from the same segment.
+    buffered = """3,io.copy,1,1,100000,2950000,0,500
+1,io.copy,2,1,50000,3000000,0,250
+1,io.copy,2,1,50000,3050000,0,150
+1,io.copy,3,1,50000,3100000,0,100
+2,io.copy,1,2,50000,3150000,0,900
+"""
+    path.write_text(sample + buffered + footer)
+    copied = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if [copied[key] for key in ("video tail read bytes", "video tail read %", "video tail segments")] != [500, 25, 2]:
+        raise AssertionError("incorrect segment reads after all downloads")
     # Ignore the background reader's wait. Include both submissions, even
     # when the write starts inside the second call and inputs differ.
     initial = """2,wait.segment,1,1,380000,2110000,0,0
@@ -715,11 +728,16 @@ def check_submission_timing(trace):
                 writer.writerow(dict(attempt, wall_ns=3, status=-1))
                 attempt.update(id=3, start_ns=5, wall_ns=end - 5)
             writer.writerow(attempt)
+        for i, (stamp, size) in enumerate(((8, 25), (10, 50), (12, 25)), 1):
+            writer.writerow(dict(root, thread=4, id=i, operation="io.copy", input=1, segment=1,
+                                 start_ns=stamp, wall_ns=1, bytes=size))
         dest.write("# complete\n")
     report = Path(__file__).parents[1] / "tools/profile_report.py"
     text = subprocess.check_output([sys.executable, "-B", report, sample, "--by-concurrency"],
                                    text=True, timeout=30)
     if "Input 0 packet submissions: 4 packets, 100 bytes" not in text or "Input 1 packet submissions" in text:
+        raise AssertionError(text)
+    if "Input 0 AVIO after last download: 75 bytes (75.00%), segments 1" not in text:
         raise AssertionError(text)
     for metric in ("before own fetch ended 30 bytes (30.00%)", "after own fetch, before last 30 bytes (30.00%)",
                    "after all fetches 40 bytes (40.00%)"):

@@ -323,6 +323,20 @@ def packet_delay(prepared, submitted, cutoff):
               f"still to prepare {later} ({later_bytes} bytes)")
 
 
+def tail_reads(copies, last_download):
+    """Count AVIO copies beginning at or after the last worker completed a segment."""
+    total = pending = 0
+    segments = set()
+    for start, segment, size in copies:
+        total += size
+        if start >= last_download and size:
+            pending += size
+            segments.add(segment)
+    if not total:
+        return -1, -1, -1
+    return pending, 100 * pending / total, len(segments)
+
+
 def tail_activity(start, end, intervals):
     """Clip caller operations to the time from the final download to publication."""
     if "mux" not in intervals:
@@ -685,6 +699,7 @@ def report(args, trace):
     io_position = {}
     setup_time = Counter()
     input_reads = defaultdict(Counter)
+    copies = defaultdict(list)
     input_waits = defaultdict(Counter)
     destinations = defaultdict(Counter)
     http = defaultdict(list)
@@ -787,6 +802,8 @@ def report(args, trace):
             io_position[owner[0]] = 0
         if name == "io.copy" and owner[1] >= 0:
             input_reads[owner[0]][e["ffmpeg"] or "other"] += e["bytes"]
+            if args.by_concurrency:
+                copies[owner[0]].append((start, owner[1], e["bytes"]))
             s = segments[owner]
             if owner[0] in io_position:
                 s.setdefault("io_start", io_position[owner[0]])
@@ -990,6 +1007,9 @@ def report(args, trace):
             print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
                   f"median last submission minus fetch end {median(last):.3f} ms")
         if args.by_concurrency:
+            size, share, count = tail_reads(copies[index], moments["last download"])
+            if size >= 0:
+                print(f"  Input {index} AVIO after last download: {size} bytes ({share:.2f}%), segments {count}")
             submission_timing(index, rows, last_fetch)
     delivery = wait_delivery(receipts, reader_waits) if args.by_concurrency else {}
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:

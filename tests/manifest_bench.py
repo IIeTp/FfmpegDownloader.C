@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import delivery_midpoint, SegmentWaits, StagingWrites, tls_handshake_us
+from profile_report import delivery_midpoint, SegmentWaits, StagingWrites, tail_reads, tls_handshake_us
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
@@ -274,7 +274,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms",
                  "written at half %", "midpoint lag ms", "video open+probe bytes", "video open+probe ms",
                  "video open+probe wait ms", "to first write packets", "to first write bytes",
-                 "to first write wait ms", "segment waits", "repeat waits", "segment timeouts", "repeats after timeout")
+                 "to first write wait ms", "segment waits", "repeat waits", "segment timeouts", "repeats after timeout",
+                 "video tail read bytes", "video tail read %", "video tail segments")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -317,6 +318,7 @@ def startup_times(path, kind, http=False, *, https=False):
     fetch_ends = {}
     receipts = []
     first_copies = {}
+    copies = []
     connections = []
     handshakes = []
     video_wait = window_wait = free_slot_time = 0
@@ -383,8 +385,10 @@ def startup_times(path, kind, http=False, *, https=False):
                     continue
                 if event[col.input] != "1":
                     continue
+                size = int(event[col.bytes])
+                copies.append((stamp, segment, size))
                 if event[col.thread] == setup_thread and stamp < setup_end:
-                    setup_bytes += int(event[col.bytes])
+                    setup_bytes += size
                 if segment not in first_copies or first_copies[segment] > stamp:
                     first_copies[segment] = stamp
                 if segment != first_media:
@@ -502,6 +506,7 @@ def startup_times(path, kind, http=False, *, https=False):
         raise AssertionError("incorrect first media write or mux wait")
     metrics += (first.packets, first.size, first.wait / 1e6, waits.count, waits.repeats if indexed else -1)
     metrics += (waits.timeouts, waits.after_timeout) if indexed and waits.known else (-1, -1)
+    metrics += tail_reads(copies, last)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -800,6 +805,11 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             tail = f"Within mux: output I/O {tail_io:.3f} ms, packet wait {packet_wait:.3f} ms, trailer {trailer:.3f} ms"
             if tail not in summary or f"download shutdown {shutdown:.3f} ms" not in summary:
                 raise AssertionError("work after downloads differs from profile report")
+            pending = metrics[TRACE_METRICS.index("video tail read bytes")]
+            fraction = metrics[TRACE_METRICS.index("video tail read %")]
+            count = metrics[TRACE_METRICS.index("video tail segments")]
+            if f"Input 0 AVIO after last download: {pending} bytes ({fraction:.2f}%), segments {count}" not in summary:
+                raise AssertionError("input copies after downloads differ from profile report")
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")

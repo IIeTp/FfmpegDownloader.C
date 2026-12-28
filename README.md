@@ -206,6 +206,13 @@ write callbacks in this interval, including partial overlap with the last downlo
 With a single input the mux thread reads directly, so this wait is zero.
 `tail trailer ms` includes the trailer's write callbacks, which also count
 toward output I/O. `tail shutdown ms` covers the download shutdown call.
+The `video tail read bytes`, `video tail read %` and `video tail segments`
+columns measure how much input zero still has to supply to FFmpeg when
+all segment downloads finish. They count copies that start at or after
+the last `download.segment` ends, their share of all AVIO copy bytes on
+that input and the number of distinct segments they touch. Copies already
+in progress and bytes already inside FFmpeg are excluded. The profile report
+shows each input separately with `--by-concurrency`.
 All four measurements end at the start of publication.
 
 The `to first write` columns count packets and their bytes submitted up to
