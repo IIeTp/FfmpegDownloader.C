@@ -328,12 +328,14 @@ if(BUILD_TESTING)
                 --reference-workers 1 --workers 20 --runs 0 --prefer-avc --kinds hls
                 --seconds 8 --size 480x270 --b-frames 3 --stereo-kbps 192)
             list(APPEND media_tests manifest-ts-timing)
-            add_test(NAME manifest-ts-aac COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+            set(ts_aac_test "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                 --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}"
                 --reference-workers 1 --workers 20 --runs 0 --prefer-avc --kinds hls
                 --seconds 4 --size 320x180 --fps 48 --b-frames 3 ${profile_test_option})
-            list(APPEND media_tests manifest-ts-aac)
+            add_test(NAME manifest-ts-aac COMMAND ${ts_aac_test})
+            add_test(NAME manifest-ts-aac-44100 COMMAND ${ts_aac_test} --audio-hz 44100)
+            list(APPEND media_tests manifest-ts-aac manifest-ts-aac-44100)
             if(FMD_PROFILE)
                 add_test(NAME manifest-interleaved COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                     --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"

@@ -1081,8 +1081,8 @@ static int unique_cue(struct mux_input *input, int track)
 }
 
 /* libavformat can finish probing before it fills the first audio
- * PES's empty timestamps. A single AAC frame at 48 kHz spans exactly
- * 1920 ticks in the TS clock. Never extrapolate across a new PES. */
+ * PES's empty timestamps. Match update_initial_durations() in libavformat
+ * by rounding each frame duration down in the 90 kHz TS clock. */
 static void fill_aac_clock(struct mux_track *track, const AVStream *stream, AVPacket *packet)
 {
     int64_t next = track->next_aac_dts;
@@ -1090,13 +1090,19 @@ static void fill_aac_clock(struct mux_track *track, const AVStream *stream, AVPa
     const AVCodecParameters *codec = stream->codecpar;
     if (packet->duration != 0 || packet->dts != packet->pts || (packet->flags & AV_PKT_FLAG_CORRUPT) ||
         stream->time_base.num != 1 || stream->time_base.den != 90000 ||
-        codec->sample_rate != 48000 || codec->frame_size != 1024) {
+        codec->frame_size != 1024 || codec->sample_rate != track->codec->sample_rate) {
         return;
     }
-    /* ADTS sync, layer zero, 48 kHz frequency index, one raw data block. */
+    /* ADTS sync, layer zero, matching sampling frequency, one raw data block. */
     const uint8_t *data = packet->data;
     if (packet->size < 7 || data == NULL || data[0] != 0xff || (data[1] & 0xf6) != 0xf0 ||
-        (data[2] & 0x3c) != 0x0c || (data[6] & 3) != 0) {
+        (data[6] & 3) != 0) {
+        return;
+    }
+    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                22050, 16000, 12000, 11025, 8000, 7350};
+    unsigned int index = (data[2] >> 2) & 15u;
+    if (index >= sizeof(rates) / sizeof(*rates) || rates[index] != codec->sample_rate) {
         return;
     }
     int header = (data[1] & 1) != 0 ? 7 : 9;
@@ -1110,7 +1116,7 @@ static void fill_aac_clock(struct mux_track *track, const AVStream *stream, AVPa
         }
         packet->pts = packet->dts = next;
     }
-    packet->duration = 1024 * 90000 / 48000;
+    packet->duration = 1024 * 90000 / codec->sample_rate;
     if (packet->dts <= INT64_MAX - packet->duration) {
         track->next_aac_dts = packet->dts + packet->duration;
     }

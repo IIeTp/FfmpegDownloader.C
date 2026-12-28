@@ -24,10 +24,10 @@ from profile_report import delivery_midpoint, SegmentWaits, StagingWrites, tail_
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
-             *, codec=None, transport_stream=True, b_frames=None, fps=30):
+             *, codec=None, transport_stream=True, b_frames=None, fps=30, audio_hz=48000):
     duration = f"{segment_ms / 1000:g}"
     source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}",
-              "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
+              "-f", "lavfi", "-i", f"sine=sample_rate={audio_hz}", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
               "-threads:v", "2", "-g", str(segment_ms * fps // 1000), "-c:a", "aac"]
     if codec != "av1":
         if b_frames is None:
@@ -1070,6 +1070,9 @@ def main():
                         help="generated video frame rate (default 30)")
     parser.add_argument("--segment-ms", type=int, default=2000,
                         help="generated segment length in milliseconds, aligned to whole frames")
+    parser.add_argument("--audio-hz", type=int, metavar="HZ",
+                        choices=(7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000),
+                        help="generated AAC sample rate (default 48000)")
     parser.add_argument("--stereo-kbps", type=int, help="generate stereo AAC at this bitrate in kbit/s")
     parser.add_argument("--b-frames", type=int, help="maximum consecutive B-frames in generated video except AV1")
     parser.add_argument("--hls-interleave", type=int, metavar="N",
@@ -1114,6 +1117,9 @@ def main():
         parser.error("--runner-timeout must be a positive number of seconds")
     if args.fps is not None and args.fixtures:
         parser.error("--fps applies only when generating fixtures")
+    if args.audio_hz is not None and args.fixtures:
+        parser.error("--audio-hz applies only when generating fixtures")
+    args.audio_hz = args.audio_hz or 48000
     args.fps = args.fps or 30
     if args.segment_ms <= 0 or args.segment_ms * args.fps % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
         parser.error(f"use a positive segment duration aligned to {args.fps} fps and a positive audio bitrate")
@@ -1162,7 +1168,7 @@ def main():
                     sys.exit(77)
             generate(encoder, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps,
                      args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds, b_frames=args.b_frames,
-                     fps=args.fps)
+                     fps=args.fps, audio_hz=args.audio_hz)
         stock_ts = stock_mp4 = None
         if args.reference_ffmpeg:
             if "hls" in args.kinds:
@@ -1179,7 +1185,7 @@ def main():
                 writer = csv.writer(stream)
                 labels = sample_labels(args)
                 writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave", "b-frames",
-                                 "fps", "source MB/s", "request ms", "connection ms",
+                                 "fps", "audio Hz", "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
                                  "transport", *labels, "output bytes"))
             for kind in args.kinds:
@@ -1190,7 +1196,8 @@ def main():
                             writer.writerow((kind, args.container, args.workers if index else args.reference_workers,
                                              int(args.progress), None if args.fixtures else args.segment_ms,
                                              args.stereo_kbps, args.hls_interleave, args.b_frames,
-                                             None if args.fixtures else args.fps, *network, args.source_chunk_kib, args.delay_us,
+                                             None if args.fixtures else args.fps, None if args.fixtures else args.audio_hz,
+                                             *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, run_order(pair).index(index) + 1,
                                              args.response if label == "candidate" else args.reference_response,
                                              args.candidate_mux_option if label == "candidate" else args.reference_mux_option,
