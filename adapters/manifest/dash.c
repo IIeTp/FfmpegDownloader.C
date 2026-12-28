@@ -102,18 +102,48 @@ static enum fmd_status check_document(const mpd_dash_snapshot *snapshot, size_t 
     return FMD_OK;
 }
 
+static int32_t decode_attribute(const mpd_dash_snapshot *snapshot, int32_t index, uint8_t *scratch, int32_t capacity)
+{
+    if (index <= 0) {
+        return -1;
+    }
+    const mpd_xml_token *token = &snapshot->tokens[index];
+    return mpd_decode_dash_xml_value_utf8(snapshot->document.source + token->offset, token->length, scratch, capacity, 1);
+}
+
 static bool attribute_matches(const mpd_dash_snapshot *snapshot, int32_t index, const char *value,
                               bool prefix, uint8_t *scratch, int32_t scratch_capacity)
 {
-    if (index <= 0) {
-        return false;
-    }
-    const mpd_xml_token *token = &snapshot->tokens[index];
-    int32_t length = mpd_decode_dash_xml_value_utf8(snapshot->document.source + token->offset,
-                                                   token->length, scratch, scratch_capacity, 1);
+    int32_t length = decode_attribute(snapshot, index, scratch, scratch_capacity);
     const size_t size = strlen(value);
     return length >= 0 && (prefix ? (size_t)length >= size : (size_t)length == size) &&
         memcmp(scratch, value, size) == 0;
+}
+
+/* MIME type and subtype are ASCII case insensitive. Do not normalize
+ * identifiers, codec parameters or other attributes in the document. */
+static const char *media_type(const mpd_dash_snapshot *snapshot, int32_t index, uint8_t *scratch, int32_t capacity)
+{
+    int32_t length = decode_attribute(snapshot, index, scratch, capacity - 1);
+    if (length <= 0 || length >= capacity) {
+        return "";
+    }
+    int32_t first = 0;
+    while (first < length && (scratch[first] == ' ' || scratch[first] == '\t')) {
+        ++first;
+    }
+    int32_t end = first;
+    while (end < length && scratch[end] != ';') {
+        if (scratch[end] >= 'A' && scratch[end] <= 'Z') {
+            scratch[end] += 'a' - 'A';
+        }
+        ++end;
+    }
+    while (end > first && (scratch[end - 1] == ' ' || scratch[end - 1] == '\t')) {
+        --end;
+    }
+    scratch[end] = 0;
+    return (const char *)scratch + first;
 }
 
 static enum fmd_status select_track(const mpd_dash_snapshot *snapshot, int32_t period, enum fmd_media_type type,
@@ -139,16 +169,16 @@ static enum fmd_status select_track(const mpd_dash_snapshot *snapshot, int32_t p
             continue;
         }
         const char *content = type == FMD_VIDEO ? "video" : type == FMD_AUDIO ? "audio" : "text";
-        const char *mime = type == FMD_VIDEO ? "video/" : type == FMD_AUDIO ? "audio/" : "text/";
-        bool matches = attribute_matches(snapshot, metadata.content_type, content, false, scratch, capacity) ||
-            attribute_matches(snapshot, metadata.mime_type, mime, true, scratch, capacity);
+        bool matches = attribute_matches(snapshot, metadata.content_type, content, false, scratch, capacity);
+        const char *mime = media_type(snapshot, metadata.mime_type, scratch, capacity);
+        size_t size = strlen(content);
+        matches |= strncmp(mime, content, size) == 0 && mime[size] == '/';
         if (type == FMD_SUBTITLE) {
-            if (attribute_matches(snapshot, metadata.mime_type, "text/vtt", false, scratch, capacity)) {
+            if (strcmp(mime, "text/vtt") == 0) {
                 *format = FMD_INPUT_WEBVTT;
                 matches = true;
-            } else if (attribute_matches(snapshot, metadata.mime_type, "application/x-subrip", false, scratch, capacity) ||
-                       attribute_matches(snapshot, metadata.mime_type, "text/srt", false, scratch, capacity) ||
-                       attribute_matches(snapshot, metadata.mime_type, "text/x-srt", false, scratch, capacity)) {
+            } else if (strcmp(mime, "application/x-subrip") == 0 || strcmp(mime, "text/srt") == 0 ||
+                       strcmp(mime, "text/x-srt") == 0) {
                 *format = FMD_INPUT_SRT;
                 matches = true;
             } else if (attribute_matches(snapshot, metadata.codecs, "wvtt", true, scratch, capacity)) {
@@ -157,17 +187,12 @@ static enum fmd_status select_track(const mpd_dash_snapshot *snapshot, int32_t p
             } else if (matches) {
                 return fmd_fail(error, FMD_UNSUPPORTED, "Unsupported DASH subtitle format");
             }
+        } else if (strcmp(mime, type == FMD_VIDEO ? "video/mp4" : "audio/mp4") == 0) {
+            *format = FMD_INPUT_FMP4;
+        } else if (strcmp(mime, type == FMD_VIDEO ? "video/mp2t" : "audio/mp2t") == 0) {
+            *format = FMD_INPUT_MPEGTS;
         }
         if (matches) {
-            if (type != FMD_SUBTITLE &&
-                attribute_matches(snapshot, metadata.mime_type, type == FMD_VIDEO ? "video/mp4" : "audio/mp4",
-                                  false, scratch, capacity)) {
-                *format = FMD_INPUT_FMP4;
-            } else if (type != FMD_SUBTITLE &&
-                       attribute_matches(snapshot, metadata.mime_type, type == FMD_VIDEO ? "video/mp2t" : "audio/mp2t",
-                                         false, scratch, capacity)) {
-                *format = FMD_INPUT_MPEGTS;
-            }
             *selected = i;
             return FMD_OK;
         }

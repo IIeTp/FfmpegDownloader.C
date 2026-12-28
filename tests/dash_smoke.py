@@ -215,6 +215,10 @@ def check_dash(options, folder):
     video_ranges = []
     routes["/asset/probe.mpd"] = routes["/asset/static.mpd"].replace(
         b'mimeType="video/mp4"', b'contentType="video"')
+    routes["/asset/parameter.mpd"] = routes["/asset/static.mpd"].replace(
+        b'mimeType="video/mp4"', b'mimeType="Video/MP4 ; codecs=&quot;mp4v.20.9&quot;"')
+    routes["/asset/other.mpd"] = routes["/asset/static.mpd"].replace(
+        b'mimeType="video/mp4"', b'mimeType="video/mp4-other"')
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -319,13 +323,14 @@ def check_dash(options, folder):
             index_gate = corrupt_index = None
             if not video_ranges or any(header != "bytes=0-" for header in video_ranges):
                 raise AssertionError(f"Expected whole-resource MP4 probes: {video_ranges}")
-            video_ranges.clear()
-            auto = folder / "auto.mkv"
-            run(options.cli, auto, "--dash", f"{base_url}/probe.mpd",
-                "--video-id", "templated", "--audio-id", "ranged", env=env)
-            compare_remux(options.ffprobe, auto, reference)
-            if not video_ranges or any(header is not None for header in video_ranges):
-                raise AssertionError(f"Unexpected probe without an MP4 MIME hint: {video_ranges}")
+            for name, expected in (("probe", None), ("other", None), ("parameter", "bytes=0-")):
+                video_ranges.clear()
+                output = folder / f"{name}.mkv"
+                run(options.cli, output, "--dash", f"{base_url}/{name}.mpd",
+                    "--video-id", "templated", "--audio-id", "ranged", env=env)
+                compare_remux(options.ffprobe, output, reference)
+                if video_ranges != [expected] * 3:
+                    raise AssertionError(f"Unexpected MP4 range mode for {name}: {video_ranges}")
             custom_output = folder / "custom-timescale.mp4"
             run(options.cli, custom_output, "--dash", f"{base_url}/static.mpd", "--video-only",
                 "--video-id", "templated", "--container", "mp4",
@@ -395,6 +400,11 @@ def check_dash(options, folder):
                 raise AssertionError("DASH Periods reset the output packet timeline")
 
             media_count = len(requested_media)
+            wrong_case = folder / "wrong-case.mkv"
+            expect_status(7, options.cli, wrong_case, "--dash", f"{base_url}/parameter.mpd",
+                          "--video-only", "--video-id", "Templated", env=env)
+            if wrong_case.exists() or len(requested_media) != media_count:
+                raise AssertionError("MIME normalization changed case-sensitive DASH representation IDs")
             for manifest in ("live", "protected"):
                 output = folder / f"{manifest}.mkv"
                 expect_status(8, options.cli, output, "--dash", f"{base_url}/{manifest}.mpd", env=env)
