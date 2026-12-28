@@ -72,6 +72,10 @@ request to the first video read, first packet submitted to FFmpeg, first media w
 start of file publication. The media write marks the first nonempty staging file write
 callback after packet submission. Matroska can buffer an entire cluster until the next
 keyframe or the trailer. The callback does not measure storage durability.
+The `written by download %` column counts the share of staging bytes written by the end
+of the last segment download. It counts writes from the first packet submission onward,
+including trailer writes and rewrites. A callback spanning the end of the download counts
+as a later write. This measures output activity and can differ from the final file size.
 These times exclude CSV export. Separate metrics cover planning and the times from the
 manifest request to the first submitted packet and to the start of file publication.
 The report also shows segment throughput through the last

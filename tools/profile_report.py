@@ -234,6 +234,7 @@ def report(args, trace):
     allocations = []
     storage = []
     intervals = defaultdict(list)
+    media_writes = []
     transfers = []
     last_dispatch = 0
     responses = Counter()
@@ -272,6 +273,7 @@ def report(args, trace):
             intervals[name].append((start, end))
         if name == "io.write" and e["bytes"] and "ffmpeg.write" in moments:
             moments.setdefault("first media write", start)
+            media_writes.append((end, e["bytes"]))
         if name == "ffmpeg.write":
             tracks[e["track"] - 1].submit(e)
             if owner[1] >= 0:
@@ -364,6 +366,10 @@ def report(args, trace):
         payload = sum(s.get("bytes", 0) for s in segments.values())
         if duration:
             print(f"Segment payload: {payload} bytes, {payload * 1000 / duration:.3f} MB/s over {duration / 1e6:.3f} ms")
+        if media_writes:
+            written = sum(size for _, size in media_writes)
+            early = sum(size for end, size in media_writes if end <= moments["last download"])
+            print(f"Staging writes by last download: {early}/{written} bytes ({100 * early / written:.2f}%)")
         if "output.publish" in moments:
             tail = moments["output.publish"] - moments["last download"]
             print(f"After last download to publication start: {tail / 1e6:.3f} ms")

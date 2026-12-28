@@ -151,7 +151,7 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
-                 "peak storage MiB", "block reuses")
+                 "peak storage MiB", "block reuses", "written by download %")
 
 
 def memory_peak(events):
@@ -173,6 +173,7 @@ def startup_times(path, kind, http=False):
     requests = []
     allocations = []
     storage = []
+    media_writes = []
     connections = []
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
@@ -189,6 +190,7 @@ def startup_times(path, kind, http=False):
             # short Matroska file may write its only cluster during the trailer.
             if name == "io.write" and "ffmpeg.write" in times and int(event["bytes"]):
                 times.setdefault("media", int(event["start_ns"]))
+                media_writes.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
                 stamp = int(event["start_ns"])
                 times[name] = min(stamp, times.get(name, stamp))
@@ -225,13 +227,17 @@ def startup_times(path, kind, http=False):
     origin = times["download.segment"]
     transfer_ns = last - origin
     publication_ns = times["output.publish"] - origin
+    written = sum(size for _, size in media_writes)
+    early = sum(size for end, size in media_writes if end <= last)
+    if not written:
+        raise AssertionError("no staging writes after packet submission")
     metrics = ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
                publication_ns / 1e6, (publication_ns - transfer_ns) / 1e6,
                payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
                busy / transfer_ns, peak, high / 1048576, times["planning"] / 1e6,
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
-               reserved / 1048576, reuses)
+               reserved / 1048576, reuses, 100 * early / written)
     if http:
         metrics += (sum(connections) if connections and min(connections) >= 0 else -1,)
     return metrics
@@ -397,6 +403,9 @@ def benchmark(args, root, source, kind, base, stock):
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
             summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", path)
+            share = metrics[TRACE_METRICS.index("written by download %")]
+            if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
+                raise AssertionError("staging write overlap differs from profile report")
             if args.avc and args.fixtures is None and kind != "hls" and args.seconds >= 2 and args.segment_ms >= 1000:
                 if "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
