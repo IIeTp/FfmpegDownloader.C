@@ -116,26 +116,34 @@ static size_t single_video(const struct fmd_session *session)
     return index;
 }
 
-static size_t video_positions(const struct fmd_input_data *video, size_t slots, size_t positions,
-                              size_t budget)
+static size_t audio_allowance(const struct fmd_input_data *video, size_t count, size_t slots, size_t positions)
 {
-    /* With aligned audio and video, half a window can already be occupied
-     * by video. Count the video fragments beyond that share, including the
-     * next request as video. Retain the conservative estimate on skewed
-     * timelines and when even half a window would exceed the allowance. */
-    size_t half = slots / 2;
-    if (half < 2 || video->assigned == 0 || video->largest_video_fragment > budget / half) {
-        return positions;
+    size_t budget = 16 * 1024 * 1024;
+    uint64_t bytes = video->largest_video_fragment;
+    if (bytes == 0 || video->assigned == 0 || video->assigned == count) {
+        return 0;
     }
+    size_t half = slots / 2;
     size_t assigned = video->segments[video->assigned - 1].media_assigned;
     size_t consumed = video->consumed_prefix == 0 ? 0 :
         video->segments[video->consumed_prefix - 1].media_assigned;
     size_t pending = assigned - consumed;
-    if (pending < half) {
-        return positions;
+    if (half >= 2 && pending >= half) {
+        /* Large fragments can leave half the workers idle for repeated
+         * windows. Require two windows of video before spending more RAM. */
+        bool large = bytes > budget / half;
+        bool extend = large && video->segments[count - 1].media_assigned / 2 >= slots;
+        if (extend) {
+            budget *= 2;
+        }
+        /* Count video beyond its existing half-window, including the next
+         * request as video. Keep the conservative charge on short plans. */
+        size_t extra = pending - half + 1;
+        if ((!large || extend) && extra < positions) {
+            positions = extra;
+        }
     }
-    size_t extra = pending - half + 1;
-    return extra < positions ? extra : positions;
+    return bytes <= budget / positions ? budget - (size_t)bytes * positions : 0;
 }
 
 static bool window_full(const struct fmd_session *session, size_t slots)
@@ -144,7 +152,7 @@ static bool window_full(const struct fmd_session *session, size_t slots)
     if (session->outstanding_media < window) {
         return false;
     }
-    enum { max_extra = 20, pair_budget = 16 * 1024 * 1024 };
+    enum { max_extra = 20 };
     size_t extra = session->outstanding_media - window;
     if (slots < 2 || !session->has_timeline || session->plan->input_count < 2 ||
         extra >= slots || extra >= max_extra || extra >= session->buffered_audio) {
@@ -157,13 +165,9 @@ static bool window_full(const struct fmd_session *session, size_t slots)
     size_t index = single_video(session);
     if (index != SIZE_MAX) {
         const struct fmd_input_data *video = &session->inputs[index];
-        size_t charged = video_positions(video, slots, positions, pair_budget);
-        if (video->largest_video_fragment != 0 && video->assigned < session->plan->inputs[index].segment_count &&
-            video->largest_video_fragment <= pair_budget / charged) {
-            size_t remaining = pair_budget - charged * (size_t)video->largest_video_fragment;
-            if (remaining > allowance) {
-                allowance = remaining;
-            }
+        size_t remaining = audio_allowance(video, session->plan->inputs[index].segment_count, slots, positions);
+        if (remaining > allowance) {
+            allowance = remaining;
         }
     }
     return positions * session->buffered_audio_bytes > (unsigned _BitInt(128))session->buffered_audio * allowance;
