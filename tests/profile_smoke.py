@@ -213,6 +213,34 @@ def check_concurrency():
             raise AssertionError(output.getvalue())
 
 
+def check_mux_stalls():
+    # Two readers block concurrently. Count one interval on the mux thread.
+    # The last dispatch splits a wait before the last request starts.
+    ms = 1000000
+    spans = {"wait.packet": [(1, 10)], "wait.segment": [(0, 5), (3, 8), (9, 12)],
+             "wait.window": [(0, 2), (3, 6), (7, 7)]}
+    for direct in (False, True):
+        source = spans if not direct else {"wait.window": spans["wait.window"], "wait.direct": [(1, 8), (9, 10)]}
+        intervals = {key: [(a * ms, b * ms) for a, b in values] for key, values in source.items()}
+        out = StringIO()
+        with redirect_stdout(out):
+            pipeline_activity(intervals, [(0, 12 * ms, 0), (4 * ms, 6 * ms, 1),
+                                          (6 * ms, 9 * ms, 1)], 5 * ms)
+        result = out.getvalue()
+        for expected in ("Mux and segment waits overlap: 8.000 ms",
+                         "4.000 ms during window waits, mean 1.50 active fetches",
+                         "4.000 ms after last dispatch"):
+            if expected not in result:
+                raise AssertionError(result)
+
+    # A worker can be waiting throughout output activity with no mux stall.
+    out = StringIO()
+    with redirect_stdout(out):
+        pipeline_activity({"wait.segment": [(0, ms)], "wait.packet": [(ms, 2 * ms)]}, [(0, ms, 0)], 0)
+    if "Mux and segment waits overlap" in out.getvalue():
+        raise AssertionError(out.getvalue())
+
+
 def check_pages(trace):
     count = 0
     for row in events(trace):
@@ -295,6 +323,7 @@ def main():
     check_manifest()
     check_rates()
     check_concurrency()
+    check_mux_stalls()
     with tempfile.TemporaryDirectory() as folder:
         check_startup(Path(folder) / "startup.csv")
         full = Path(folder) / "complete.csv"

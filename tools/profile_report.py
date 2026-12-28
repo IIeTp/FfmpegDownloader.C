@@ -113,7 +113,8 @@ def pipeline_activity(intervals, transfers, last_dispatch):
     previous = edges[0][0]
     active = Counter()
     peak = busy = total = 0
-    window = window_busy = packet = waiting = writing = overlap = 0
+    window = window_busy = packet = writing = overlap = 0
+    stalled = limited = limited_busy = finishing = 0
     for stamp, change, key, index in edges:
         dt = stamp - previous
         count = active["transport.fetch"]
@@ -125,8 +126,15 @@ def pipeline_activity(intervals, transfers, last_dispatch):
             window_busy += count * dt
         if active["wait.packet"]:
             packet += dt
-            if active["wait.segment"]:
-                waiting += dt
+        # A single-input mux waits for bytes in av_read_frame itself.
+        # With reader threads, overlapping waits count once per wall interval.
+        if active["wait.direct"] or (active["wait.packet"] and active["wait.segment"]):
+            stalled += dt
+            if active["wait.window"]:
+                limited += dt
+                limited_busy += count * dt
+            if last_dispatch:
+                finishing += max(0, stamp - max(previous, last_dispatch))
         if active["io.write"]:
             writing += dt
             if count:
@@ -153,7 +161,13 @@ def pipeline_activity(intervals, transfers, last_dispatch):
     if window:
         print(f"Full download window: {window / 1e6:.3f} ms, mean {window_busy / window:.2f} fetches active")
     if packet:
-        print(f"Mux packet wait: {packet / 1e6:.3f} ms, {waiting / 1e6:.3f} ms concurrent with a segment wait")
+        print(f"Mux packet wait: {packet / 1e6:.3f} ms")
+    if stalled:
+        print(f"Mux and segment waits overlap: {stalled / 1e6:.3f} ms")
+        if limited:
+            print(f"  {limited / 1e6:.3f} ms during window waits, mean {limited_busy / limited:.2f} active fetches")
+        if last_dispatch:
+            print(f"  {finishing / 1e6:.3f} ms after last dispatch")
     if writing:
         print(f"Output I/O: {writing / 1e6:.3f} ms, {overlap / 1e6:.3f} ms concurrent with segment fetches")
 
@@ -499,7 +513,8 @@ def report(args, trace):
             segments[owner].setdefault("published", end)
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
                     "mux", "ffmpeg.trailer", "download.finish", "io.close"):
-            intervals[name].append((start, end))
+            direct = name == "wait.segment" and role != "reader" and e["ffmpeg"] == "ffmpeg.read"
+            intervals["wait.direct" if direct else name].append((start, end))
         if not first_write.written:
             first_write.observe(name, e["thread"], e["wall_ns"], e["bytes"])
         if name == "io.write" and e["bytes"] and first_write.written:

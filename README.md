@@ -177,6 +177,12 @@ slots, assigned media awaiting consumption and buffered small audio fragments.
 Slots remain occupied until the scheduler processes a completion, including
 time spent on retries. The HTTP activity counts only time in the transport.
 The report uses elapsed time to weight the averages during full-window waits.
+It also shows when the mux thread waits for packets while at least one
+reader waits for segment data. With one input, the equivalent is waiting for
+bytes during a packet read on the mux thread. Overlapping waits count
+once. The breakdown shows how much coincides with a full scheduler window,
+the mean number of active fetches then, and how much occurs after the last
+dispatch. These overlaps do not establish which request caused the stall.
 Peaks refer to the recorded snapshots. Use `--segment` to see the snapshot
 for an individual dispatch.
 The benchmark's `--startup` table includes video input wait time (input zero,
