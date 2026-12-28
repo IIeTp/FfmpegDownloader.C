@@ -520,7 +520,6 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
             if (input->demand == ordinal) {
                 input->demand = SIZE_MAX;
                 ++input->demand_generation;
-                fmd_signal(&session->changed);
             }
             fmd_unlock(&session->mutex);
             return 1;
@@ -528,7 +527,11 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
         if (input->demand != demand) {
             input->demand = demand;
             ++input->demand_generation;
-            fmd_signal(&session->changed);
+            /* The scheduler can only act on an unassigned ordinal. A reader
+             * waiting for the next block still records demand for publish(). */
+            if (input->assigned <= demand) {
+                fmd_signal(&session->changed);
+            }
         }
         if (!wait) {
             fmd_unlock(&session->mutex);
