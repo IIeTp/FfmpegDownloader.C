@@ -685,6 +685,8 @@ def check_pages(trace):
         if row["segment"] != index + 1 or row["input"] != 1:
             raise AssertionError("incorrect source across pages")
         if offset == 0:
+            if row["bytes"] != ((1 << 64) - 1) >> (index % 64) or row["status"] != -index:
+                raise AssertionError("incorrect unsigned byte count or signed status")
             if index % 2:
                 valid = row["accepted_offset"] == index and row["http_status"] == 206
             else:

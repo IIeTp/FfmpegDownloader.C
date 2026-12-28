@@ -111,6 +111,22 @@ static uint64_t now(clockid_t id)
     return (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
 }
 
+/* Build adjacent unsigned CSV fields from right to left, including the
+ * trailing comma. One uint64_t needs at most 20 digits. */
+static const char *columns(char *end, const uint64_t *values, size_t count)
+{
+    *end = '\0';
+    while (count != 0) {
+        uint64_t value = values[--count];
+        *--end = ',';
+        do {
+            *--end = (char)('0' + value % 10);
+            value /= 10;
+        } while (value != 0);
+    }
+    return end;
+}
+
 static void export_profile(void)
 {
     locks = false;
@@ -135,9 +151,13 @@ static void export_profile(void)
             const struct fmd_event *e = &p->slots[i].event;
             if (e->wall == UINT64_MAX)
                 atomic_store(&incomplete, true);
-            fprintf(file, "%zu,%zu,%zu,%s,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%zu,%zu,%zu,%" PRIu64 ",%d",
-                    p->thread, p->first + i, e->parent, e->name, e->function, e->start - origin, e->wall, e->cpu,
-                    e->owner.input, e->owner.segment, e->owner.track, e->bytes, e->status);
+            const uint64_t ids[] = {p->thread, p->first + i, e->parent};
+            const uint64_t data[] = {e->start - origin, e->wall, e->cpu, e->owner.input,
+                                     e->owner.segment, e->owner.track, e->bytes};
+            enum { id_count = sizeof(ids) / sizeof(*ids), data_count = sizeof(data) / sizeof(*data) };
+            char a[21 * id_count + 1], b[21 * data_count + 1];
+            fprintf(file, "%s%s,%s,%s%d", columns(a + sizeof(a) - 1, ids, id_count), e->name, e->function,
+                    columns(b + sizeof(b) - 1, data, data_count), e->status);
             bool root = p->thread == 1 && p->first + i == 1;
             if (e->detail == BASIC && !root) {
                 /* Packet, HTTP, process, attempt, demux position and queue. */

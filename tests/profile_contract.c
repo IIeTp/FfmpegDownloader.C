@@ -68,6 +68,8 @@ int main(int argc, char **argv)
     }
     for (int i = 0; i < 10000; ++i) {
         FMD_SCOPE("outer", .input = 1, .segment = (size_t)i + 1);
+        /* Exercise the full range of unsigned field widths, including UINT64_MAX. */
+        FMD_VALUES(UINT64_MAX >> (i % 64), -i);
         nested(i);
         if (i % 2 == 0) {
             fmd_profile_packet(fmd_scope_, 1, i, i, 5, 1, 1000, i * 2);
