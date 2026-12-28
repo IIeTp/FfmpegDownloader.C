@@ -105,7 +105,7 @@ def check_startup(path):
                 "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1,
                 "pre-packet bytes": -1, "unread at packet %": -1,
                 "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0,
-                "written at half %": -1, "midpoint lag ms": -1,
+                "written at half %": -1, "midpoint lag ms": -1, "segment waits": 0, "repeat waits": -1,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
@@ -137,6 +137,27 @@ def check_startup(path):
         2, 1750, 0.15
     ]:
         raise AssertionError(first)
+    if first["segment waits"] != 2 or first["repeat waits"] != -1:
+        raise AssertionError("incorrect wait counts without event IDs")
+    # Interleaved threads have separate ID sequences. A different parent,
+    # input, segment or an intervening operation interrupts a series.
+    indexed = "".join(line + (",id,parent" if i == 0 else ",,") + "\n"
+                      for i, line in enumerate(sample.splitlines()))
+    indexed += """3,wait.segment,1,1,10,100,0,0,2,1
+4,wait.segment,1,1,10,100,0,0,2,1
+3,wait.segment,1,1,10,110,0,0,3,1
+4,wait.segment,1,1,10,110,0,0,3,1
+3,wait.segment,1,1,10,120,0,0,4,1
+3,wait.segment,2,1,10,130,0,0,5,1
+3,wait.segment,2,2,10,140,0,0,6,1
+3,wait.segment,2,2,10,150,0,0,7,0
+3,io.copy,2,2,10,160,0,1,8,0
+3,wait.segment,2,2,10,170,0,0,9,0
+"""
+    path.write_text(indexed + footer)
+    repeated = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if repeated["segment waits"] != 9 or repeated["repeat waits"] != 3:
+        raise AssertionError("incorrect consecutive segment waits")
     more = """1,io.write,0,0,200000,2500000,0,100
 1,io.write,0,0,100000,3000000,1,0
 1,io.write,0,0,600000,3500000,0,500
@@ -569,7 +590,11 @@ def check_http_details(trace):
             root = 3 * i + 1
             writer.writerow(dict(scope, id=root, parent=0, operation=name))
             writer.writerow(dict(scope, id=root + 1, parent=root, operation="io.read"))
-            writer.writerow(dict(scope, id=root + 2, parent=root + 1, operation="wait.segment"))
+            wait = dict(scope, id=root + 2, parent=root + 1, operation="wait.segment")
+            if name == "ffmpeg.read":
+                writer.writerow(dict(wait, wall_ns=1000))
+                wait.update(id=root + 3, start_ns=start + 1000, wall_ns=duration - 1000)
+            writer.writerow(wait)
             start += duration
         dest.write("# complete\n")
     report = Path(__file__).parents[1] / "tools/profile_report.py"
@@ -582,6 +607,7 @@ def check_http_details(trace):
     for detail in ("max TTFB 0.003 ms (1 new connection)", "800 bytes in 0.008 ms (100.000 MB/s)",
                    "TLS setup: median 0.001 ms, max 0.001 ms (1 request)",
                    "Blocked before first block 0.006 ms, after first block 0.002 ms",
+                   "Segment waits: 5, consecutive repeats: 1", "Consecutive repeats: 1",
                    "Input 0 open and probe: 0 bytes in 0.004 ms, including 0.004 ms waiting for segments",
                    "Reader waits by operation: ffmpeg.open 0.001 ms, ffmpeg.probe 0.003 ms, ffmpeg.read 0.004 ms"):
         if detail not in text:

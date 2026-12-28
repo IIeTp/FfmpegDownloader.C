@@ -307,6 +307,11 @@ including any initialization), scheduler window wait time, peak pending media
 and mean free slots during window waits. These waits can overlap. A free-slot
 mean of -1 indicates no window waits or a trace without slot counts. Older
 traces also report -1 for peak pending media.
+Across all inputs, `segment waits` counts waits for payload data. The subset
+`repeat waits` immediately follows another wait for the same input and segment
+under the same parent on the same thread, with no intervening trace event.
+This includes timed cancellation polls. The report breaks these counts down
+by input. Traces without event or parent IDs give -1 for repeats.
 The three `video open+probe` columns count bytes copied into FFmpeg, total
 elapsed time, and time blocked on segment data within `ffmpeg.open` and
 `ffmpeg.probe` for input zero. They include initialization, read-ahead and

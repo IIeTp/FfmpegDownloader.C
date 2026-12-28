@@ -609,6 +609,13 @@ class QueueStats:
                   f"pending media, {self.audio / self.blocked:.2f} buffered small audio")
 
 
+def repeat_wait(previous, thread, event_id, parent, owner):
+    """Consecutive waits for the same payload in the same call, including timed polls."""
+    expected = previous.get(thread)
+    previous[thread] = (event_id + 1, parent, owner)
+    return expected == (event_id, parent, owner)
+
+
 def split_waits(index, waits, segments):
     """Split only time spent blocked, even across a series of short waits."""
     before = body = buffer = later = unknown = 0
@@ -670,6 +677,8 @@ def report(args, trace):
     handshakes = []
     allocations = []
     reader_waits = defaultdict(list)
+    previous_wait = {}
+    repeats = Counter()
     storage = []
     intervals = defaultdict(list)
     media_writes = []
@@ -776,6 +785,9 @@ def report(args, trace):
             if owner[0] >= 0 and owner[1] >= 0:
                 reader_waits[owner[0]].append((start, end, owner[1]))
                 input_waits[owner[0]][e["ffmpeg"] or "other"] += end - start
+                if repeat_wait(previous_wait, e["thread"], e["id"], e["parent"], owner):
+                    repeats[owner[0]] += 1
+                    segments[owner]["repeats"] = segments[owner].get("repeats", 0) + 1
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "buffer.alloc" and not e["status"]:
             allocations.append((end, e["bytes"], owner))
@@ -924,6 +936,7 @@ def report(args, trace):
         describe_readiness(rows)
         if index in reader_waits:
             parts = split_waits(index, reader_waits[index], segments)
+            print(f"  Segment waits: {len(reader_waits[index])}, consecutive repeats: {repeats[index]}")
             labels = ("before worker", "worker to bytes", "bytes to publish", "after first block", "unknown")
             print(f"  Reader blocked {sum(parts) / 1e6:.3f} ms: " + ", ".join(
                 f"{label} {duration / 1e6:.3f}" for label, duration in zip(labels, parts)))
@@ -972,6 +985,8 @@ def report(args, trace):
                     count = s["new_connections"]
                     detail += f" ({count} new connection{'s' if count != 1 else ''})"
             print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms{detail}")
+            if s.get("repeats"):
+                print(f"  Consecutive repeats: {s['repeats']}")
             if args.by_concurrency and s["wait"]:
                 current, later, earlier = delivery.get((i, n), (0, 0, 0))
                 print(f"  Input bytes during waits: {current} requested, {later} later, {earlier} earlier")
