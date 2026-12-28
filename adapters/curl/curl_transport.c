@@ -1,4 +1,5 @@
-#include "curl_transport.h"
+#include "ffmpeg_downloader_curl.h"
+#include "multi.h"
 #include "manifest.h"
 #include "profile.h"
 
@@ -15,10 +16,13 @@ enum { IDLE_HANDLES = 32, MAX_REDIRECTS = 8 };
 
 struct curl_adapter {
     _Atomic(CURL *) idle[IDLE_HANDLES];
-    const char *test_ca_file;
+    struct fmd_curl_options options;
+    struct curl_loop loop;
 };
 
 struct curl_fetch {
+    struct curl_loop *loop;
+    bool require_http2;
     CURL *easy;
     const struct fmd_request *request;
     const struct fmd_receiver *receiver;
@@ -92,6 +96,13 @@ static bool redirect_status(unsigned int response)
 
 static enum fmd_status announce_response(struct curl_fetch *fetch)
 {
+    if (fetch->require_http2) {
+        long version = 0;
+        if (curl_easy_getinfo(fetch->easy, CURLINFO_HTTP_VERSION, &version) != CURLE_OK ||
+            version != CURL_HTTP_VERSION_2_0) {
+            return FMD_UNSUPPORTED;
+        }
+    }
     long status = 0;
     if (curl_easy_getinfo(fetch->easy, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status < 0 || status > 999) {
         return FMD_HTTP_ERROR;
@@ -405,7 +416,11 @@ static enum fmd_status configure_request(struct curl_fetch *fetch, const char *u
     const char *proxy = options != NULL && options->proxy_url != NULL ? options->proxy_url : "";
     const char *agent = options != NULL && options->user_agent != NULL ? options->user_agent : "aria2";
     bool verify_tls = options == NULL || !options->disable_tls_verification;
+    long version = fetch->require_http2 ? CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE :
+        fetch->loop ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
     if ((configured = curl_easy_setopt(easy, CURLOPT_URL, url)) != CURLE_OK ||
+        (configured = curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, version)) != CURLE_OK ||
+        (configured = curl_easy_setopt(easy, CURLOPT_PIPEWAIT, fetch->loop ? 1L : 0L)) != CURLE_OK ||
         (configured = curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https")) != CURLE_OK ||
         (configured = curl_easy_setopt(easy, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L)) != CURLE_OK ||
         (configured = curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L)) != CURLE_OK ||
@@ -451,7 +466,8 @@ static enum fmd_status fetch_response(struct curl_fetch *fetch, char **redirect,
     CURLcode result;
     {
         FMD_SCOPE("http.perform");
-        result = curl_easy_perform(fetch->easy);
+        result = fetch->loop ? fmd_curl_loop_perform(fetch->loop, fetch->easy, fetch->receiver) :
+            curl_easy_perform(fetch->easy);
 #ifdef FMD_PROFILE
         if (fmd_scope_.event != NULL) {
             const CURLINFO keys[] = {CURLINFO_NAMELOOKUP_TIME_T, CURLINFO_CONNECT_TIME_T,
@@ -478,6 +494,9 @@ static enum fmd_status fetch_response(struct curl_fetch *fetch, char **redirect,
             response_status >= 200)) {
             fetch->status = announce_response(fetch);
         }
+    }
+    if (fetch->status == FMD_UNSUPPORTED && fetch->require_http2 && !fetch->sink_failed) {
+        return curl_error(error, FMD_UNSUPPORTED, "The server did not negotiate HTTP/2");
     }
     if (redirect_status(fetch->http_status)) {
         *redirect = resolve_redirect(fetch->easy);
@@ -530,13 +549,12 @@ static enum fmd_status fetch_url(void *context, const struct fmd_request *reques
     if (easy == NULL) {
         return curl_error(error, FMD_OUT_OF_MEMORY, "Could not allocate an HTTP request");
     }
-    /* A benchmark child can trust its temporary loopback certificate.
-     * curl_easy_reset clears this option between requests. */
-    if (adapter->test_ca_file != NULL && *adapter->test_ca_file != '\0') {
-        CURLcode trust = curl_easy_setopt(easy, CURLOPT_CAINFO, adapter->test_ca_file);
+    /* curl_easy_reset clears the trust store between requests. */
+    if (adapter->options.ca_file != NULL && *adapter->options.ca_file != '\0') {
+        CURLcode trust = curl_easy_setopt(easy, CURLOPT_CAINFO, adapter->options.ca_file);
         if (trust != CURLE_OK) {
             curl_easy_cleanup(easy);
-            return curl_error(error, classify_curl(trust), "Could not configure the test certificate");
+            return curl_error(error, classify_curl(trust), "Could not configure the CA file");
         }
     }
     CURLcode cookie_engine = curl_easy_setopt(easy, CURLOPT_COOKIEFILE, "");
@@ -552,7 +570,12 @@ static enum fmd_status fetch_url(void *context, const struct fmd_request *reques
         struct curl_slist *headers = NULL;
         char *cookie = NULL;
         status = request_headers(request, hop == 0 || same_origin(request->url, url), &headers, &cookie);
-        struct curl_fetch fetch = { .easy = easy, .request = request, .receiver = receiver, .range_end = range_end };
+        bool require_http2 = adapter->options.http_version == FMD_CURL_HTTP_2;
+        bool multiplex = require_http2 || (adapter->loop.multi && curl_strnequal(url, "https://", 8));
+        struct curl_fetch fetch = {
+            .easy = easy, .request = request, .receiver = receiver, .range_end = range_end,
+            .loop = multiplex ? &adapter->loop : NULL, .require_http2 = require_http2
+        };
         if (status == FMD_OK) {
             status = configure_request(&fetch, url, request->has_range || request->probe_range ? range : NULL,
                                        headers, cookie, error);
@@ -588,7 +611,17 @@ static enum fmd_status fetch_url(void *context, const struct fmd_request *reques
 
 enum fmd_status fmd_curl_open(struct fmd_transport *transport, struct fmd_error *error)
 {
-    struct curl_adapter *adapter = malloc(sizeof(*adapter));
+    return fmd_curl_open_with_options(transport, NULL, error);
+}
+
+enum fmd_status fmd_curl_open_with_options(struct fmd_transport *transport,
+                                            const struct fmd_curl_options *options, struct fmd_error *error)
+{
+    if (!transport || (options && options->http_version != FMD_CURL_AUTO &&
+                       options->http_version != FMD_CURL_HTTP_1_1 && options->http_version != FMD_CURL_HTTP_2)) {
+        return curl_error(error, FMD_INVALID_ARGUMENT, "Invalid curl transport options");
+    }
+    struct curl_adapter *adapter = calloc(1, sizeof(*adapter));
     if (adapter == NULL) {
         return curl_error(error, FMD_OUT_OF_MEMORY, "Could not allocate the HTTP adapter");
     }
@@ -598,7 +631,23 @@ enum fmd_status fmd_curl_open(struct fmd_transport *transport, struct fmd_error 
         enum fmd_status status = initialized == CURLE_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
         return curl_error(error, status, "Could not initialize libcurl");
     }
-    adapter->test_ca_file = getenv("FMD_TEST_HTTPS_CA_FILE");
+    if (options) {
+        adapter->options = *options;
+    }
+    bool require_http2 = adapter->options.http_version == FMD_CURL_HTTP_2;
+    const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
+    bool http2 = version && (version->features & CURL_VERSION_HTTP2);
+    if (require_http2 && !http2) {
+        curl_global_cleanup();
+        free(adapter);
+        return curl_error(error, FMD_UNSUPPORTED, "libcurl was built without HTTP/2");
+    }
+    if (http2 && adapter->options.http_version != FMD_CURL_HTTP_1_1 &&
+        !fmd_curl_loop_start(&adapter->loop, require_http2)) {
+        curl_global_cleanup();
+        free(adapter);
+        return curl_error(error, FMD_SYSTEM_ERROR, "Could not start the HTTP/2 transport");
+    }
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
         atomic_init(&adapter->idle[i], NULL);
     }
@@ -609,6 +658,9 @@ enum fmd_status fmd_curl_open(struct fmd_transport *transport, struct fmd_error 
 void fmd_curl_close(const struct fmd_transport *transport)
 {
     struct curl_adapter *adapter = transport->context;
+    if (adapter->loop.multi) {
+        fmd_curl_loop_stop(&adapter->loop);
+    }
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
         CURL *easy = atomic_load(&adapter->idle[i]);
         if (easy != NULL) {

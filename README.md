@@ -163,9 +163,9 @@ data first.
 The scheduler still reports dispatches in plan priority order. Actual HTTP
 request order depends on worker scheduling. Live runtime settings skip this step.
 
-The curl test client keeps up to 32 idle handles to reuse connections between bursts. The
-application controls connection pooling in its own transport. The plan's parallelism limits
-active segment fetches independently of this cache.
+The [curl adapter](#optional-libcurl-transport) reuses up to 32 idle easy handles
+between bursts and shares connections across HTTP/2 streams. Segment parallelism
+limits active fetches independently of connection reuse.
 For FFmpeg comparisons, pass `--reference-runtime` with the reference build's shared library
 directory. A single executable built for both ABIs can be used as both runners. The same
 `ffprobe` checks both outputs. Use the same filesystem and Release builds with tracing disabled
@@ -562,6 +562,62 @@ Use `fmd_validate_plan` to check a prepared plan before any network or output I/
 
 Adjacent segments with the same `sequence` share a demux group. Put any initialization segment first in its group. The first segment can override the input's default format with `has_group_format` and `group_format`. An explicit `FMD_INPUT_AUTO` probes the group's bytes. Alternatively, set `group_demuxer` to an exact lowercase stock FFmpeg name supported for direct media input through custom AVIO (`mov`, `mp4`, `mpegts`, `webvtt`, `srt`, `ass`, `matroska`, `webm`, `aac`, `mp3`, `flac` or `wav`). FFmpeg receives the group's bytes from RAM. Nested URL opens are rejected.
 
+### Optional libcurl transport
+
+Enable `-DFMD_BUILD_CURL_ADAPTER=ON` and link the CMake target
+`ffmpeg_downloader_curl` for a ready-to-use transport. This also builds
+the manifest adapter. The core library and its ABI remain independent of
+libcurl. Applications that supply their own `fetch` control their HTTP
+version and connection pool themselves.
+
+| CLI `--http-version` | C option | Request policy |
+|---|---|---|
+| `auto` (default) | `FMD_CURL_AUTO` | Negotiate HTTP/2 over HTTPS when available. Use HTTP/1.1 for plain HTTP and when the server or libcurl lacks HTTP/2 support. |
+| `1.1` | `FMD_CURL_HTTP_1_1` | Use HTTP/1.1 with parallel, reusable connections. |
+| `2` | `FMD_CURL_HTTP_2` | Require HTTP/2 on every hop. Plain HTTP requires a server that accepts h2c prior knowledge. |
+
+After loading FFmpeg, use one transport for the manifest and all its segments.
+
+```c
+#include "ffmpeg_downloader_curl.h"
+#include "ffmpeg_downloader_manifest.h"
+
+enum fmd_status download_hls(const char *url, const char *path, struct fmd_error *error)
+{
+    struct fmd_transport transport;
+    const struct fmd_curl_options http = { .http_version = FMD_CURL_AUTO };
+    enum fmd_status status = fmd_curl_open_with_options(&transport, &http, error);
+    if (status != FMD_OK) {
+        return status;
+    }
+    const struct fmd_manifest_options options = {
+        .kind = FMD_HLS, .url = url, .transport = &transport, .parallelism = 20,
+        .output_path = path, .container = "matroska"
+    };
+    status = fmd_run_manifest(&options, error);
+    fmd_curl_close(&transport);
+    return status;
+}
+```
+
+`fmd_curl_open(&transport, error)` selects the same defaults. The adapter needs
+libcurl 7.85 or newer. Explicit mode `2` returns `FMD_UNSUPPORTED` at open if
+libcurl lacks HTTP/2. A server that only speaks HTTP/1.1 can reject the TLS
+handshake or return a response that the adapter rejects in this mode.
+
+`parallelism` limits active segment fetches. Compatible requests to the
+same origin can share one HTTP/2 connection. Forced HTTP/2 limits connections
+to one per host and queues requests above the peer's stream limit. Automatic
+mode lets libcurl open additional connections when needed. Separate hosts,
+redirects or different proxy or TLS settings can require more connections.
+
+The adapter uses one libcurl multi loop per HTTP/2-capable transport.
+Receiver callbacks on this loop deliver bytes directly to the downloader.
+Keep callbacks short because blocking one can delay other streams. Keep an
+optional `ca_file` path valid until close. Close the transport after the last
+run returns. The test CLI also accepts `FMD_TEST_HTTPS_CA_FILE` for loopback
+certificates.
+
 ## Configure tracks in a prepared plan
 
 `fmd_plan.tracks` selects streams and sets their order within each media type. The muxer writes video tracks first, then audio tracks, subtitles and attachments (including cover art). Preset-selected tracks follow the same rule. Several tracks can refer to the same physical input. The zero-initialized selector uses FFmpeg's automatic stream selection for the requested media type. Set `has_stream_index=true` to select a specific `stream_index`, including index zero. Set `title` and `language` on each track. An omitted language keeps the source value or uses `und` when the source has none.
@@ -685,17 +741,23 @@ Build the optional `ffmpeg_downloader_manifest` target with `-DFMD_BUILD_MANIFES
 
 With `BUILD_TESTING=ON`, CTest runs the custom-transport, scheduler and retry contract checks. Tests use Python and `ffmpeg`.
 
-Pass `-DFMD_BUILD_CURL_TESTS=ON` to build the manifest adapter, test CLI and HLS/DASH loopback tests. The CLI requires libcurl 7.85+ and `ffprobe`. For a Windows curl SDK, pass `-DFMD_CURL_ROOT=<libcurl-sdk>`. Set `FMD_TEST_FFMPEG_DIR` to the FFmpeg shared library directory when running the test CLI directly. CTest supplies this setting for the loopback tests.
+Pass `-DFMD_BUILD_CURL_TESTS=ON` to build the curl and manifest adapters, test CLI and HLS/DASH loopback tests. The CLI requires libcurl 7.85+ and `ffprobe`. For a Windows curl SDK, pass `-DFMD_CURL_ROOT=<libcurl-sdk>`. Set `FMD_TEST_FFMPEG_DIR` to the FFmpeg shared library directory when running the test CLI directly. CTest supplies this setting for the loopback tests.
 
 List additional test runtimes in `FMD_FFMPEG_TEST_RUNTIME_DIRS`, using `bin` directories on Windows and SDK prefixes with `bin` and `lib` on Linux and macOS. CTest runs the same downloader shared library and test executable against every runtime and logs their SHA-256 hashes.
+
+With Node.js and OpenSSL available on Unix, the `http2-smoke` test starts a
+local server that waits for 20 simultaneous segment requests on one HTTP/2
+connection. It checks HTTP/1.1 fallback, cancellation, a smaller stream limit
+and the resulting MKV packet hashes and timestamps. It skips if libcurl
+lacks HTTP/2 support.
 
 On Windows, [build-lean-curl.ps1](tools/build-lean-curl.ps1) builds the optional HTTP/1.1 test SDK with Schannel and the OS certificate store. It accepts unpacked [curl 8.24.0 source](https://github.com/curl/curl/releases/tag/curl-8_24_0) and paths to the MinGW Clang, Make and windres executables. Use its install directory as `FMD_CURL_ROOT`.
 
 ```sh
 ffmpeg-downloader hls.mkv --hls https://example.com/master.m3u8 \
-    --parallel 20 --container matroska --mux-option cluster_size_limit=131072
+    --http-version auto --parallel 20 --container matroska --mux-option cluster_size_limit=131072
 ffmpeg-downloader dash.mkv --dash https://example.com/stream.mpd --video-id v1 --audio-id a1 \
-    --parallel 20 --container matroska --mux-option cluster_size_limit=131072
+    --http-version auto --parallel 20 --container matroska --mux-option cluster_size_limit=131072
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 

@@ -29,6 +29,10 @@ enum fmd_status fmd_wait_for_mux_media(struct fmd_session *session, struct fmd_e
 struct transfer_sink {
     struct fmd_session *session;
     size_t input_index;
+#ifdef FMD_PROFILE
+    /* A multiplexing transport can deliver callbacks on its own I/O thread. */
+    struct fmd_owner owner;
+#endif
     struct fmd_ready_segment *segment;
     struct fmd_buffer buffer;
     enum fmd_status error;
@@ -200,7 +204,8 @@ static enum fmd_status begin_body(void *opaque, const struct fmd_response *respo
         sink->streaming = sink->can_stream && response->etag != NULL;
         FMD_SCOPE(!sink->can_stream ? "response.buffered" :
                   sink->streaming ? "response.range" :
-                  response->http_status == 200 ? "response.whole" : "response.untagged");
+                  response->http_status == 200 ? "response.whole" : "response.untagged",
+                  .input = sink->owner.input, .segment = sink->owner.segment);
         sink->body_length = response->has_range ? response->range_end - response->range_start + 1 :
             (response->has_content_length ? response->content_length : 0);
         if (sink->streaming) {
@@ -326,7 +331,7 @@ static struct fmd_block *allocate_block(const struct transfer_sink *sink)
 static enum fmd_status append_body(void *opaque, const void *data, size_t length)
 {
     struct transfer_sink *sink = opaque;
-    FMD_SCOPE("download.receive");
+    FMD_SCOPE("download.receive", .input = sink->owner.input, .segment = sink->owner.segment);
     FMD_VALUES(length, 0);
     struct fmd_buffer *buffer = &sink->buffer;
     if (sink->error != FMD_OK) {
@@ -444,6 +449,9 @@ void fmd_download_worker(void *opaque)
         }
         struct transfer_sink sink = {
             .session = session, .input_index = work.input, .segment = ready, .can_stream = can_stream,
+#ifdef FMD_PROFILE
+            .owner = { .input = request.input_index + 1, .segment = work.ordinal + 1 },
+#endif
             .expected_length = request.has_range && request.range_length != 0 ? request.range_length :
                 request.expected_length
         };

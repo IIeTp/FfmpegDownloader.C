@@ -105,7 +105,8 @@ def main():
         expected.remove(root / "src" / "profile.c")
     testing = cmake_option(cache, "BUILD_TESTING")
     curl_tests = cmake_option(cache, "FMD_BUILD_CURL_TESTS")
-    manifest_adapter = cmake_option(cache, "FMD_BUILD_MANIFEST_ADAPTER") or curl_tests
+    curl_adapter = cmake_option(cache, "FMD_BUILD_CURL_ADAPTER") or curl_tests
+    manifest_adapter = cmake_option(cache, "FMD_BUILD_MANIFEST_ADAPTER") or curl_adapter
     if testing:
         if cmake_option(cache, "FMD_PROFILE"):
             expected.add(root / "tests" / "profile_contract.c")
@@ -119,8 +120,10 @@ def main():
             expected.add(root / "tests" / "manifest_contract.c")
             if os.name != "nt":
                 expected.add(root / "tests" / "manifest_memory.c")
+    if curl_adapter:
+        expected.update((root / "adapters" / "curl").glob("*.c"))
     if curl_tests:
-        expected.update((main_source, root / "tests" / "curl_transport.c"))
+        expected.add(main_source)
     observed = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in entries}
     if not expected or expected != observed:
         raise SystemExit(f"Unexpected compilation database. Missing: {expected - observed}, extra: {observed - expected}")
