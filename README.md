@@ -85,6 +85,14 @@ This also applies to H.264 with one AAC stream if its first indexed packet prece
 the end of that span. FFmpeg still checks stream parameters.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
 HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
+With `--source-MBps` above zero, each measured run records how many response
+body bytes and chunks the server scheduled, including playlists and initialization.
+`source busy ms` is the sum of those reservations at the selected rate.
+`source gap ms` counts time between reservations with no data scheduled on the
+shared link, including any gaps for requests, connections and server scheduling.
+It excludes time before the first reservation, time after the last and pauses
+between runs. These are server-side timings. Socket delivery and file publication
+can finish later.
 The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
 With a single input starting directly with media, such as a transport stream playlist,
 the scheduler can dispatch the first segment while it starts the remaining workers.

@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (events, manifest_activity, mean_capacity, packet_delay, pipeline_activity, QueueStats, read_ahead,
                             ReaderBatches, receive_rates, split_waits, StagingWrites, startup_delivery, tail_activity,
                             unread_payloads)
-from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times, video_connections
+from manifest_bench import (check_source_activity, http_usage, paired_timing, run_order, sample_labels, SourceActivity,
+                            SOURCE_METRICS, startup_times, video_connections)
 
 
 def check_pairs():
@@ -55,6 +56,30 @@ def check_usage():
     args.http = False
     if sample_labels(args) != ("wall ms", "cpu ms"):
         raise AssertionError("memory transport does not collect child usage")
+
+
+def check_reservations():
+    activity = SourceActivity()
+    # Two consecutive reservations, a gap of 2 ms and a final partial chunk.
+    activity.record(1000, 1001000, 10000)
+    activity.record(1001000, 2001000, 10000)
+    activity.record(4001000, 4401000, 4000)
+    row = dict(zip(SOURCE_METRICS, activity.take(), strict=True))
+    if row != {"source bytes": 24000, "source chunks": 3, "source busy ms": 2.4, "source gap ms": 2.0}:
+        raise AssertionError(row)
+    # Exclude the pause between processes from the next measurement.
+    activity.record(10000000, 11000000, 10000)
+    if activity.take() != (10000, 1, 1.0, 0.0):
+        raise AssertionError("source reservations leaked into the next run")
+    rows = [dict(operation="manifest.fetch", bytes="10"), dict(operation="download.segment", bytes="1025")]
+    # Round up each reservation separately at 3 MB/s, including the final one-byte chunk.
+    check_source_activity(rows, (1035, 3, (3334 + 341334 + 334) / 1e6, 0), 1, 3)
+    for startup in (False, True):
+        args = SimpleNamespace(http=True, startup=startup, source_mbps=0)
+        original = sample_labels(args)
+        args.source_mbps = 10
+        if sample_labels(args) != original + SOURCE_METRICS:
+            raise AssertionError("missing source statistics")
 
 
 def check_startup(path):
@@ -536,6 +561,7 @@ def check_submission_timing(trace):
 def main():
     check_pairs()
     check_usage()
+    check_reservations()
     check_tail()
     check_packet_delay()
     check_queue()

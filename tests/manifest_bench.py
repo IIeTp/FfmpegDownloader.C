@@ -60,11 +60,40 @@ def files_for(folder, kind):
     return sorted(item for pattern in patterns for item in folder.glob(pattern))
 
 
+SOURCE_METRICS = ("source bytes", "source chunks", "source busy ms", "source gap ms")
+
+
+class SourceActivity:
+    """Accounting for one process on the loopback server's shared link."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.size = self.chunks = self.busy = self.gaps = self.end = 0
+
+    def record(self, start, end, size):
+        # Called inside the same critical section that reserves the chunk.
+        if self.chunks:
+            self.gaps += start - self.end
+        self.busy += end - start
+        self.size += size
+        self.chunks += 1
+        self.end = end
+
+    def take(self):
+        with self.lock:
+            if not self.chunks:
+                raise AssertionError("no response body reservations on the simulated link")
+            sample = self.size, self.chunks, self.busy / 1e6, self.gaps / 1e6
+            self.size = self.chunks = self.busy = self.gaps = self.end = 0
+            return sample
+
+
 @contextmanager
-def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0, chunk_kib=16):
+def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0, chunk_kib=16,
+          *, activity=None):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
-    line = Lock()
+    line = activity.lock if activity else Lock()
     available_ns = 0
     chunk_bytes = chunk_kib * 1024
 
@@ -73,8 +102,11 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
         # connections can queue the next chunk even if this thread wakes up late.
         nonlocal available_ns
         with line:
-            available_ns = max(available_ns, time.monotonic_ns()) + (length * 1000 + source_mbps - 1) // source_mbps
+            start = max(available_ns, time.monotonic_ns())
+            available_ns = start + (length * 1000 + source_mbps - 1) // source_mbps
             due = available_ns
+            if activity:
+                activity.record(start, due, length)
         delay = due - time.monotonic_ns()
         if delay > 0:
             time.sleep(delay / 1e9)
@@ -210,6 +242,18 @@ def memory_peak(events):
     if live:
         raise AssertionError(f"{live} bytes of segment storage outstanding")
     return high
+
+
+def check_source_activity(rows, sample, chunk_kib, rate):
+    """Reconstruct the server reservations from completed client requests."""
+    sizes = [int(row["bytes"]) for row in rows if row["operation"] in ("manifest.fetch", "download.segment")]
+    chunk = chunk_kib * 1024
+    counts = [divmod(size, chunk) for size in sizes]
+    chunks = sum(full + bool(part) for full, part in counts)
+    full_ns = (chunk * 1000 + rate - 1) // rate
+    total_ns = sum(full * full_ns + (part * 1000 + rate - 1) // rate for full, part in counts)
+    if sample[:3] != (sum(sizes), chunks, total_ns / 1e6) or sample[3] < 0:
+        raise AssertionError(f"server reservations differ from client requests: {sample!r}")
 
 
 def startup_times(path, kind, http=False):
@@ -377,8 +421,10 @@ def startup_times(path, kind, http=False):
 
 def sample_labels(args):
     if args.startup:
-        return TRACE_METRICS + (HTTP_METRICS if args.http else ())
-    return TIMING_METRICS + (USAGE_METRICS if args.http else ())
+        labels = TRACE_METRICS + (HTTP_METRICS if args.http else ())
+    else:
+        labels = TIMING_METRICS + (USAGE_METRICS if args.http else ())
+    return labels + (SOURCE_METRICS if getattr(args, "source_mbps", 0) else ())
 
 
 def run_order(pair):
@@ -541,7 +587,7 @@ def check_http_response(rows, kind, response):
     return int(request["new_connections"]), int(request["first_byte_us"]) / 1000
 
 
-def benchmark(args, root, source, kind, base, stock):
+def benchmark(args, root, source, kind, base, stock, activity=None):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
     outputs = [root / f"{kind}-{i}.{extension}" for i in range(2)]
@@ -580,11 +626,13 @@ def benchmark(args, root, source, kind, base, stock):
                 raw = run(runners[i], out, kind, str(workers), args.container, *flags, *files,
                           env=env, timeout=args.runner_timeout)
                 timing = tuple(map(float, raw.split()))
+            # Also reset the link counters after each warm-up.
+            origin = activity.take() if activity else ()
             if cycle:
                 metrics = startup_times(trace, kind, args.http) if args.startup else timing
                 if args.startup and metrics[TRACE_METRICS.index("peak active fetches")] > workers:
                     raise AssertionError(f"segment concurrency exceeded {workers} workers")
-                samples[i].append((*metrics, out.stat().st_size))
+                samples[i].append((*metrics, *origin, out.stat().st_size))
         if not cycle or cycle == args.runs:
             if stock:
                 for actual, expected in zip(outputs, stock):
@@ -660,6 +708,9 @@ def benchmark(args, root, source, kind, base, stock):
                 if args.codec and not early_audio and "ffmpeg.index_rate" in summary:
                     raise AssertionError(f"combined {args.codec} input should use regular probing")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
+            if activity and args.fixtures is None:
+                # The generated origin returns each resource once, without retries.
+                check_source_activity(rows, origin, args.source_chunk_kib, args.source_mbps)
             calls = Counter(row["operation"] for row in rows)
             for library in ("avformat", "avcodec", "avutil"):
                 name = f"runtime.{library}_version"
@@ -745,7 +796,7 @@ def benchmark(args, root, source, kind, base, stock):
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
         if args.http:
-            for k, label in enumerate(USAGE_METRICS, len(TIMING_METRICS)):
+            for k, label in enumerate(labels[len(TIMING_METRICS):], len(TIMING_METRICS)):
                 before, after = [median(row[k] for row in sample) for sample in samples]
                 print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
     if args.runs > 1:
@@ -877,8 +928,9 @@ def main():
                 stock_ts = stock_remuxes(args, root, source, transport_stream=True)
             if any(kind != "hls" for kind in args.kinds):
                 stock_mp4 = stock_remuxes(args, root, source)
+        activity = SourceActivity() if args.source_mbps else None
         server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms,
-                       args.connection_ms, args.source_chunk_kib)
+                       args.connection_ms, args.source_chunk_kib, activity=activity)
         with (server if args.http else nullcontext()) as base, \
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
@@ -889,7 +941,7 @@ def main():
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
                                  *labels, "output bytes"))
             for kind in args.kinds:
-                samples = benchmark(args, root, source, kind, base, stock_ts if kind == "hls" else stock_mp4)
+                samples = benchmark(args, root, source, kind, base, stock_ts if kind == "hls" else stock_mp4, activity)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for index, (label, metrics) in enumerate(zip(("reference", "candidate"), values)):
