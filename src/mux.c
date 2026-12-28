@@ -1041,6 +1041,9 @@ static int read_pending(struct mux_input *input)
             fmd_lock(&session->mutex);
             fmd_poll_wait(&session->changed, &session->mutex);
             fmd_unlock(&session->mutex);
+            if (session->plan->input_count == 1 && fmd_cancelled(session->plan)) {
+                return AVERROR_EXIT;
+            }
             continue;
         }
         if (result == AVERROR_EOF) {
@@ -1245,6 +1248,82 @@ static bool sooner_packet(const struct fmd_plan *plan, const struct mux_input *c
         candidate_type < current_type;
 }
 
+static int next_packet(struct fmd_session *session, struct mux_input *inputs, struct mux_track *tracks,
+                       const struct write_watermark *watermark, size_t *remaining,
+                       struct mux_input **selected, bool *drain)
+{
+    const struct fmd_plan *plan = session->plan;
+    if (plan->input_count == 1) {
+        /* No competing DTS or other reader to service while this input waits for bytes. */
+        FMD_SCOPE("reader.direct", .input = fmd_profile_index(session->input_indices, 0));
+        int result = read_pending(inputs);
+        if (result == AVERROR_EOF) {
+            mark_ended(inputs);
+            *remaining = 0;
+            return 0;
+        }
+        *selected = inputs;
+        return result;
+    }
+    fmd_lock(&session->mutex);
+    if (interrupt_mux(&inputs[0])) {
+        fmd_unlock(&session->mutex);
+        return AVERROR_EXIT;
+    }
+
+    struct mux_input *finished = NULL;
+    int failure = 0;
+    for (size_t index = 0; index < plan->input_count; ++index) {
+        struct mux_input *input = &inputs[index];
+        if (input->ready && !input->ended && input->result < 0) {
+            if (input->result == AVERROR_EOF) {
+                finished = input;
+            } else {
+                failure = input->result;
+                break;
+            }
+        }
+    }
+    if (failure < 0) {
+        fmd_unlock(&session->mutex);
+        return failure;
+    }
+    if (finished != NULL) {
+        finished->ended = true;
+        fmd_unlock(&session->mutex);
+        mark_ended(finished);
+        --*remaining;
+        return 0;
+    }
+
+    int64_t trailing = *remaining > 1 ? trailing_dts(plan, tracks) : INT64_MAX;
+    struct mux_input *next = NULL;
+    for (size_t index = 0; index < plan->input_count; ++index) {
+        struct mux_input *input = &inputs[index];
+        if (input->ended || !may_advance(input, trailing)) {
+            continue;
+        }
+        if (!input->requested) {
+            input->requested = true;
+            fmd_notify_one(&input->read_requested);
+        }
+        if (input->ready && sooner_packet(plan, input, next)) {
+            next = input;
+        }
+    }
+    if (next == NULL) {
+        FMD_MEASURE("wait.packet", fmd_poll_wait(session->mux_result_ready, &session->mutex));
+        fmd_unlock(&session->mutex);
+        return 0;
+    }
+    *drain = *remaining < plan->input_count && can_drain(plan, inputs, tracks, watermark);
+    next->ready = false;
+    next->requested = false;
+    fmd_unlock(&session->mutex);
+    *selected = next;
+    return 0;
+}
+
 static enum fmd_status write_packets(struct fmd_session *session, struct mux_input *inputs,
                                      struct mux_track *tracks, AVFormatContext *output,
                                      struct fmd_error *error)
@@ -1256,61 +1335,15 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
         if (fmd_cancelled(plan)) {
             return fmd_fail(error, FMD_CANCELLED, "Mux cancelled.");
         }
-        fmd_lock(&session->mutex);
-        if (interrupt_mux(&inputs[0])) {
-            fmd_unlock(&session->mutex);
-            return fmd_fail(error, FMD_CANCELLED, "Mux stopped.");
-        }
-
-        struct mux_input *finished = NULL;
-        int failure = 0;
-        for (size_t index = 0; index < plan->input_count; ++index) {
-            struct mux_input *input = &inputs[index];
-            if (input->ready && !input->ended && input->result < 0) {
-                if (input->result == AVERROR_EOF) {
-                    finished = input;
-                } else {
-                    failure = input->result;
-                    break;
-                }
-            }
-        }
-        if (failure < 0) {
-            fmd_unlock(&session->mutex);
-            return ffmpeg_failure(plan, error, failure, FMD_MEDIA_ERROR, "Could not demux media packet.");
-        }
-        if (finished != NULL) {
-            finished->ended = true;
-            fmd_unlock(&session->mutex);
-            mark_ended(finished);
-            --remaining;
-            continue;
-        }
-
-        int64_t trailing = remaining > 1 ? trailing_dts(plan, tracks) : INT64_MAX;
         struct mux_input *next = NULL;
-        for (size_t index = 0; index < plan->input_count; ++index) {
-            struct mux_input *input = &inputs[index];
-            if (input->ended || !may_advance(input, trailing)) {
-                continue;
-            }
-            if (!input->requested) {
-                input->requested = true;
-                fmd_notify_one(&input->read_requested);
-            }
-            if (input->ready && sooner_packet(plan, input, next)) {
-                next = input;
-            }
+        bool drain = false;
+        int read_result = next_packet(session, inputs, tracks, &watermark, &remaining, &next, &drain);
+        if (read_result < 0) {
+            return ffmpeg_failure(plan, error, read_result, FMD_MEDIA_ERROR, "Could not demux media packet.");
         }
         if (next == NULL) {
-            FMD_MEASURE("wait.packet", fmd_poll_wait(session->mux_result_ready, &session->mutex));
-            fmd_unlock(&session->mutex);
             continue;
         }
-        bool drain = remaining < plan->input_count && can_drain(plan, inputs, tracks, &watermark);
-        next->ready = false;
-        next->requested = false;
-        fmd_unlock(&session->mutex);
         if (drain) {
             int result;
             FMD_MEASURE("ffmpeg.drain", result = av_interleaved_write_frame(output, NULL));
@@ -1389,6 +1422,9 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     for (size_t index = 0; index < plan->input_count; ++index) {
         inputs[index].first_track_index = plan->track_count;
+        inputs[index].input_index = index;
+        inputs[index].session = session;
+        inputs[index].tracks = tracks;
     }
     // The prepared plan places all A/V tracks before subtitles. The links preserve that order for each input.
     for (size_t index = plan->track_count; index-- > 0;) {
@@ -1400,23 +1436,27 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     size_t readers = 0;
     size_t reader_conditions = 0;
-    for (; readers < plan->input_count; ++readers) {
+    for (; plan->input_count > 1 && readers < plan->input_count; ++readers) {
         struct mux_input *input = &inputs[readers];
         if (!fmd_condition_init(&input->read_requested)) {
             status = fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize media reader notification.");
             goto cleanup;
         }
         ++reader_conditions;
-        input->input_index = readers;
-        input->session = session;
-        input->tracks = tracks;
         input->call = (struct fmd_thread_call){ .run = run_reader, .context = input };
         if (!fmd_thread_start(&input->reader, &input->call)) {
             status = fmd_fail(error, FMD_SYSTEM_ERROR, "Could not start media reader.");
             goto cleanup;
         }
     }
-    int result = await_open(plan, inputs, session);
+    int result;
+    if (plan->input_count == 1) {
+        FMD_SCOPE("reader.open", .input = fmd_profile_index(session->input_indices, 0));
+        inputs->pending = av_packet_alloc();
+        result = inputs->pending == NULL ? AVERROR(ENOMEM) : open_reader_epoch(inputs);
+    } else {
+        result = await_open(plan, inputs, session);
+    }
     if (result < 0) {
         status = ffmpeg_failure(plan, error, result, FMD_MEDIA_ERROR, "Could not open media input.");
         goto cleanup;
