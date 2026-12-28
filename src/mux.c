@@ -1370,7 +1370,7 @@ static bool sooner_packet(const struct fmd_plan *plan, const struct mux_input *c
         candidate_type < current_type;
 }
 
-static int next_packet(struct fmd_session *session, struct mux_input *inputs, struct mux_track *tracks,
+static int next_packet(struct fmd_session *session, struct mux_input *inputs, const struct mux_track *tracks,
                        const struct write_watermark *watermark, size_t *remaining,
                        const struct mux_packet **selected, bool *drain)
 {

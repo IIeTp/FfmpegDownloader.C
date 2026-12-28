@@ -45,6 +45,8 @@ static bool load(struct resource *file, const char *path)
     return fclose(source) == 0 && ok;
 }
 
+// Match fmd_transport.fetch.
+// cppcheck-suppress constParameterCallback
 static enum fmd_status fetch(void *opaque, const struct fmd_request *request,
                              const struct fmd_receiver *receiver, struct fmd_error *error)
 {

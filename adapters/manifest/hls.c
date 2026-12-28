@@ -844,6 +844,8 @@ struct playlist_fetch {
     bool done;
 };
 
+// Match fmd_cancel_fn.
+// cppcheck-suppress constParameterCallback
 static bool fetch_stopped(void *opaque)
 {
     const struct playlist_fetch *fetch = opaque;
