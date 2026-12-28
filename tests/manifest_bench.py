@@ -149,7 +149,7 @@ def http_usage(before, after):
             after.ru_nvcsw - before.ru_nvcsw, after.ru_nivcsw - before.ru_nivcsw)
 
 
-def http_run(args, runner, base, out, kind, env, mux_option=None, response="range", workers=None):
+def http_run(args, runner, base, out, kind, env, mux_option=None, response="range", workers=None, timeout=60):
     url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
     if mux_option:
@@ -160,7 +160,8 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
     run(runner, out, "--dash" if kind == "dash" else "--hls", f"{base}/{url}", *selection,
-        "--parallel", str(args.workers if workers is None else workers), "--container", args.container, env=env)
+        "--parallel", str(args.workers if workers is None else workers), "--container", args.container,
+        env=env, timeout=timeout)
     wall = time.perf_counter() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     return (wall * 1000, *http_usage(before, after))
@@ -451,11 +452,13 @@ def benchmark(args, root, source, kind, base, stock):
             workers = args.workers if i else args.reference_workers
             if base:
                 response = args.response if i else args.reference_response
-                timing = http_run(args, runners[i], base, out, kind, env, option, response, workers)
+                timing = http_run(args, runners[i], base, out, kind, env, option, response, workers,
+                                  timeout=args.runner_timeout)
             else:
                 if option:
                     flags.append(f"--mux-option={option}")
-                raw = run(runners[i], out, kind, str(workers), args.container, *flags, *files, env=env)
+                raw = run(runners[i], out, kind, str(workers), args.container, *flags, *files,
+                          env=env, timeout=args.runner_timeout)
                 timing = tuple(map(float, raw.split()))
             if cycle:
                 metrics = startup_times(trace, kind, args.http) if args.startup else timing
@@ -588,6 +591,8 @@ def main():
     parser.add_argument("--fixtures", type=Path, help="reuse generated test files")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--runs", type=int, default=5, help="paired runs following one warm-up pair")
+    parser.add_argument("--runner-timeout", type=int, default=60, metavar="SECONDS",
+                        help="time limit for each downloader process, including warm-up (default 60)")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--reference-workers", type=int,
                         help="compare another parallelism setting, reusing --cli if --reference is omitted")
@@ -619,6 +624,8 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
+    if args.runner_timeout <= 0:
+        parser.error("--runner-timeout must be a positive number of seconds")
     if args.segment_ms <= 0 or args.segment_ms * 30 % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
         parser.error("use a positive segment duration aligned to 30 fps and a positive audio bitrate")
     if args.fixtures and (args.segment_ms != 2000 or args.stereo_kbps is not None):

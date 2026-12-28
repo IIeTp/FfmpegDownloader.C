@@ -46,6 +46,9 @@ the same response mode. An explicit `--reference` can still select a different e
 The CSV records the actual setting for each run. With `--startup`, each trace is checked
 against its own concurrency limit. With neither reference option, the benchmark compares
 whole responses to validated ranges. Timings include output I/O.
+For long recordings, set `--runner-timeout 180` to allow each downloader process
+up to three minutes, including warm-up runs. The default is 60 seconds per process.
+This benchmark timeout leaves the client's HTTP and retry settings unchanged.
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
 counts the client process only. Without `--startup`, HTTP runs also report system CPU
 time, minor page faults and voluntary and involuntary context switches for the client.
