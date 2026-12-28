@@ -189,6 +189,47 @@ def payload_usage(allocations, storage):
         f"input {i} segment {s} {n} bytes" for (i, s), n in by_segment.most_common(5) if n))
 
 
+def read_ahead(allocations, waits):
+    """Measure later block capacity only while a reader waits for an earlier segment."""
+    edges = defaultdict(list)
+    for stamp, change, (index, ordinal) in allocations:
+        if index in waits and ordinal >= 0:
+            edges[index].append((stamp, 0, ordinal, change))
+    for index in sorted(edges):
+        # Half-open waits. End the old wait before starting another at the
+        # same timestamp, and count only states lasting a positive interval.
+        timeline = edges[index]
+        for start, end, ordinal in waits[index]:
+            if start < end:
+                timeline.extend(((start, 1, ordinal, 0), (end, -1, ordinal, 0)))
+        live = Counter()
+        waiting = peak_segment = None
+        previous = ahead = peak = overlap = 0
+        for stamp, kind, ordinal, change in sorted(timeline):
+            if ahead > 0 and stamp > previous:
+                overlap += stamp - previous
+                if ahead > peak:
+                    peak, peak_segment = ahead, waiting
+            if kind == 0:
+                live[ordinal] += change
+                if not live[ordinal]:
+                    del live[ordinal]
+                if waiting is not None and ordinal > waiting:
+                    ahead += change
+            elif kind == 1:
+                if waiting is not None:
+                    raise ValueError("overlapping reader waits on the same input")
+                waiting = ordinal
+                ahead = sum(size for n, size in live.items() if n > ordinal)
+            else:
+                waiting = None
+                ahead = 0
+            previous = stamp
+        if overlap:
+            print(f"Input {index} waited {overlap / 1e6:.3f} ms with later blocks reserved, "
+                  f"peak {peak} bytes while waiting for segment {peak_segment}")
+
+
 @dataclass
 class Track:
     count: int = 0
@@ -259,6 +300,7 @@ def report(args, trace):
     http = defaultdict(list)
     connections = []
     allocations = []
+    reader_waits = defaultdict(list)
     storage = []
     intervals = defaultdict(list)
     media_writes = []
@@ -330,6 +372,8 @@ def report(args, trace):
             s = segments[owner]
             s["first_copy"] = min(s.get("first_copy", start), start)
         if name == "wait.segment":
+            if owner[0] >= 0 and owner[1] >= 0:
+                reader_waits[owner[0]].append((start, end, owner[1]))
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "buffer.alloc" and not e["status"]:
             allocations.append((end, e["bytes"], owner))
@@ -415,6 +459,7 @@ def report(args, trace):
               f"({sum(retry_waits) / 1e6:.3f} ms summed across workers)")
     if allocations:
         payload_usage(allocations, storage)
+        read_ahead(allocations, reader_waits)
     for index, track in sorted(tracks.items()):
         track.describe(index)
     if connections:

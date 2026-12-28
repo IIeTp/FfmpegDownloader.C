@@ -122,6 +122,10 @@ Fetch counts use a common interval from the first segment attempt to the end of 
 one, so mean activity per input adds up to the overall mean. Peaks can occur at different
 times. The report splits activity at the last segment dispatch to show how much of the
 download was spent finishing already assigned requests.
+For each reader, it measures the time spent waiting for a segment while blocks
+were allocated to later segments of the same input. It reports the largest such
+allocation and the segment the reader was waiting for. This counts block capacity
+including headers and unfilled space. Idle spare blocks are excluded.
 For each input, the report breaks down the first block of each segment into worker
 start to first body bytes, first bytes to publication in memory, and publication to
 first read. These medians include initialization segments and any retry delays.

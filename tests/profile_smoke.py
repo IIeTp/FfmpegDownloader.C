@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events, manifest_activity, pipeline_activity
+from profile_report import events, manifest_activity, pipeline_activity, read_ahead
 from manifest_bench import paired_timing, run_order
 
 
@@ -25,6 +25,23 @@ def check_pairs():
         raise AssertionError("incorrect paired timing or median absolute deviation")
     if paired_timing([before, after], 0) != (0, 0, 0):
         raise AssertionError("ties counted as wins")
+
+
+def check_read_ahead():
+    # Block timestamps and reader waits can arrive in different thread orders.
+    # Neither a different input nor an older block should count toward the peak.
+    ms = 1000000
+    sizes = [(0, 11, 900, (0, 0)), (0, 11, 5000, (1, 3)),
+             (2, 6, 100, (0, 2)), (4, 8, 150, (0, 3)), (9, 10, 800, (0, 4))]
+    blocks = [(t * ms, delta, owner) for a, b, size, owner in sizes for t, delta in ((a, size), (b, -size))]
+    waits = {0: [(9 * ms, 11 * ms, 4), (ms, 9 * ms, 1)], 1: [(0, ms, 3)]}
+    out = StringIO()
+    with redirect_stdout(out):
+        read_ahead(blocks, waits)
+    if "Input 0 waited 6.000 ms with later blocks reserved, peak 250 bytes while waiting for segment 1" not in out.getvalue():
+        raise AssertionError(out.getvalue())
+    if "Input 1" in out.getvalue():
+        raise AssertionError("current segment counted as read-ahead")
 
 
 def check_manifest():
@@ -105,6 +122,7 @@ def check_export(trace):
 
 def main():
     check_pairs()
+    check_read_ahead()
     check_manifest()
     check_concurrency()
     with tempfile.TemporaryDirectory() as folder:
