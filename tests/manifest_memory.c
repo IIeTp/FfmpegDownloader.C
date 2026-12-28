@@ -117,7 +117,7 @@ int main(int argc, char **argv)
 {
     if (argc < 6) {
         fputs("manifest-memory OUTPUT hls-fmp4|dash|hls WORKERS CONTAINER "
-              "[--progress] [--full] [--delay-us=N] FILES...\n", stderr);
+              "[--progress] [--full] [--delay-us=N] [--mux-option=NAME=VALUE] FILES...\n", stderr);
         return 2;
     }
     bool dash = !strcmp(argv[2], "dash");
@@ -135,13 +135,23 @@ int main(int argc, char **argv)
         .container = argv[4], .dash_video_id = dash ? "0" : NULL, .dash_audio_id = dash ? "1" : NULL,
         .transport = &transport
     };
+    struct fmd_header mux_option;
     int index = 5;
     for (; index < argc && !strncmp(argv[index], "--", 2); ++index) {
         if (!strcmp(argv[index], "--progress"))
             options.progress = progress;
         else if (!strcmp(argv[index], "--full"))
             library.full = true;
-        else if (!strncmp(argv[index], "--delay-us=", 11)) {
+        else if (!strncmp(argv[index], "--mux-option=", 13)) {
+            char *name = argv[index] + 13;
+            char *separator = strchr(name, '=');
+            if (separator == NULL || separator == name || options.mux_option_count)
+                return 2;
+            *separator = '\0';
+            mux_option = (struct fmd_header){.name = name, .value = separator + 1};
+            options.mux_options = &mux_option;
+            options.mux_option_count = 1;
+        } else if (!strncmp(argv[index], "--delay-us=", 11)) {
             unsigned long delay = strtoul(argv[index] + 11, &end, 10);
             if (*end || delay >= 1000000)
                 return 2;

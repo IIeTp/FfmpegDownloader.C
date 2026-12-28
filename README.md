@@ -64,6 +64,20 @@ manifest request to the first submitted packet and to the start of file publicat
 The report also shows segment throughput through the last
 download and up to publication, the remaining time after downloads, concurrent segment
 fetches and peak segment buffer allocation. Generated fMP4 fixtures place initialization before media.
+
+To compare Matroska cluster sizes, run the same profiling build twice per pair.
+The candidate below asks FFmpeg to close clusters after about 128 KiB. Smaller clusters
+can bring the first media write forward and increase container overhead. Omit the
+option in normal use to retain the FFmpeg default.
+
+```sh
+python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference build/ffmpeg-downloader \
+    --avc --workers 20 --container matroska --source-MBps 60 --request-ms 20 --startup \
+    --candidate-mux-option cluster_size_limit=131072 --runs 7
+```
+
+Pass `--mux-option cluster_size_limit=131072` to the curl CLI to use that setting for one download.
+
 The trace report counts new connections from libcurl, measures how much output I/O overlaps
 fetches, and shows how often packet and segment waits coincide. Concurrent waits on separate
 threads are counted once for these overlap measurements. Input AVIO byte counts distinguish

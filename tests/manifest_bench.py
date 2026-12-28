@@ -116,9 +116,11 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             thread.join()
 
 
-def http_run(args, runner, base, out, kind, env):
+def http_run(args, runner, base, out, kind, env, mux_option=None):
     url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
+    if mux_option:
+        selection += ["--mux-option", mux_option]
     env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -306,13 +308,17 @@ def benchmark(args, root, source, kind, base, stock):
                 env["FMD_PROFILE"] = str(trace)
                 env["FMD_PROFILE_PACKETS"] = "1"
                 env["FMD_PROFILE_CPU"] = "1"
+            option = args.candidate_mux_option if i else None
             if base:
-                timing = http_run(args, runners[i], base, out, kind, env)
+                timing = http_run(args, runners[i], base, out, kind, env, option)
             else:
+                if option:
+                    flags.append(f"--mux-option={option}")
                 raw = run(runners[i], out, kind, str(args.workers), args.container, *flags, *files, env=env)
                 timing = tuple(map(float, raw.split()))
             if cycle:
-                samples[i].append(startup_times(trace, kind, args.http) if args.startup else timing)
+                metrics = startup_times(trace, kind, args.http) if args.startup else timing
+                samples[i].append((*metrics, out.stat().st_size))
         if not cycle or cycle == args.runs:
             if stock and kind != "hls":
                 for actual, expected in zip(outputs, stock):
@@ -374,6 +380,9 @@ def benchmark(args, root, source, kind, base, stock):
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
+    if args.runs and args.candidate_mux_option:
+        previous_size, current_size = [median(row[-1] for row in sample) for sample in samples]
+        print(f"  Output bytes {previous_size:.0f} -> {current_size:.0f} ({current_size - previous_size:+.0f})")
     return samples
 
 
@@ -404,6 +413,8 @@ def main():
     parser.add_argument("--connection-ms", type=int, default=0, help="HTTP delay once per new connection")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each 16 KiB chunk")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
+    parser.add_argument("--candidate-mux-option", metavar="NAME=VALUE",
+                        help="set one FFmpeg output option only on the candidate build")
     parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"], default=["hls", "hls-fmp4", "dash"])
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
@@ -414,6 +425,9 @@ def main():
         parser.error("--http requires a reference CLI and does not support --progress")
     if args.reference_runtime and not args.reference:
         parser.error("--reference-runtime requires --reference")
+    if args.candidate_mux_option is not None and (
+            not args.reference or not re.fullmatch(r"[^=]+=.*", args.candidate_mux_option)):
+        parser.error("--candidate-mux-option requires --reference and NAME=VALUE")
     if args.reference_ffmpeg and (not args.reference_runtime or args.container != "matroska"):
         parser.error("--reference-ffmpeg requires --reference-runtime and Matroska output")
     network = (args.source_mbps, args.request_ms, args.connection_ms, args.manifest_delay_ms)
@@ -437,14 +451,15 @@ def main():
                 writer = csv.writer(stream)
                 labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
                 writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "connection ms",
-                                 "manifest delay ms", "chunk us", "pair", "build", *labels))
+                                 "manifest delay ms", "chunk us", "pair", "build", "mux option", *labels, "output bytes"))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base, stock)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for label, metrics in zip(("reference", "candidate"), values):
                             writer.writerow((kind, args.container, args.workers, *network, args.delay_us,
-                                             pair, label, *metrics))
+                                             pair, label, args.candidate_mux_option if label == "candidate" else None,
+                                             *metrics))
 
 
 if __name__ == "__main__":
