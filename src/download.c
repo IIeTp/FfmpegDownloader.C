@@ -547,9 +547,13 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
         }
         FMD_SCOPE("wait.segment", .input = fmd_profile_index(session->input_indices, input_index),
                   .segment = ordinal + 1);
+        /* Status zero in earlier traces did not distinguish timeouts. */
+        FMD_VALUES(0, 1);
         /* The sole AVIO reader runs on the caller, which must continue polling cancellation. */
         if (allow_partial && session->plan->input_count == 1 && session->plan->is_cancelled != NULL) {
-            fmd_poll_wait(&input->payload_ready, &session->mutex);
+            if (fmd_poll_wait(&input->payload_ready, &session->mutex)) {
+                FMD_VALUES(0, 2);
+            }
             fmd_unlock(&session->mutex);
             if (fmd_cancelled(session->plan)) {
                 return -1;

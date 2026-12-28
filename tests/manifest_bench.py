@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import delivery_midpoint, repeat_wait, StagingWrites, tls_handshake_us
+from profile_report import delivery_midpoint, SegmentWaits, StagingWrites, tls_handshake_us
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
@@ -260,7 +260,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms",
                  "written at half %", "midpoint lag ms", "video open+probe bytes", "video open+probe ms",
                  "video open+probe wait ms", "to first write packets", "to first write bytes",
-                 "to first write wait ms", "segment waits", "repeat waits")
+                 "to first write wait ms", "segment waits", "repeat waits", "segment timeouts", "repeats after timeout")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -306,8 +306,7 @@ def startup_times(path, kind, http=False, *, https=False):
     connections = []
     handshakes = []
     video_wait = window_wait = free_slot_time = 0
-    waits = repeats = 0
-    previous_wait = {}
+    waits = SegmentWaits()
     setup_ns = setup_wait = setup_bytes = 0
     setup_thread, setup_end = None, 0
     peak_pending = -1
@@ -322,8 +321,7 @@ def startup_times(path, kind, http=False, *, https=False):
         # Resolve indices once instead of building a full dictionary for
         # every packet, buffer and I/O operation. Old traces lack queue data.
         col = SimpleNamespace(**columns)
-        if "id" not in columns or "parent" not in columns:
-            repeats = -1
+        indexed = "id" in columns and "parent" in columns
         for event in reader:
             if event == ["# complete"]:
                 if next(reader, None) is not None:
@@ -343,10 +341,11 @@ def startup_times(path, kind, http=False, *, https=False):
                 setup_thread = event[col.thread]
                 setup_end = int(event[col.start_ns]) + duration
             if name == "wait.segment":
-                waits += 1
-                if repeats >= 0:
+                if indexed:
                     owner = (event[col.input], event[col.segment])
-                    repeats += repeat_wait(previous_wait, event[col.thread], int(event[col.id]), event[col.parent], owner)
+                    waits.observe(event[col.thread], int(event[col.id]), event[col.parent], owner, int(event[col.status]))
+                else:
+                    waits.count += 1
                 if event[col.input] == "1":
                     duration = int(event[col.wall_ns])
                     video_wait += duration
@@ -487,7 +486,8 @@ def startup_times(path, kind, http=False, *, https=False):
     first = staging.first
     if first is None or first.start + first.duration != times["media"] or first.wait > first.duration:
         raise AssertionError("incorrect first media write or mux wait")
-    metrics += (first.packets, first.size, first.wait / 1e6, waits, repeats)
+    metrics += (first.packets, first.size, first.wait / 1e6, waits.count, waits.repeats if indexed else -1)
+    metrics += (waits.timeouts, waits.after_timeout) if indexed and waits.known else (-1, -1)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -840,6 +840,13 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             if (counts[0] != calls["wait.segment"] or counts[0] != metrics[TRACE_METRICS.index("segment waits")]
                     or counts[1] != metrics[TRACE_METRICS.index("repeat waits")]):
                 raise AssertionError("segment wait counts differ from profile report")
+            if metrics[TRACE_METRICS.index("segment timeouts")] >= 0:
+                pattern = r"^  Cancellation poll timeouts: (\d+), followed by another wait: (\d+)$"
+                polls = re.findall(pattern, summary, re.MULTILINE)
+                totals = tuple(sum(int(pair[i]) for pair in polls) for i in range(2))
+                if (totals[0] != metrics[TRACE_METRICS.index("segment timeouts")]
+                        or totals[1] != metrics[TRACE_METRICS.index("repeats after timeout")]):
+                    raise AssertionError("segment timeout counts differ from profile report")
             for library in ("avformat", "avcodec", "avutil"):
                 name = f"runtime.{library}_version"
                 if calls[name] != 1:

@@ -33,8 +33,9 @@ void fmd_unlock(fmd_mutex *mutex);
 void fmd_signal(fmd_condition *condition);
 void fmd_notify_one(fmd_condition *condition);
 void fmd_wait(fmd_condition *condition, fmd_mutex *mutex);
-void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex);
-void fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds);
+/* True only if the platform reported a timeout. Always recheck the predicate. */
+bool fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex);
+bool fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds);
 uint64_t fmd_clock_us(void);
 bool fmd_ipv6_address(const char *text);
 bool fmd_thread_start(fmd_thread *thread, struct fmd_thread_call *call);

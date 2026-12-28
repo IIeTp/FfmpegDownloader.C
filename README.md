@@ -317,6 +317,12 @@ Across all inputs, `segment waits` counts waits for payload data. The subset
 under the same parent on the same thread, with no intervening trace event.
 This includes timed cancellation polls. The report breaks these counts down
 by input. Traces without event or parent IDs give -1 for repeats.
+When the caller reads a single input, it polls cancellation every 50 ms
+while waiting for segment data. `segment timeouts` counts waits that the OS
+reported as timed out. `repeats after timeout` counts those followed by
+another wait for the same data. The reader can also resume with data after
+a timeout. For `wait.segment`, CSV status 2 records a timeout, 1 any other
+return and 0 an older trace with no distinction. Unknown counts appear as -1.
 The three `video open+probe` columns count bytes copied into FFmpeg, total
 elapsed time, and time blocked on segment data within `ffmpeg.open` and
 `ffmpeg.probe` for input zero. They include initialization, read-ahead and

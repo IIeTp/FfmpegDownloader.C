@@ -118,6 +118,7 @@ def check_startup(path):
                 "pre-packet bytes": -1, "unread at packet %": -1,
                 "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0,
                 "written at half %": -1, "midpoint lag ms": -1, "segment waits": 0, "repeat waits": -1,
+                "segment timeouts": -1, "repeats after timeout": -1,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
@@ -170,6 +171,20 @@ def check_startup(path):
     repeated = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     if repeated["segment waits"] != 9 or repeated["repeat waits"] != 3:
         raise AssertionError("incorrect consecutive segment waits")
+    if repeated["segment timeouts"] != -1 or repeated["repeats after timeout"] != -1:
+        raise AssertionError("timeout counts unavailable for older traces")
+    # The first wait on each thread times out. Both immediately repeat.
+    # The third timeout precedes a different segment and must not count as a repeat.
+    lines = []
+    for line in indexed.splitlines():
+        fields = line.split(",")
+        if fields[1] == "wait.segment":
+            fields[6] = "2" if fields[5] in ("100", "120") else "1"
+        lines.append(",".join(fields))
+    path.write_text("\n".join(lines) + "\n" + footer)
+    polls = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if polls != {**repeated, "segment timeouts": 3, "repeats after timeout": 2}:
+        raise AssertionError("incorrect classification of repeated waits after cancellation polls")
     more = """1,io.write,0,0,200000,2500000,0,100
 1,io.write,0,0,100000,3000000,1,0
 1,io.write,0,0,600000,3500000,0,500
@@ -602,9 +617,9 @@ def check_http_details(trace):
             root = 3 * i + 1
             writer.writerow(dict(scope, id=root, parent=0, operation=name))
             writer.writerow(dict(scope, id=root + 1, parent=root, operation="io.read"))
-            wait = dict(scope, id=root + 2, parent=root + 1, operation="wait.segment")
+            wait = dict(scope, id=root + 2, parent=root + 1, operation="wait.segment", status=1)
             if name == "ffmpeg.read":
-                writer.writerow(dict(wait, wall_ns=1000))
+                writer.writerow(dict(wait, wall_ns=1000, status=2))
                 wait.update(id=root + 3, start_ns=start + 1000, wall_ns=duration - 1000)
             writer.writerow(wait)
             start += duration
@@ -620,6 +635,7 @@ def check_http_details(trace):
                    "TLS setup: median 0.001 ms, max 0.001 ms (1 request)",
                    "Blocked before first block 0.006 ms, after first block 0.002 ms",
                    "Segment waits: 5, consecutive repeats: 1", "Consecutive repeats: 1",
+                   "Cancellation poll timeouts: 1, followed by another wait: 1",
                    "Input 0 open and probe: 0 bytes in 0.004 ms, including 0.004 ms waiting for segments",
                    "Reader waits by operation: ffmpeg.open 0.001 ms, ffmpeg.probe 0.003 ms, ffmpeg.read 0.004 ms"):
         if detail not in text:

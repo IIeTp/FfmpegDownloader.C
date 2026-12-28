@@ -609,11 +609,26 @@ class QueueStats:
                   f"pending media, {self.audio / self.blocked:.2f} buffered small audio")
 
 
-def repeat_wait(previous, thread, event_id, parent, owner):
-    """Consecutive waits for the same payload in the same call, including timed polls."""
-    expected = previous.get(thread)
-    previous[thread] = (event_id + 1, parent, owner)
-    return expected == (event_id, parent, owner)
+class SegmentWaits:
+    """Track waits by thread. A repeat is attributed to the preceding wait's result."""
+
+    def __init__(self):
+        self.previous = {}
+        self.count = self.repeats = self.timeouts = self.after_timeout = 0
+        self.known = True
+
+    def observe(self, thread, event_id, parent, owner, status):
+        self.count += 1
+        # Older wait.segment events have status zero, with no timeout information.
+        self.known &= status in (1, 2)
+        self.timeouts += status == 2
+        expected, expired = self.previous.get(thread, (None, False))
+        self.previous[thread] = (event_id + 1, parent, owner), status == 2
+        if expected != (event_id, parent, owner):
+            return False
+        self.repeats += 1
+        self.after_timeout += expired
+        return True
 
 
 def split_waits(index, waits, segments):
@@ -677,8 +692,7 @@ def report(args, trace):
     handshakes = []
     allocations = []
     reader_waits = defaultdict(list)
-    previous_wait = {}
-    repeats = Counter()
+    wait_stats = defaultdict(SegmentWaits)
     storage = []
     intervals = defaultdict(list)
     media_writes = []
@@ -785,8 +799,7 @@ def report(args, trace):
             if owner[0] >= 0 and owner[1] >= 0:
                 reader_waits[owner[0]].append((start, end, owner[1]))
                 input_waits[owner[0]][e["ffmpeg"] or "other"] += end - start
-                if repeat_wait(previous_wait, e["thread"], e["id"], e["parent"], owner):
-                    repeats[owner[0]] += 1
+                if wait_stats[owner[0]].observe(e["thread"], e["id"], e["parent"], owner, e["status"]):
                     segments[owner]["repeats"] = segments[owner].get("repeats", 0) + 1
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "buffer.alloc" and not e["status"]:
@@ -936,7 +949,10 @@ def report(args, trace):
         describe_readiness(rows)
         if index in reader_waits:
             parts = split_waits(index, reader_waits[index], segments)
-            print(f"  Segment waits: {len(reader_waits[index])}, consecutive repeats: {repeats[index]}")
+            stats = wait_stats[index]
+            print(f"  Segment waits: {stats.count}, consecutive repeats: {stats.repeats}")
+            if stats.known:
+                print(f"  Cancellation poll timeouts: {stats.timeouts}, followed by another wait: {stats.after_timeout}")
             labels = ("before worker", "worker to bytes", "bytes to publish", "after first block", "unknown")
             print(f"  Reader blocked {sum(parts) / 1e6:.3f} ms: " + ", ".join(
                 f"{label} {duration / 1e6:.3f}" for label, duration in zip(labels, parts)))
