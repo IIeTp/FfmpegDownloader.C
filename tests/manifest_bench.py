@@ -36,7 +36,7 @@ def files_for(folder, kind):
 
 
 @contextmanager
-def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0):
+def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
     line = Lock()
@@ -56,12 +56,16 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0):
     class Origin(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
+        fresh = True
 
         def do_GET(self):
             body = data.get(self.path)
             if body is None:
                 self.send_error(404)
                 return
+            if self.fresh and connection_ms:
+                time.sleep(connection_ms / 1000)
+                self.fresh = False
             if request_ms:
                 time.sleep(request_ms / 1000)
             if manifest_delay_ms and self.path.endswith((".m3u8", ".mpd")):
@@ -248,7 +252,8 @@ def benchmark(args, root, source, kind, base):
                     raise AssertionError("known lengths should only need the payload plus block headers")
             for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding",
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
-                        "max submission gap", "DTS ", "transfer.attempt"):
+                        "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
+                        "Segment payload:", "Output I/O:", "After last download"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"
@@ -289,6 +294,7 @@ def main():
     parser.add_argument("--source-MBps", dest="source_mbps", type=int, default=0,
                         help="shared HTTP source speed in decimal MB/s across all requests (0 = unlimited)")
     parser.add_argument("--request-ms", type=int, default=0, help="HTTP latency before each response")
+    parser.add_argument("--connection-ms", type=int, default=0, help="HTTP delay once per new connection")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each 16 KiB chunk")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
     parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"], default=["hls", "hls-fmp4", "dash"])
@@ -301,8 +307,9 @@ def main():
         parser.error("--http requires a reference CLI and does not support --progress")
     if args.reference_runtime and not args.reference:
         parser.error("--reference-runtime requires --reference")
-    if args.source_mbps < 0 or args.request_ms < 0 or ((args.source_mbps or args.request_ms) and not args.http):
-        parser.error("--source-MBps and --request-ms require --http and nonnegative values")
+    network = (args.source_mbps, args.request_ms, args.connection_ms, args.manifest_delay_ms)
+    if min(network) < 0 or (any(network) and not args.http):
+        parser.error("HTTP source speed and latency options require --http and nonnegative values")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         root = Path(directory)
         if args.fixtures is None:
@@ -310,19 +317,20 @@ def main():
                 args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
             generate(args.ffmpeg, root, args.seconds, args.size, args.avc)
         source = args.fixtures or root
-        server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms)
+        server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms, args.connection_ms)
         with (server if args.http else nullcontext()) as base, \
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
                 writer = csv.writer(stream)
                 labels = TRACE_METRICS if args.startup else ("wall ms", "cpu ms")
-                writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "pair", "build", *labels))
+                writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "connection ms",
+                                 "manifest ms", "chunk us", "pair", "build", *labels))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for label, metrics in zip(("reference", "candidate"), values):
-                            writer.writerow((kind, args.container, args.workers, args.source_mbps, args.request_ms,
+                            writer.writerow((kind, args.container, args.workers, *network, args.delay_us,
                                              pair, label, *metrics))
 
 

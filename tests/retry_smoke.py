@@ -23,8 +23,8 @@ def check_attempts(profile, expected, backoff):
     if attempts != sorted(expected) or len(waits) != 1 or waits[0] < backoff * 1e9 - 1000000 or len(failures) != 1:
         raise AssertionError(f"Unexpected attempts {attempts}, retry waits {waits}, failures {failures}")
     summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", profile)
-    if "retry waits 1" not in summary:
-        raise AssertionError("Missing retry summary")
+    if "retry waits 1" not in summary or "HTTP connections:" not in summary:
+        raise AssertionError("Missing retry or HTTP connection summary")
 
 
 def exercise(options, folder):

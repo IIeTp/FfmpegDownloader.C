@@ -16,12 +16,12 @@ struct fmd_event {
     uint64_t start, wall, cpu, bytes;
     size_t parent;
     int status;
+    enum { BASIC, PACKET, HTTP, ATTEMPT } detail;
     union {
         struct { int64_t pts, dts, duration; int num, den; } packet;
         struct { uint64_t offset; unsigned int response; } attempt;
-        int64_t http[5];
+        int64_t http[6];
     };
-    enum { BASIC, PACKET, HTTP, ATTEMPT } detail;
 };
 
 struct page {
@@ -114,7 +114,7 @@ static void export_profile(void)
     }
     if (file != NULL)
         fputs("thread,id,parent,operation,function,start_ns,wall_ns,cpu_ns,input,segment,track,bytes,status,"
-              "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us,"
+              "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us,new_connections,"
               "user_us,system_us,minor_faults,major_faults,voluntary_switches,involuntary_switches,"
               "input_blocks,output_blocks,peak_rss_start_bytes,peak_rss_end_bytes,trace_bytes,trace_limit_bytes,"
               "accepted_offset,http_status\n", file);
@@ -133,10 +133,10 @@ static void export_profile(void)
             else
                 fputs(",,,,,", file);
             if (e->detail == HTTP)
-                for (size_t j = 0; j < 5; ++j)
+                for (size_t j = 0; j < 6; ++j)
                     fprintf(file, ",%" PRId64, e->http[j]);
             else
-                fputs(",,,,,", file);
+                fputs(",,,,,,", file);
             if (p->thread == 1 && p->first + i == 1)
                 export_usage(file);
             else
@@ -276,7 +276,7 @@ void fmd_profile_packet(struct fmd_scope scope, size_t track, int64_t pts, int64
     }
 }
 
-void fmd_profile_http(struct fmd_scope scope, const int64_t times[5])
+void fmd_profile_http(struct fmd_scope scope, const int64_t times[6])
 {
     if (scope.event != NULL) {
         scope.event->detail = HTTP;

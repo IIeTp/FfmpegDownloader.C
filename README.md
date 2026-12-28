@@ -36,7 +36,8 @@ Without a reference it compares whole responses to validated ranges. Timings inc
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
 counts the client process only. The server shares `--source-MBps` across connections (decimal MB/s,
 default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
-`--request-ms` adds latency per HTTP response and `--manifest-delay-ms` adds playlist latency.
+`--request-ms` adds latency per HTTP response, `--connection-ms` adds a delay on the first
+request of each connection and `--manifest-delay-ms` adds playlist latency.
 For FFmpeg comparisons, pass `--reference-runtime` with the reference build's shared library
 directory. A single executable built for both ABIs can be used as both runners. The same
 `ffprobe` checks both outputs. Use the same filesystem and Release builds with tracing disabled
@@ -49,6 +50,9 @@ request to the first video read, first packet submitted to FFmpeg, and start of 
 These times exclude CSV export. The report also shows segment throughput through the last
 download and up to publication, the remaining time after downloads, concurrent segment
 fetches and peak segment buffer allocation. Generated fMP4 fixtures place initialization before media.
+The trace report counts new connections from libcurl, measures how much output I/O overlaps
+fetches, and shows how often packet and segment waits coincide. Concurrent waits on separate
+threads are counted once for these overlap measurements.
 
 ```sh
 FMD_PROFILE=run.csv FMD_PROFILE_PACKETS=1 build/ffmpeg-downloader output.mkv --hls "$URL"

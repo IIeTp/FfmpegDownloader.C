@@ -49,22 +49,47 @@ def events(path):
     raise ValueError("incomplete trace, check FMD_PROFILE_LIMIT_MIB and disk space")
 
 
-def transport_activity(intervals):
-    """Integrate concurrent transport calls, counting overlap only once for busy time."""
-    edges = [(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals]
+def pipeline_activity(intervals):
+    """Measure simultaneous work by sweeping a common monotonic clock across threads."""
+    transfers = intervals["transport.fetch"]
+    if not transfers:
+        return
+    edges = [(time, change, key) for key, spans in intervals.items()
+             for start, end in spans for time, change in ((start, 1), (end, -1))]
     edges.sort()
     previous = edges[0][0]
-    active = peak = busy = total = 0
-    for stamp, change in edges:
-        if active:
-            busy += stamp - previous
-            total += active * (stamp - previous)
-        active += change
-        peak = max(peak, active)
+    active = Counter()
+    peak = busy = total = 0
+    window = window_busy = packet = waiting = writing = overlap = 0
+    for stamp, change, key in edges:
+        dt = stamp - previous
+        count = active["transport.fetch"]
+        if count:
+            busy += dt
+            total += count * dt
+        if active["wait.window"]:
+            window += dt
+            window_busy += count * dt
+        if active["wait.packet"]:
+            packet += dt
+            if active["wait.segment"]:
+                waiting += dt
+        if active["io.write"]:
+            writing += dt
+            if count:
+                overlap += dt
+        active[key] += change
+        peak = max(peak, active["transport.fetch"])
         previous = stamp
-    duration = edges[-1][0] - edges[0][0]
-    print(f"Segment fetches: {len(intervals)} attempts, mean {total / max(1, duration):.2f} active, "
+    duration = max(end for _, end in transfers) - min(start for start, _ in transfers)
+    print(f"Segment fetches: {len(transfers)} attempts, mean {total / max(1, duration):.2f} active, "
           f"peak {peak}, {(duration - busy) / 1e6:.3f} ms idle within {duration / 1e6:.3f} ms")
+    if window:
+        print(f"Full download window: {window / 1e6:.3f} ms, mean {window_busy / window:.2f} fetches active")
+    if packet:
+        print(f"Mux packet wait: {packet / 1e6:.3f} ms, {waiting / 1e6:.3f} ms concurrent with a segment wait")
+    if writing:
+        print(f"Output I/O: {writing / 1e6:.3f} ms, {overlap / 1e6:.3f} ms concurrent with segment fetches")
 
 
 @dataclass
@@ -113,8 +138,9 @@ def report(args, trace):
     moments = {}
     segments = defaultdict(dict)
     http = defaultdict(list)
+    connections = []
     allocations = []
-    transfers = []
+    intervals = defaultdict(list)
     responses = Counter()
     retry_waits = []
     failures = resumed = 0
@@ -137,6 +163,11 @@ def report(args, trace):
             moments["last download"] = max(moments.get("last download", end), end)
             segments[owner]["bytes"] = e["bytes"]
             segments[owner]["download"] = e["wall_ns"]
+            segments[owner]["start"] = start
+        if name == "scheduler.dispatch":
+            segments[owner]["assigned"] = start
+        if name in ("wait.packet", "wait.segment", "wait.window", "io.write"):
+            intervals[name].append((start, end))
         if name == "io.write" and e["caller"] == "ffmpeg.write":
             moments["first packet I/O"] = min(moments.get("first packet I/O", start), start)
         if name == "ffmpeg.write":
@@ -150,7 +181,7 @@ def report(args, trace):
                 responses[e["http_status"]] += 1
             if e.get("accepted_offset"):
                 resumed += 1
-            transfers.append((start, end))
+            intervals[name].append((start, end))
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
         if name == "io.copy" and owner[1] >= 0:
@@ -163,6 +194,8 @@ def report(args, trace):
         elif name == "buffer.free":
             allocations.append((start, -e["bytes"]))
         if name == "http.perform":
+            if e.get("new_connections", "") != "" and e["new_connections"] >= 0:
+                connections.append(e["new_connections"])
             for key in ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us"):
                 if e[key] != "" and e[key] > 0:
                     http[key].append(e[key])
@@ -204,8 +237,15 @@ def report(args, trace):
     for (role, key), (count, wall, own, size, cpu) in sorted(totals.items(), key=lambda item: -item[1][2]):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
-    if transfers:
-        transport_activity(transfers)
+    pipeline_activity(intervals)
+    if "last download" in moments:
+        duration = moments["last download"] - moments["download.segment"]
+        payload = sum(s.get("bytes", 0) for s in segments.values())
+        if duration:
+            print(f"Segment payload: {payload} bytes, {payload * 1000 / duration:.3f} MB/s over {duration / 1e6:.3f} ms")
+        if "output.publish" in moments:
+            tail = moments["output.publish"] - moments["last download"]
+            print(f"After last download to publication start: {tail / 1e6:.3f} ms")
     if responses:
         print("Segment HTTP responses:", ", ".join(f"{key} x {n}" for key, n in sorted(responses.items())))
     if failures or retry_waits or resumed:
@@ -219,6 +259,9 @@ def report(args, trace):
         print(f"Payload block allocations: {peak} bytes peak, {live} bytes outstanding")
     for index, track in sorted(tracks.items()):
         track.describe(index)
+    if connections:
+        print(f"HTTP connections: {sum(connections)} new across {len(connections)} requests, "
+              f"{connections.count(0)} requests without a new connection")
     for key, times in http.items():
         print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
     for index in sorted({i for i, _ in segments}):
@@ -229,6 +272,14 @@ def report(args, trace):
                      if "first_copy" in s and s["first_copy"] < s.get("fetch_end", 0)]
             print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
                   f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
+            queue = sorted((s["start"] - s["assigned"]) / 1e6 for s in rows if "assigned" in s)
+            if queue:
+                print(f"  Dispatch to worker p50 {median(queue):.3f} ms, max {queue[-1]:.3f} ms")
+            buffered = sorted((s["first_copy"] - s["fetch_end"]) / 1e6 for s in rows
+                              if "first_copy" in s and "fetch_end" in s and s["first_copy"] >= s["fetch_end"])
+            if buffered:
+                print(f"  {len(buffered)} segments buffered before first read, "
+                      f"median {median(buffered):.3f} ms, max {buffered[-1]:.3f} ms")
             if early:
                 print(f"  {len(early)} segments read before fetch returned, "
                       f"median overlap {median(early) / 1e6:.3f} ms")
