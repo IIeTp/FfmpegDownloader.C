@@ -230,6 +230,13 @@ and the last fetch in the run, or after all fetches. The report uses the start
 of each successful submission with a known, successfully downloaded source
 segment. The final attempt defines the fetch end, so the first group includes
 retry gaps. Matroska may buffer these packets before writing a cluster.
+For each track, `--by-concurrency` measures the time from the end of packet
+preparation to the start of submission. It reports the median, 95th percentile
+and maximum. At the end of the last download worker's segment, the report
+splits pending packets and bytes by whether preparation had already finished.
+Events exactly at the boundary count as later. These numbers include packets
+without a known segment. They require a complete ordered match between a
+track's preparations and successful submissions by byte count and segment.
 The longest gap between staging writes runs from the return of a nonempty
 output callback to the start of the next one, after the first media write.
 It includes submissions that trigger the next write. The report counts

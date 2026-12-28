@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
+from profile_report import (events, manifest_activity, mean_capacity, packet_delay, pipeline_activity, QueueStats, read_ahead,
                             ReaderBatches, receive_rates, split_waits, StagingWrites, startup_delivery, tail_activity,
                             unread_payloads)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times, video_connections
@@ -150,6 +150,28 @@ def check_tail():
                    "download shutdown 1.000 ms", "close 2.000 ms"):
         if metric not in out.getvalue():
             raise AssertionError(out.getvalue())
+
+
+def check_packet_delay():
+    # A submission starting at the cutoff still counts as pending, while a
+    # preparation ending there is counted with later packets.
+    prepared = [(1000, 10, 1), (2000, 20, 1), (3000, 30, 2), (4000, 40, 0)]
+    submitted = [(2000, 10, 1), (3000, 20, 1), (6000, 30, 2), (8000, 40, 0)]
+    output = StringIO()
+    with redirect_stdout(output):
+        packet_delay(prepared, submitted, 3000)
+    text = output.getvalue()
+    for metric in ("p50 0.002 ms, p95 0.004 ms, max 0.004 ms",
+                   "prepared 1 (20 bytes), still to prepare 2 (70 bytes)"):
+        if metric not in text:
+            raise AssertionError(text)
+    # Ignore incomplete sequences, inconsistent source information and reversed times.
+    for invalid in (prepared[:-1], [(1000, 10, 2)], [(1000, 11, 1)], [(3000, 10, 1)]):
+        output = StringIO()
+        with redirect_stdout(output):
+            packet_delay(invalid, submitted if len(invalid) > 1 else submitted[:1], None)
+        if output.getvalue():
+            raise AssertionError(output.getvalue())
 
 
 def check_queue():
@@ -501,6 +523,7 @@ def main():
     check_pairs()
     check_usage()
     check_tail()
+    check_packet_delay()
     check_queue()
     check_waits()
     check_staging_writes()

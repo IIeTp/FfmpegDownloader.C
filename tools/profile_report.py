@@ -246,6 +246,35 @@ def submission_timing(index, rows, last_fetch):
               f"after all fetches {tail} bytes ({100 * tail / total:.2f}%)")
 
 
+def packet_delay(prepared, submitted, cutoff):
+    """Match the two ordered streams of one track, independent of CSV thread order."""
+    if not prepared or len(prepared) != len(submitted):
+        return
+    ready = later = ready_bytes = later_bytes = 0
+    delays = []
+    for (end, size, segment), (start, written, source) in zip(prepared, submitted):
+        if end > start or size != written or segment != source:
+            return
+        delays.append(start - end)
+        if cutoff is not None and start >= cutoff:
+            if end < cutoff:
+                ready += 1
+                ready_bytes += size
+            else:
+                later += 1
+                later_bytes += size
+    longest = max(delays)
+    segment = submitted[delays.index(longest)][2]
+    location = f" at segment {segment - 1}" if segment else ""
+    delays.sort()
+    p95 = delays[(len(delays) * 95 - 1) // 100]
+    print(f"  Preparation end to submission: p50 {median(delays) / 1e6:.3f} ms, "
+          f"p95 {p95 / 1e6:.3f} ms, max {longest / 1e6:.3f} ms{location}")
+    if cutoff is not None:
+        print(f"  Pending packets at last download: prepared {ready} ({ready_bytes} bytes), "
+              f"still to prepare {later} ({later_bytes} bytes)")
+
+
 def tail_activity(start, end, intervals):
     """Clip caller operations to the time from the final download to publication."""
     if "mux" not in intervals:
@@ -561,6 +590,8 @@ def report(args, trace):
     selected = []
     roots = defaultdict(int)
     tracks = defaultdict(Track)
+    prepared = defaultdict(list)
+    submitted_packets = defaultdict(list)
     moments = {}
     staging = StagingWrites()
     segments = defaultdict(dict)
@@ -635,8 +666,12 @@ def report(args, trace):
                 name, e["thread"], start, end, e["bytes"]):
             moments.setdefault("first media write", start)
             media_writes.append((end, e["bytes"]))
+        if args.by_concurrency and name == "packet.prepare" and e["track"]:
+            prepared[e["track"] - 1].append((end, e["bytes"], e["segment"]))
         if name == "ffmpeg.write":
             tracks[e["track"] - 1].submit(e)
+            if args.by_concurrency:
+                submitted_packets[e["track"] - 1].append((start, e["bytes"], e["segment"]))
             if owner[1] >= 0:
                 s = segments[owner]
                 s["first_submit"] = min(s.get("first_submit", start), start)
@@ -781,6 +816,8 @@ def report(args, trace):
         read_ahead(unread_payloads(segments), reader_waits, "later segments downloaded but unread")
     for index, track in sorted(tracks.items()):
         track.describe(index)
+        if args.by_concurrency and not track.failures:
+            packet_delay(prepared[index], submitted_packets[index], moments.get("last download"))
     if connections:
         print(f"HTTP connections: {sum(connections)} new across {len(connections)} requests, "
               f"{connections.count(0)} requests without a new connection")
