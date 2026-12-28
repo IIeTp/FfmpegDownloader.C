@@ -169,7 +169,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
                  "peak storage MiB", "block reuses", "written by download %", "video wait ms",
-                 "window wait ms", "mean free slots", "peak pending media")
+                 "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -192,7 +192,7 @@ def startup_times(path, kind, http=False):
     requests = []
     allocations = []
     storage = []
-    media_writes = []
+    writes = []
     connections = []
     video_wait = window_wait = free_slot_time = 0
     peak_pending = -1
@@ -219,9 +219,12 @@ def startup_times(path, kind, http=False):
                 times["planning"] = int(event["wall_ns"])
             # The mux thread flushes the header before submitting packets. A
             # short Matroska file may write its only cluster during the trailer.
-            if name == "io.write" and "ffmpeg.write" in times and int(event["bytes"]):
-                times.setdefault("media", int(event["start_ns"]))
-                media_writes.append((int(event["start_ns"]) + int(event["wall_ns"]), int(event["bytes"])))
+            if name == "io.write":
+                start = int(event["start_ns"])
+                media = int(event["bytes"]) if "ffmpeg.write" in times else 0
+                if media:
+                    times.setdefault("media", start)
+                writes.append((start, start + int(event["wall_ns"]), media))
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
                 stamp = int(event["start_ns"])
                 times[name] = min(stamp, times.get(name, stamp))
@@ -262,8 +265,9 @@ def startup_times(path, kind, http=False):
     origin = times["download.segment"]
     transfer_ns = last - origin
     publication_ns = times["output.publish"] - origin
-    written = sum(size for _, size in media_writes)
-    early = sum(size for end, size in media_writes if end <= last)
+    written = sum(size for _, _, size in writes)
+    early = sum(size for _, end, size in writes if end <= last)
+    tail_io = sum(max(0, min(end, times["output.publish"]) - max(start, last)) for start, end, _ in writes)
     if not written:
         raise AssertionError("no staging writes after packet submission")
     metrics = ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
@@ -273,7 +277,7 @@ def startup_times(path, kind, http=False):
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
                reserved / 1048576, reuses, 100 * early / written, video_wait / 1e6, window_wait / 1e6,
-               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending)
+               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io / 1e6)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -478,6 +482,9 @@ def benchmark(args, root, source, kind, base, stock):
             pending = metrics[TRACE_METRICS.index("peak pending media")]
             if pending < 1 or f"Scheduler peak pending media: {pending}," not in summary:
                 raise AssertionError("pending media counts differ from profile report")
+            tail_io = metrics[TRACE_METRICS.index("tail output I/O ms")]
+            if f"Within mux: output I/O {tail_io:.3f} ms" not in summary:
+                raise AssertionError("output I/O after downloads differs from profile report")
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")

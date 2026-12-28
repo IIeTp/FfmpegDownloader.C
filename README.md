@@ -113,6 +113,8 @@ The trace report splits time after the last download into muxing, download shutd
 and closing the staging file. It counts only the portion of each operation before
 publication and after that download. The mux breakdown includes output I/O, packet
 waits and trailer writing. Trailer time includes its own output I/O.
+In `--startup` comparisons, `tail output I/O ms` counts only the time inside
+write callbacks in this interval, including partial overlap with the last download.
 
 To compare Matroska cluster sizes, run the same profiling build twice per pair.
 The candidate below asks FFmpeg to close clusters after about 128 KiB. Smaller clusters
