@@ -1,5 +1,6 @@
 #include "manifest.h"
 
+#include <stdckdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -831,15 +832,17 @@ struct hls_playlist {
 };
 
 struct playlist_fetch {
-    const char *url;
-    char *text, *base;
+    char *url, *text, *base;
+    struct hls_selection choice;
+    struct fmd_manifest_job job;
+    bool started;
 };
 
-static enum fmd_status fetch_audio(void *opaque, const struct fmd_manifest_options *options,
-                                   struct fmd_error *error)
+static enum fmd_status fetch_rendition(void *opaque, const struct fmd_manifest_options *options,
+                                       struct fmd_error *error)
 {
-    FMD_SCOPE("manifest.audio");
     struct playlist_fetch *fetch = opaque;
+    FMD_SCOPE(fetch->choice.subtitle_media ? "manifest.subtitle" : "manifest.audio");
     return fetch_playlist(options, fetch->url, &fetch->text, &fetch->base, error);
 }
 
@@ -850,17 +853,41 @@ static enum fmd_status build_playlist(struct fmd_manifest *manifest, const struc
                                        struct hls_selection selection, struct playlist_fetch *loaded,
                                        struct fmd_error *error);
 
-static enum fmd_status append_rendition(struct fmd_manifest *manifest, const struct hls_playlist *playlist,
-                                        const char *url, bool subtitle, struct playlist_fetch *loaded,
-                                        struct fmd_error *error)
+/* Keep parsing, inherited variables and track order on the caller. Only the
+ * root overlaps requests, reserving a slot for its first selected child. */
+static enum fmd_status build_children(struct fmd_manifest *manifest, const struct hls_playlist *playlist,
+                                       struct playlist_fetch *children, size_t count, struct fmd_error *error)
 {
-    static const size_t first = 0;
-    struct hls_selection choice = {.subtitle_media = subtitle};
-    if (!subtitle) {
-        choice.audio = &first;
-        choice.audio_count = 1;
+    const struct fmd_manifest_options *options = playlist->options;
+    size_t slots = options->parallelism == 0 ? 4 : options->parallelism;
+    struct hls_selection primary = children[0].choice;
+    size_t first = primary.video || primary.audio_count != 0 || primary.subtitle_count != 0 ? 0 : 1;
+    if (playlist->depth != 0 || options->runtime_settings != NULL ||
+        (first < count && has_ancestor(playlist, children[first].url))) {
+        slots = 1;
     }
-    return build_playlist(manifest, playlist->options, playlist, url, choice, loaded, error);
+    size_t next = first + 1;
+    enum fmd_status status = FMD_OK;
+    for (size_t i = first; i < count; ++i) {
+        while (status == FMD_OK && slots > 1 && next < count && next - i < slots) {
+            struct playlist_fetch *other = &children[next++];
+            if (!has_ancestor(playlist, other->url)) {
+                other->job.options = options;
+                other->job.run = fetch_rendition;
+                other->job.context = other;
+                other->started = fmd_start_manifest_job(&other->job);
+            }
+        }
+        struct playlist_fetch *child = &children[i];
+        if (child->started) {
+            status = fmd_finish_manifest_job(&child->job, status, error);
+        }
+        if (status == FMD_OK) {
+            status = build_playlist(manifest, options, playlist, child->url, child->choice,
+                                    child->started ? child : NULL, error);
+        }
+    }
+    return status;
 }
 
 static enum fmd_status build_master(struct fmd_manifest *manifest, const struct hls_playlist *playlist,
@@ -871,85 +898,66 @@ static enum fmd_status build_master(struct fmd_manifest *manifest, const struct 
     }
     struct hls_text uri = {0}, audio_group = {0}, subtitle_group = {0};
     enum fmd_status status = choose_variant(playlist->text, selection.variant, &uri, &audio_group, &subtitle_group, error);
-    char *variant_url = NULL;
-    if (status == FMD_OK) {
-        status = resolve_reference(playlist->url, uri, &variant_url, error);
-    }
     if (status != FMD_OK) { return status; }
-    char **audio_urls = NULL;
-    struct hls_selection primary = selection;
-    primary.variant = 0;
+    size_t audio = audio_group.data != NULL ? selection.audio_count : 0;
+    size_t subtitles = subtitle_group.data != NULL ? selection.subtitle_count : 0;
+    size_t capacity;
+    if (ckd_add(&capacity, audio, subtitles) || ckd_add(&capacity, capacity, 1)) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Too many HLS renditions");
+    }
+    struct playlist_fetch *children = calloc(capacity, sizeof(*children));
+    if (children == NULL) {
+        return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate HLS renditions");
+    }
+    size_t count = 1;
+    status = resolve_reference(playlist->url, uri, &children[0].url, error);
+    struct hls_selection *primary = &children[0].choice;
+    *primary = selection;
+    primary->variant = 0;
+    if (audio_group.data != NULL) { primary->audio_count = 0; }
+    if (subtitle_group.data != NULL) { primary->subtitle_count = 0; }
     static const size_t first = 0;
-    if (audio_group.data != NULL && selection.audio_count != 0) {
-        primary.audio_count = 0;
-        audio_urls = calloc(selection.audio_count, sizeof(*audio_urls));
-        if (audio_urls == NULL) {
-            free(variant_url);
-            return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate HLS rendition URLs");
-        }
-        for (size_t i = 0; status == FMD_OK && i < selection.audio_count; ++i) {
-            struct hls_text audio_uri = {0};
-            status = choose_rendition(playlist->text, "AUDIO", audio_group, selection.audio[i], &audio_uri, error);
+    for (size_t i = 0; status == FMD_OK && i < audio; ++i) {
+        struct hls_text audio_uri = {0};
+        status = choose_rendition(playlist->text, "AUDIO", audio_group, selection.audio[i], &audio_uri, error);
+        if (status != FMD_OK) { break; }
+        struct playlist_fetch *child = &children[count];
+        if (audio_uri.data != NULL) {
+            status = resolve_reference(playlist->url, audio_uri, &child->url, error);
             if (status != FMD_OK) { break; }
-            if (audio_uri.data != NULL) {
-                status = resolve_reference(playlist->url, audio_uri, &audio_urls[i], error);
+        }
+        if (child->url != NULL && strcmp(child->url, children[0].url) != 0) {
+            child->choice.audio = &first;
+            child->choice.audio_count = 1;
+            ++count;
+        } else {
+            free(child->url);
+            child->url = NULL;
+            if (primary->audio_count != 0) {
+                status = fmd_fail(error, FMD_UNSUPPORTED, "Multiple in-band HLS audio tracks are unsupported");
             }
-            if (status == FMD_OK && (audio_urls[i] == NULL || strcmp(audio_urls[i], variant_url) == 0)) {
-                free(audio_urls[i]);
-                audio_urls[i] = NULL;
-                if (primary.audio_count != 0) {
-                    status = fmd_fail(error, FMD_UNSUPPORTED, "Multiple in-band HLS audio tracks are unsupported");
-                }
-                primary.audio = &first;
-                primary.audio_count = 1;
-            }
+            primary->audio = &first;
+            primary->audio_count = 1;
         }
     }
-    if (subtitle_group.data != NULL) { primary.subtitle_count = 0; }
-    struct playlist_fetch fetch = {0};
-    struct fmd_manifest_job job = {.options = playlist->options, .run = fetch_audio, .context = &fetch};
-    size_t prefetched = SIZE_MAX;
-    if (status == FMD_OK && (primary.video || primary.audio_count != 0 || primary.subtitle_count != 0)) {
-        if (playlist->depth == 0 && audio_urls != NULL && playlist->options->parallelism != 1 &&
-            playlist->options->runtime_settings == NULL && !has_ancestor(playlist, variant_url)) {
-            for (size_t i = 0; i < selection.audio_count; ++i) {
-                if (audio_urls[i] != NULL) {
-                    fetch.url = audio_urls[i];
-                    if (!has_ancestor(playlist, fetch.url) && fmd_start_manifest_job(&job)) {
-                        prefetched = i;
-                    }
-                    break;
-                }
-            }
-        }
-        status = build_playlist(manifest, playlist->options, playlist, variant_url, primary, NULL, error);
-        if (prefetched != SIZE_MAX) {
-            status = fmd_finish_manifest_job(&job, status, error);
-        }
-    }
-    for (size_t i = 0; audio_urls != NULL && status == FMD_OK && i < selection.audio_count; ++i) {
-        if (audio_urls[i] != NULL) {
-            status = append_rendition(manifest, playlist, audio_urls[i], false,
-                                      i == prefetched ? &fetch : NULL, error);
-        }
-    }
-    for (size_t i = 0; subtitle_group.data != NULL && status == FMD_OK && i < selection.subtitle_count; ++i) {
+    for (size_t i = 0; status == FMD_OK && i < subtitles; ++i) {
         struct hls_text subtitle_uri = {0};
         status = choose_rendition(playlist->text, "SUBTITLES", subtitle_group, selection.subtitles[i], &subtitle_uri, error);
-        char *subtitle_url = NULL;
         if (status == FMD_OK) {
-            status = resolve_reference(playlist->url, subtitle_uri, &subtitle_url, error);
+            children[count].choice.subtitle_media = true;
+            status = resolve_reference(playlist->url, subtitle_uri, &children[count].url, error);
+            ++count;
         }
-        if (status == FMD_OK) { status = append_rendition(manifest, playlist, subtitle_url, true, NULL, error); }
-        free(subtitle_url);
     }
-    free(fetch.text);
-    free(fetch.base);
-    if (audio_urls != NULL) {
-        for (size_t i = 0; i < selection.audio_count; ++i) { free(audio_urls[i]); }
-        free(audio_urls);
+    if (status == FMD_OK) {
+        status = build_children(manifest, playlist, children, count, error);
     }
-    free(variant_url);
+    for (size_t i = 0; i < count; ++i) {
+        free(children[i].url);
+        free(children[i].text);
+        free(children[i].base);
+    }
+    free(children);
     return status;
 }
 
