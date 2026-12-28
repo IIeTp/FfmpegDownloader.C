@@ -153,6 +153,12 @@ Fetch counts use a common interval from the first segment attempt to the end of 
 one, so mean activity per input adds up to the overall mean. Peaks can occur at different
 times. The report splits activity at the last segment dispatch to show how much of the
 download was spent finishing already assigned requests.
+Add `--by-concurrency` to `tools/profile_report.py` to see the total body
+bytes and elapsed time for each number of active segment fetches. The report
+counts a chunk at the start of its receive callback, including data from retries.
+Fetch time includes waiting for the server to respond. Short intervals can
+show large bursts. Compare sustained intervals and confirm changes in worker
+count with paired downloads on the same source.
 Scheduler snapshots at dispatch and before waits show the slot limit, occupied
 slots, assigned media awaiting consumption and buffered small audio fragments.
 Slots remain occupied until the scheduler processes a completion, including
@@ -169,6 +175,10 @@ For each reader, it measures the time spent waiting for a segment while blocks
 were allocated to later segments of the same input. It reports the largest such
 allocation and the segment the reader was waiting for. This counts block capacity
 including headers and unfilled space. Idle spare blocks are excluded.
+The report also shows time-weighted mean block capacity in use and, when
+available, capacity including idle spares. Both averages cover the interval
+from the first segment worker starting a request to the last download ending.
+These figures exclude FFmpeg, transport buffers and the trace itself.
 For each input, the report breaks down the first block of each segment into worker
 start to first body bytes, first bytes to publication in memory, and publication to
 first read. These medians include initialization segments and any retry delays.

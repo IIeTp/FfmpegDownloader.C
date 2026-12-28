@@ -487,7 +487,8 @@ def benchmark(args, root, source, kind, base, stock):
             text = path.read_text()
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
-            summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", path)
+            summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py",
+                          path, "--by-concurrency")
             planning = metrics[TRACE_METRICS.index("planning ms")]
             publication = metrics[TRACE_METRICS.index("manifest to publish ms")]
             if f"planning took {planning:.3f} ms" not in summary or f"publication start {publication:.3f} ms" not in summary:
@@ -534,6 +535,8 @@ def benchmark(args, root, source, kind, base, stock):
                         "Segment payload:", "Output I/O:", "After last download", "Within mux: output I/O",
                         "AVIO bytes by operation:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
+                        "Mean block capacity during download:", "MiB including spares",
+                        "Segment body delivery by concurrent fetches:", " active for ",
                         "Input 0 fetches: mean", "After last dispatch:", "Scheduler peak pending media:",
                         "Storage including spares", "Response modes:", "First payload block", "publish to read"):
                 if key not in summary:

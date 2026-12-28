@@ -12,7 +12,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events, manifest_activity, pipeline_activity, QueueStats, read_ahead, split_waits, tail_activity
+from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
+                            receive_rates, split_waits, tail_activity)
 from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
 
 
@@ -120,6 +121,16 @@ def check_waits():
         raise AssertionError("reader stall attributed to the wrong input")
 
 
+def check_capacity():
+    # One block spans the interval. The other is released, then reused.
+    # Trace events from distinct workers can arrive out of order.
+    payload = [(40, -300, (0, 0)), (14, 200, (0, 1)), (15, -200, (0, 1)),
+               (1, 300, (0, 0)), (25, -200, (0, 2)), (18, 200, (0, 2))]
+    held = [(1, 300), (14, 200), (40, -300), (25, -200)]
+    if mean_capacity(payload, 10, 20) != 360 or mean_capacity(held, 10, 20) != 420:
+        raise AssertionError("incorrect time-weighted block capacity during download")
+
+
 def check_read_ahead():
     # Block timestamps and reader waits can arrive in different thread orders.
     # Neither a different input nor an older block should count toward the peak.
@@ -157,6 +168,21 @@ def check_manifest():
         manifest_activity(("dash", 0, ms), [], {})
     if "DASH planning took 1.000 ms" not in output.getvalue() or "first packet" in output.getvalue():
         raise AssertionError(output.getvalue())
+
+
+def check_rates():
+    # Equal endpoints must count the new fetch and exclude the old one.
+    # The last 1 ms fetch receives no bytes, but contributes to the elapsed time.
+    ms = 1000000
+    spans = [(4, 6), (0, 7), (2, 4), (5, 5), (9, 10)]
+    received = [(6, 2000), (0, 1000), (2, 4000), (4, 8000)]
+    out = StringIO()
+    with redirect_stdout(out):
+        receive_rates([(a * ms, b * ms, 0) for a, b in spans], [(t * ms, n) for t, n in received])
+    lines = out.getvalue().splitlines()
+    if lines[1:] != ["  1 active for 4.000 ms, 3000 bytes, 0.750 MB/s",
+                     "  2 active for 4.000 ms, 12000 bytes, 3.000 MB/s"]:
+        raise AssertionError(lines)
 
 
 def check_concurrency():
@@ -249,8 +275,10 @@ def main():
     check_tail()
     check_queue()
     check_waits()
+    check_capacity()
     check_read_ahead()
     check_manifest()
+    check_rates()
     check_concurrency()
     with tempfile.TemporaryDirectory() as folder:
         check_startup(Path(folder) / "startup.csv")

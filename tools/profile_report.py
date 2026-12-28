@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import csv
@@ -157,6 +158,38 @@ def pipeline_activity(intervals, transfers, last_dispatch):
         print(f"Output I/O: {writing / 1e6:.3f} ms, {overlap / 1e6:.3f} ms concurrent with segment fetches")
 
 
+def receive_rates(transfers, receipts):
+    """Bucket body callbacks by the number of segment requests in flight."""
+    if not receipts:
+        return
+    changes = Counter()
+    for start, end, _ in transfers:
+        if start < end:
+            changes[start] += 1
+            changes[end] -= 1
+    times = sorted(changes)
+    elapsed = Counter()
+    levels = []
+    active = previous = 0
+    for stamp in times:
+        if active:
+            elapsed[active] += stamp - previous
+        active += changes[stamp]
+        levels.append(active)
+        previous = stamp
+    amounts = Counter()
+    for stamp, size in receipts:
+        # Half-open fetches. At a shared boundary use the new level.
+        index = bisect_right(times, stamp) - 1
+        amounts[levels[index] if index >= 0 else 0] += size
+    print("Segment body delivery by concurrent fetches:")
+    for count, duration in sorted(elapsed.items()):
+        size = amounts[count]
+        print(f"  {count} active for {duration / 1e6:.3f} ms, {size} bytes, {size * 1000 / duration:.3f} MB/s")
+    if amounts[0]:
+        print(f"  {amounts[0]} bytes outside timed fetch intervals")
+
+
 def tail_activity(start, end, intervals):
     """Clip caller operations to the time from the final download to publication."""
     if "mux" not in intervals:
@@ -171,7 +204,13 @@ def tail_activity(start, end, intervals):
           f"trailer {elapsed('ffmpeg.trailer'):.3f} ms including its I/O")
 
 
-def payload_usage(allocations, storage):
+def mean_capacity(events, start, end):
+    """Each signed change contributes until the end of the download interval."""
+    area = sum(row[1] * (end - max(start, row[0])) for row in events if row[0] < end)
+    return area / (end - start)
+
+
+def payload_usage(allocations, storage, start, end):
     """Measure simultaneous retention, including the owner of the last shared reference."""
     allocations.sort()
     live = peak = 0
@@ -195,6 +234,13 @@ def payload_usage(allocations, storage):
             reused -= change > 0
         print(f"Storage including spares: {high} bytes peak, {held} bytes outstanding, "
               f"{reused} block reuses")
+    if start < end:
+        payload = mean_capacity(allocations, start, end)
+        line = f"Mean block capacity during download: {payload / 1048576:.2f} MiB in use"
+        if storage:
+            retained = mean_capacity(storage, start, end)
+            line += f", {retained / 1048576:.2f} MiB including spares"
+        print(line)
     if at_peak is None or any(index < 0 or segment < 0 for _, _, (index, segment) in allocations):
         return
     # Replay up to the peak once. Copying all live owners for each new high
@@ -383,6 +429,7 @@ def report(args, trace):
     plan = None
     manifest_fetches = []
     transfers = []
+    receipts = []
     last_dispatch = 0
     responses = Counter()
     retry_waits = []
@@ -420,6 +467,8 @@ def report(args, trace):
             segments[owner]["mode"] = name.removeprefix("response.")
         if name == "download.receive" and e["bytes"]:
             segments[owner].setdefault("received", start)
+            if args.by_concurrency and owner[1] >= 0:
+                receipts.append((start, e["bytes"]))
         if name == "buffer.publish":
             segments[owner].setdefault("published", end)
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
@@ -526,6 +575,7 @@ def report(args, trace):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     pipeline_activity(intervals, transfers, last_dispatch)
+    receive_rates(transfers, receipts)
     queue_stats.describe()
     if "first media write" in moments:
         lag = moments["first media write"] - moments["ffmpeg.write"]
@@ -549,7 +599,7 @@ def report(args, trace):
         print(f"Failed attempts {failures}, resumed requests {resumed}, retry waits {len(retry_waits)} "
               f"({sum(retry_waits) / 1e6:.3f} ms summed across workers)")
     if allocations:
-        payload_usage(allocations, storage)
+        payload_usage(allocations, storage, moments.get("download.segment", 0), moments.get("last download", 0))
         read_ahead(allocations, reader_waits)
     for index, track in sorted(tracks.items()):
         track.describe(index)
@@ -609,6 +659,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path)
     parser.add_argument("--segment", type=int, nargs=2, metavar=("INPUT", "ORDINAL"))
+    parser.add_argument("--by-concurrency", action="store_true",
+                        help="show aggregate segment body delivery rates by active fetch count")
     parser.add_argument("--trace", type=Path, help="create a Perfetto-compatible JSON trace")
     args = parser.parse_args()
     try:
