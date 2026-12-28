@@ -306,6 +306,17 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
         (void)close_stage(fd);
         status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not open staging stream");
     } else {
+        /* MP4/MOV flush AVIO at packet boundaries. Coalesce these writes
+         * in the private staging stream until the next seek or flush. */
+        const struct fmd_plan *plan = session->plan;
+        enum { stage_buffer_size = 128 * 1024 };
+        char *stage_buffer = NULL;
+        if (plan->container != NULL && (strcmp(plan->container, "mp4") == 0 || strcmp(plan->container, "mov") == 0)) {
+            stage_buffer = malloc(stage_buffer_size);
+            if (stage_buffer != NULL) {
+                (void)setvbuf(file, stage_buffer, _IOFBF, stage_buffer_size);
+            }
+        }
         FMD_MEASURE("download.start", status = fmd_start_downloads(session, error));
         if (status == FMD_OK) {
             FMD_MEASURE("wait.first_media", status = fmd_wait_for_mux_media(session, error));
@@ -316,10 +327,10 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
         FMD_MEASURE("download.finish", status = fmd_finish_downloads(session, status, error));
         int closed;
         FMD_MEASURE("io.close", closed = fclose(file));
+        free(stage_buffer);
         if (closed != 0 && status == FMD_OK) {
             status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not close staging stream");
         }
-        const struct fmd_plan *plan = session->plan;
         if (status == FMD_OK && fmd_cancelled(plan)) {
             status = fmd_fail(error, FMD_CANCELLED, "Cancelled");
         }
