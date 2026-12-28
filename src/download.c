@@ -357,7 +357,7 @@ static void share_initialization(struct fmd_input_data *input, const struct fmd_
 static bool small_audio(const struct fmd_input_data *input, const struct fmd_ready_segment *segment)
 {
     return input->av && !input->video && segment->input_format == FMD_INPUT_FMP4 &&
-        segment->body_length <= 32 * 1024;
+        segment->body_length <= 2 * block_size;
 }
 
 void fmd_download_worker(void *opaque)
@@ -416,6 +416,7 @@ void fmd_download_worker(void *opaque)
                 struct fmd_input_data *state = &session->inputs[work.input];
                 if (!segment->initialization && small_audio(state, sink.segment)) {
                     ++session->buffered_audio;
+                    session->buffered_audio_bytes += sink.received;
                 }
                 share_initialization(state, sink.segment);
                 ++state->completed;
@@ -523,6 +524,7 @@ void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_
         if (!descriptor->segments[index].initialization) {
             if (small_audio(input, &input->segments[index])) {
                 --session->buffered_audio;
+                session->buffered_audio_bytes -= input->segments[index].body_length;
             }
             --session->outstanding_media;
         }

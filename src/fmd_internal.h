@@ -135,6 +135,7 @@ struct fmd_session {
     size_t completed;
     size_t outstanding_media;
     size_t buffered_audio;
+    unsigned _BitInt(128) buffered_audio_bytes;
     bool has_timeline;
     bool has_mux_media;
     struct fmd_runtime_settings runtime_snapshot;

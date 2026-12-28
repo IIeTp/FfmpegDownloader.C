@@ -97,7 +97,15 @@ static enum fmd_status fetch_marker(void *opaque, const struct fmd_request *requ
         fmd_unlock(&session->mutex);
         return FMD_OK;
     }
-    return receiver->write(receiver->context, &marker, sizeof(marker));
+    enum fmd_status status = receiver->write(receiver->context, &marker, sizeof(marker));
+    static const char padding[4096] = {0};
+    uint64_t remaining = request->expected_length;
+    while (status == FMD_OK && remaining > 1) {
+        size_t chunk = remaining - 1 < sizeof(padding) ? (size_t)(remaining - 1) : sizeof(padding);
+        status = receiver->write(receiver->context, padding, chunk);
+        remaining -= chunk;
+    }
+    return status;
 }
 
 static bool initialize(struct scheduler_fixture *fixture, const struct fmd_input *inputs,
@@ -138,8 +146,13 @@ static bool read_marker(struct fmd_session *session, size_t input, size_t ordina
         fprintf(stderr, "Could not take scheduler test segment %c\n", expected);
         return false;
     }
-    bool valid = block != NULL && block->length == 1 && block->data[0] == (unsigned char)expected &&
-        block->next == NULL;
+    uint64_t size = session->plan->inputs[input].segments[ordinal].request.expected_length;
+    uint64_t received = 0;
+    for (const struct fmd_block *part = block; part != NULL; part = part->next) {
+        received += part->length;
+    }
+    bool valid = block != NULL && block->length != 0 && block->data[0] == (unsigned char)expected &&
+        received == (size == 0 ? 1 : size);
     fmd_release_blocks(block);
     if (!valid) {
         fprintf(stderr, "Scheduler test segment %c has unexpected payload\n", expected);
@@ -561,7 +574,7 @@ static void record_progress(void *opaque, const struct fmd_progress *progress)
     *(struct fmd_progress *)opaque = *progress;
 }
 
-static bool bounds_small_audio_lookahead(size_t slots, size_t limit)
+static bool bounds_audio_lookahead(size_t slots, size_t limit, size_t bytes)
 {
     const struct fmd_segment video[] = {
         {.request = {.url = "http://fixture/V"}, .duration_us = (int64_t)limit * 100000}
@@ -574,7 +587,7 @@ static bool bounds_small_audio_lookahead(size_t slots, size_t limit)
     }
     for (size_t i = 0; i < limit; ++i) {
         (void)snprintf(urls[i], sizeof(urls[i]), "http://fixture/%c", markers[i]);
-        audio[i] = (struct fmd_segment){.request = {.url = urls[i]}, .duration_us = 100000};
+        audio[i] = (struct fmd_segment){.request = {.url = urls[i], .expected_length = bytes}, .duration_us = 100000};
     }
     const struct fmd_input inputs[] = {
         {.segments = video, .segment_count = 1, .format = FMD_INPUT_FMP4},
@@ -596,8 +609,9 @@ static bool bounds_small_audio_lookahead(size_t slots, size_t limit)
                !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
             fmd_poll_wait(&session->changed, &session->mutex);
         }
-        bool bounded = session->outstanding_media == limit && session->buffered_audio == limit - 1 &&
-            session->remaining_to_assign == 1;
+        size_t eligible = bytes > 128 * 1024 ? 0 : limit - 1;
+        bool bounded = session->outstanding_media == limit && session->buffered_audio == eligible &&
+            session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == 1;
         fmd_unlock(&session->mutex);
         if (!bounded || !consume_marker(session, 0, 0, 'V')) {
             status = fmd_fail(&error, FMD_MEDIA_ERROR, "Small audio lookahead exceeded its limit or stalled");
@@ -608,7 +622,8 @@ static bool bounds_small_audio_lookahead(size_t slots, size_t limit)
             status = FMD_MEDIA_ERROR;
         }
     }
-    return finish(&fixture, status, &error) && session->buffered_audio == 0 && session->outstanding_media == 0;
+    return finish(&fixture, status, &error) && session->buffered_audio == 0 &&
+        session->buffered_audio_bytes == 0 && session->outstanding_media == 0;
 }
 
 static bool reports_wide_byte_progress(void)
@@ -737,8 +752,10 @@ int main(void)
     bool timeline = uses_absolute_timeline();
     bool startup = waits_for_first_media_headers();
     bool progress = reports_progress_before_transfer_completes();
-    bool lookahead = bounds_small_audio_lookahead(4, 6) && bounds_small_audio_lookahead(20, 30) &&
-        bounds_small_audio_lookahead(24, 34);
+    bool lookahead = bounds_audio_lookahead(4, 6, 1) && bounds_audio_lookahead(20, 30, 32 * 1024) &&
+        bounds_audio_lookahead(24, 34, 1) && bounds_audio_lookahead(20, 24, 80 * 1024) &&
+        bounds_audio_lookahead(20, 23, 80 * 1024 + 1) && bounds_audio_lookahead(20, 22, 128 * 1024) &&
+        bounds_audio_lookahead(20, 20, 128 * 1024 + 1);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
     return demand && subtitle_tail && balance && overlap && fallback && concurrent_demands && live && explicit_slots && timeline &&
