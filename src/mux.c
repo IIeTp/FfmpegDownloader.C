@@ -639,7 +639,7 @@ static int open_epoch(struct mux_input *input)
         input->format->max_analyze_duration = 1000000;
     }
     int result;
-    FMD_MEASURE("ffmpeg.open", result = open_demux(input, format, &state->cenc));
+    FMD_RESULT("ffmpeg.open", result, open_demux(input, format, &state->cenc));
     if (result < 0) {
         return result;
     }
@@ -649,7 +649,7 @@ static int open_epoch(struct mux_input *input)
         AVStream *stream = input->format->streams[0];
         stream->r_frame_rate = stream->avg_frame_rate;
     }
-    FMD_MEASURE("ffmpeg.probe", result = avformat_find_stream_info(input->format, NULL));
+    FMD_RESULT("ffmpeg.probe", result, avformat_find_stream_info(input->format, NULL));
     if (input->read_error < 0 || result < 0) {
         return input->read_error < 0 ? input->read_error : result;
     }
@@ -1512,7 +1512,7 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
         }
         if (drain) {
             int result;
-            FMD_MEASURE("ffmpeg.drain", result = av_interleaved_write_frame(output, NULL));
+            FMD_RESULT("ffmpeg.drain", result, av_interleaved_write_frame(output, NULL));
             if (result < 0) {
                 return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not drain FFmpeg interleaver.");
             }
@@ -1527,8 +1527,11 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
             FMD_SCOPE("ffmpeg.write", .input = fmd_profile_index(session->input_indices,
                                                                  plan->tracks[track_index].input_index));
             FMD_PACKET(fmd_profile_index(session->track_indices, track_index), packet, time_base);
-            FMD_VALUES(packet->size, 0);
+#ifdef FMD_PROFILE
+            int submitted = packet->size; /* FFmpeg takes ownership even on failure. */
+#endif
             result = av_interleaved_write_frame(output, packet);
+            FMD_VALUES(submitted, result);
         }
         if (result < 0) {
             return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not write media packet.");
@@ -1644,7 +1647,7 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
         result = fmd_output_options(&options, plan);
     }
     if (result >= 0) {
-        FMD_MEASURE("ffmpeg.header", result = avformat_write_header(format, &options));
+        FMD_RESULT("ffmpeg.header", result, avformat_write_header(format, &options));
     }
     if (result >= 0 && av_dict_count(options) != 0) {
         result = AVERROR_OPTION_NOT_FOUND;
@@ -1672,7 +1675,7 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     format->io_open = reopen_staged_output;
     format->io_close2 = close_staged_output;
-    FMD_MEASURE("ffmpeg.trailer", result = av_write_trailer(format));
+    FMD_RESULT("ffmpeg.trailer", result, av_write_trailer(format));
     avio_flush(io);
     if (result >= 0) {
         result = io->error;

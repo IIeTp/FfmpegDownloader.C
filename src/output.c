@@ -317,16 +317,16 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
                 (void)setvbuf(file, stage_buffer, _IOFBF, stage_buffer_size);
             }
         }
-        FMD_MEASURE("download.start", status = fmd_start_downloads(session, error));
+        FMD_RESULT("download.start", status, fmd_start_downloads(session, error));
         if (status == FMD_OK) {
-            FMD_MEASURE("wait.first_media", status = fmd_wait_for_mux_media(session, error));
+            FMD_RESULT("wait.first_media", status, fmd_wait_for_mux_media(session, error));
         }
         if (status == FMD_OK) {
-            FMD_MEASURE("mux", status = fmd_mux(session, file, error));
+            FMD_RESULT("mux", status, fmd_mux(session, file, error));
         }
-        FMD_MEASURE("download.finish", status = fmd_finish_downloads(session, status, error));
+        FMD_RESULT("download.finish", status, fmd_finish_downloads(session, status, error));
         int closed;
-        FMD_MEASURE("io.close", closed = fclose(file));
+        FMD_RESULT("io.close", closed, fclose(file));
         free(stage_buffer);
         if (closed != 0 && status == FMD_OK) {
             status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not close staging stream");
@@ -339,6 +339,7 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
             if (!publish(stage, dest, plan->overwrite)) {
                 status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not publish output. The destination may already exist");
             }
+            FMD_VALUES(0, status);
         }
     }
 #ifdef _WIN32

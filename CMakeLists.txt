@@ -299,6 +299,9 @@ if(BUILD_TESTING)
     add_test(NAME preset-contract COMMAND preset-contract)
     set(media_tests core-contract scheduler-contract retry-contract naming-contract preset-contract)
 
+    if(FMD_PROFILE)
+        set(profile_test_option --profile)
+    endif()
     if(TARGET manifest-contract)
         add_test(NAME manifest-contract COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_smoke.py"
             --cli "$<TARGET_FILE:manifest-contract>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
@@ -307,12 +310,9 @@ if(BUILD_TESTING)
             if(FMD_MPD_INCLUDE)
                 list(APPEND bench_kinds dash)
             endif()
-            if(FMD_PROFILE)
-                set(bench_options --profile)
-            endif()
             add_test(NAME manifest-memory COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
-                --runs 0 --seconds 6 --size 320x180 --progress --prefer-avc --kinds ${bench_kinds} ${bench_options})
+                --runs 0 --seconds 6 --size 320x180 --progress --prefer-avc --kinds ${bench_kinds} ${profile_test_option})
             list(APPEND media_tests manifest-memory)
         endif()
         list(APPEND media_tests manifest-contract)
@@ -330,7 +330,7 @@ if(BUILD_TESTING)
         add_test(NAME mux-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/mux_smoke.py"
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${mux_smoke_options})
         add_test(NAME retry-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/retry_smoke.py"
-            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${profile_test_option})
         set(curl_tests media-smoke hls-smoke mux-smoke retry-smoke)
         if(FMD_MPD_INCLUDE)
             add_test(NAME dash-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dash_smoke.py"

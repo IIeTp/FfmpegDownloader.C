@@ -1,13 +1,30 @@
 """Exercise downloader retries through the injected curl transport."""
 
 import argparse
+import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
 
 from smoke import compare_remux, make_fixtures, run, split_fragmented_mp4
+
+
+def check_attempts(profile, expected, backoff):
+    with profile.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    attempts = sorted((int(e["http_status"]), int(e["accepted_offset"]), int(e["bytes"]))
+                      for e in rows if e["operation"] == "transport.fetch")
+    waits = [int(e["wall_ns"]) for e in rows if e["operation"] == "wait.retry"]
+    failures = [e for e in rows if e["operation"] == "transfer.attempt" and int(e["status"])]
+    if attempts != sorted(expected) or len(waits) != 1 or waits[0] < backoff * 1e9 - 1000000 or len(failures) != 1:
+        raise AssertionError(f"Unexpected attempts {attempts}, retry waits {waits}, failures {failures}")
+    summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", profile)
+    if "retry waits 1" not in summary:
+        raise AssertionError("Missing retry summary")
 
 
 def exercise(options, folder):
@@ -127,13 +144,22 @@ def exercise(options, folder):
         try:
             base_url = f"http://127.0.0.1:{server.server_port}"
             output = folder / "recovered.mkv"
-            run(options.cli, output, "--input", base_url + "/video.mp4", "--video", "0", "--audio", "0")
+            profile = folder / "recovered.csv"
+            run(options.cli, output, "--input", base_url + "/video.mp4", "--video", "0", "--audio", "0",
+                env=dict(os.environ, FMD_PROFILE=str(profile)) if options.profile else None)
+            if options.profile:
+                check_attempts(profile, [(503, 0, 0), (200, 0, len(payload))], 3)
             if len(requests) != 2 or requests[1] - requests[0] < 2.9:
                 raise AssertionError(f"Expected a single retry respecting Retry-After, saw {requests}")
             compare_remux(options.ffprobe, output, reference)
 
             ranged_output = folder / "resumed.mkv"
-            run(options.cli, ranged_output, "--hls", base_url + "/range.m3u8")
+            profile = folder / "resumed.csv"
+            run(options.cli, ranged_output, "--hls", base_url + "/range.m3u8",
+                env=dict(os.environ, FMD_PROFILE=str(profile)) if options.profile else None)
+            if options.profile:
+                check_attempts(profile, [(206, 0, initialization), (206, 0, partial_size),
+                                         (206, partial_size, media_length - partial_size)], 2)
             expected_ranges = [
                 (0, initialization - 1, None),
                 (initialization, len(payload) - 1, None),
@@ -167,6 +193,7 @@ def exercise(options, folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True)
+    parser.add_argument("--profile", action="store_true")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     arguments = parser.parse_args()

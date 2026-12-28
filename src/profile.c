@@ -18,9 +18,10 @@ struct fmd_event {
     int status;
     union {
         struct { int64_t pts, dts, duration; int num, den; } packet;
+        struct { uint64_t offset; unsigned int response; } attempt;
         int64_t http[5];
     };
-    enum { BASIC, PACKET, HTTP } detail;
+    enum { BASIC, PACKET, HTTP, ATTEMPT } detail;
 };
 
 struct page {
@@ -115,7 +116,8 @@ static void export_profile(void)
         fputs("thread,id,parent,operation,function,start_ns,wall_ns,cpu_ns,input,segment,track,bytes,status,"
               "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us,"
               "user_us,system_us,minor_faults,major_faults,voluntary_switches,involuntary_switches,"
-              "input_blocks,output_blocks,peak_rss_start_bytes,peak_rss_end_bytes,trace_bytes,trace_limit_bytes\n", file);
+              "input_blocks,output_blocks,peak_rss_start_bytes,peak_rss_end_bytes,trace_bytes,trace_limit_bytes,"
+              "accepted_offset,http_status\n", file);
     for (struct page *p = first, *next; p != NULL; p = next) {
         next = p->previous;
         for (size_t i = 0; file != NULL && i < p->count; ++i) {
@@ -139,6 +141,10 @@ static void export_profile(void)
                 export_usage(file);
             else
                 fputs(",,,,,,,,,,,,", file);
+            if (e->detail == ATTEMPT)
+                fprintf(file, ",%" PRIu64 ",%u", e->attempt.offset, e->attempt.response);
+            else
+                fputs(",,", file);
             fputc('\n', file);
         }
         free(p);
@@ -245,6 +251,15 @@ void fmd_profile_values(struct fmd_scope scope, uint64_t bytes, int status)
     if (scope.event != NULL) {
         scope.event->bytes = bytes;
         scope.event->status = status;
+    }
+}
+
+void fmd_profile_attempt(struct fmd_scope scope, uint64_t offset, unsigned int response)
+{
+    if (scope.event != NULL) {
+        scope.event->detail = ATTEMPT;
+        scope.event->attempt.offset = offset;
+        scope.event->attempt.response = response;
     }
 }
 

@@ -191,7 +191,8 @@ def benchmark(args, root, source, kind, base):
                 if not blocks or not payload <= sum(blocks) <= payload + 64 * len(blocks):
                     raise AssertionError("known lengths should only need the payload plus block headers")
             for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding",
-                        "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user"):
+                        "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
+                        "max submission gap", "DTS ", "transfer.attempt"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"

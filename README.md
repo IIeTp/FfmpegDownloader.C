@@ -50,6 +50,11 @@ python3 tools/profile_report.py run.csv --segment 0 1 --trace timeline.json
 The report uses zero-based input, segment ordinal and track indices. CSV indices start at one
 and zero means unknown. A packet can span reads, so segment attribution is limited to known
 byte transfers. Thread times overlap. Self time excludes nested events on the same thread.
+For each segment, `transport.fetch` reports the HTTP status when supplied, bytes accepted during
+that call and the previously accepted offset relative to the segment. `transfer.attempt` includes
+response validation. `wait.retry` measures actual backoff, summed across workers in the report.
+The maximum per-track submission gap runs from one write return to the next call for that track,
+including time spent on other tracks. `FMD_PROFILE_PACKETS=1` adds packet timestamps and DTS checks.
 Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Sampling CPU clocks adds per-event overhead.
 The report separates outstanding payload allocations from the overall process high-water mark
 (Linux or macOS), which includes preloaded resources and the trace itself. Traces are held in memory until exit

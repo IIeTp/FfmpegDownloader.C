@@ -1,7 +1,10 @@
 """Summarize one FMD_PROFILE run. All displayed plan indices start at zero."""
 
+from __future__ import annotations
+
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 import csv
 import json
 from pathlib import Path
@@ -64,18 +67,57 @@ def transport_activity(intervals):
           f"peak {peak}, {(duration - busy) / 1e6:.3f} ms idle within {duration / 1e6:.3f} ms")
 
 
+@dataclass
+class Track:
+    count: int = 0
+    size: int = 0
+    end: int = 0
+    longest_gap: int = 0
+    gap_start: int = 0
+    first_dts: float | None = None
+    last_dts: float | None = None
+    regressions: int = 0
+    failures: int = 0
+
+    def submit(self, event):
+        gap = event["start_ns"] - self.end
+        if self.count and gap > self.longest_gap:
+            self.longest_gap = gap
+            self.gap_start = self.end
+        self.end = event["end"]
+        self.count += 1
+        self.size += event["bytes"]
+        self.failures += event["status"] < 0
+        if event["dts"] not in ("", -(1 << 63)) and event["time_base_den"]:
+            dts = event["dts"] * event["time_base_num"] / event["time_base_den"]
+            if self.first_dts is None:
+                self.first_dts = dts
+            elif dts < self.last_dts:
+                self.regressions += 1
+            self.last_dts = dts
+
+    def describe(self, index):
+        print(f"Track {index}: {self.count} packets, {self.size} bytes, {self.failures} write errors, "
+              f"max submission gap {self.longest_gap / 1e6:.3f} ms at {self.gap_start / 1e6:.3f} ms")
+        if self.first_dts is not None:
+            print(f"  DTS {self.first_dts:.6f} -> {self.last_dts:.6f} s, {self.regressions} backwards")
+
+
 def report(args, trace):
     totals = defaultdict(lambda: [0, 0, 0, 0, 0])
     has_cpu = False
     usage = None
     selected = []
     roots = defaultdict(int)
-    tracks = defaultdict(lambda: [0, 0])
+    tracks = defaultdict(Track)
     moments = {}
     segments = defaultdict(dict)
     http = defaultdict(list)
     allocations = []
     transfers = []
+    responses = Counter()
+    retry_waits = []
+    failures = resumed = 0
     if trace:
         trace.write("[")
     separator = ""
@@ -98,10 +140,16 @@ def report(args, trace):
         if name == "io.write" and e["caller"] == "ffmpeg.write":
             moments["first packet I/O"] = min(moments.get("first packet I/O", start), start)
         if name == "ffmpeg.write":
-            track = tracks[e["track"] - 1]
-            track[0] += 1
-            track[1] += e["bytes"]
+            tracks[e["track"] - 1].submit(e)
+        if name == "transfer.attempt" and e["status"]:
+            failures += 1
+        if name == "wait.retry":
+            retry_waits.append(e["wall_ns"])
         if name == "transport.fetch" and owner[1] >= 0:
+            if e.get("http_status"):
+                responses[e["http_status"]] += 1
+            if e.get("accepted_offset"):
+                resumed += 1
             transfers.append((start, end))
             s = segments[owner]
             s["fetch_end"] = max(s.get("fetch_end", 0), end)
@@ -137,8 +185,10 @@ def report(args, trace):
     if trace:
         trace.write("]\n")
     for e in sorted(selected, key=lambda event: event["start_ns"]):
+        detail = (f"  HTTP={e['http_status']} accepted_offset={e['accepted_offset']}"
+                  if e.get("accepted_offset", "") != "" else "")
         print(f"{e['start_ns'] / 1e6:10.3f} ms  {e['thread']:3}  {e['operation']:24} {e['wall_ns'] / 1e3:10.2f} us"
-              f"  bytes={e['bytes']} status={e['status']}")
+              f"  bytes={e['bytes']} status={e['status']}{detail}")
     milestones = sorted(moments.items(), key=lambda item: item[1])
     print("From trace start (ms):", ", ".join(f"{key} {t / 1e6:.3f}" for key, t in milestones))
     if usage:
@@ -156,14 +206,19 @@ def report(args, trace):
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     if transfers:
         transport_activity(transfers)
+    if responses:
+        print("Segment HTTP responses:", ", ".join(f"{key} x {n}" for key, n in sorted(responses.items())))
+    if failures or retry_waits or resumed:
+        print(f"Failed attempts {failures}, resumed requests {resumed}, retry waits {len(retry_waits)} "
+              f"({sum(retry_waits) / 1e6:.3f} ms summed across workers)")
     if allocations:
         live = peak = 0
         for _, change in sorted(allocations):
             live += change
             peak = max(peak, live)
         print(f"Payload block allocations: {peak} bytes peak, {live} bytes outstanding")
-    for track, (count, size) in sorted(tracks.items()):
-        print(f"Track {track}: {count} packets, {size} bytes")
+    for index, track in sorted(tracks.items()):
+        track.describe(index)
     for key, times in http.items():
         print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
     for index in sorted({i for i, _ in segments}):
