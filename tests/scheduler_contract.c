@@ -7,8 +7,8 @@ enum { max_test_segments = 44 };
 
 struct scheduler_fixture {
     struct fmd_session session;
-    struct fmd_input_data inputs[2];
-    struct fmd_ready_segment ready[2][max_test_segments];
+    struct fmd_input_data inputs[3];
+    struct fmd_ready_segment ready[3][max_test_segments];
     struct fmd_plan plan;
     struct fmd_transport transport;
     char requests[max_test_segments + 4];
@@ -21,7 +21,7 @@ struct scheduler_fixture {
     bool release_startup_payload;
     bool hold_progress_payload;
     bool observed_partial_progress;
-    struct fmd_input_progress progress_inputs[2];
+    struct fmd_input_progress progress_inputs[3];
     atomic_size_t runtime_parallelism;
     fmd_runtime_notification notify;
     void *session_context;
@@ -110,12 +110,12 @@ static enum fmd_status fetch_marker(void *opaque, const struct fmd_request *requ
     return status;
 }
 
-static bool initialize(struct scheduler_fixture *fixture, const struct fmd_input *inputs,
-                       size_t parallelism)
+static bool initialize_inputs(struct scheduler_fixture *fixture, const struct fmd_input *inputs,
+                              size_t count, size_t parallelism)
 {
     fixture->transport = (struct fmd_transport){.context = fixture, .fetch = fetch_marker};
     fixture->plan = (struct fmd_plan){
-        .inputs = inputs, .input_count = 2, .parallelism = parallelism, .transport = &fixture->transport
+        .inputs = inputs, .input_count = count, .parallelism = parallelism, .transport = &fixture->transport
     };
     struct fmd_session *session = &fixture->session;
     session->plan = &fixture->plan;
@@ -139,6 +139,12 @@ static bool initialize(struct scheduler_fixture *fixture, const struct fmd_input
         return false;
     }
     return true;
+}
+
+static bool initialize(struct scheduler_fixture *fixture, const struct fmd_input *inputs,
+                       size_t parallelism)
+{
+    return initialize_inputs(fixture, inputs, 2, parallelism);
 }
 
 static bool read_marker(struct fmd_session *session, size_t input, size_t ordinal, char expected)
@@ -576,7 +582,10 @@ static void record_progress(void *opaque, const struct fmd_progress *progress)
     *(struct fmd_progress *)opaque = *progress;
 }
 
-static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes)
+enum lookahead_layout { one_pair, two_audio, two_video };
+
+static bool check_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes,
+                            enum lookahead_layout layout)
 {
     size_t videos = video_bytes == 0 ? 1 : 2;
     const struct fmd_segment video[] = {
@@ -594,15 +603,21 @@ static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t vi
         (void)snprintf(urls[i], sizeof(urls[i]), "http://fixture/%c", markers[i]);
         audio[i] = (struct fmd_segment){.request = {.url = urls[i], .expected_length = bytes}, .duration_us = 100000};
     }
-    const struct fmd_input inputs[] = {
+    size_t first_count = layout == two_audio ? limit / 2 : limit;
+    struct fmd_input inputs[] = {
         {.segments = video, .segment_count = videos, .format = FMD_INPUT_FMP4},
-        {.segments = audio, .segment_count = limit, .format = FMD_INPUT_FMP4}
+        {.segments = audio, .segment_count = first_count, .format = FMD_INPUT_FMP4},
+        {.segments = audio + first_count, .segment_count = limit - first_count, .format = FMD_INPUT_FMP4}
     };
+    if (layout == two_video) {
+        inputs[2] = inputs[0];
+    }
     struct scheduler_fixture fixture = {0};
-    if (!initialize(&fixture, inputs, slots)) {
+    if (!initialize_inputs(&fixture, inputs, layout == one_pair ? 2 : 3, slots)) {
         return false;
     }
     fixture.inputs[0].video = true;
+    fixture.inputs[2].video = layout == two_video;
     struct fmd_session *session = &fixture.session;
     struct fmd_error error = {0};
     enum fmd_status status = fmd_start_downloads(session, &error);
@@ -614,24 +629,35 @@ static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t vi
                !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
             fmd_poll_wait(&session->changed, &session->mutex);
         }
-        size_t eligible = bytes > 320 * 1024 ? 0 : limit - 1;
+        size_t eligible = bytes > 320 * 1024 ? 0 : limit - (layout == two_video ? 2 : 1);
         bool bounded = session->outstanding_media == limit && session->buffered_audio == eligible &&
-            session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == videos;
+            session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == videos * (layout == two_video ? 2u : 1u);
         fmd_unlock(&session->mutex);
         if (!bounded || !consume_marker(session, 0, 0, 'V')) {
             status = fmd_fail(&error, FMD_MEDIA_ERROR, "Small audio lookahead exceeded its limit or stalled");
         }
     }
+    if (status == FMD_OK && layout == two_video && !consume_marker(session, 2, 0, 'V')) {
+        status = FMD_MEDIA_ERROR;
+    }
     for (size_t i = 0; status == FMD_OK && i < limit; ++i) {
-        if (!consume_marker(session, 1, i, markers[i])) {
+        size_t input = i < first_count ? 1 : 2;
+        size_t ordinal = i < first_count ? i : i - first_count;
+        if (!consume_marker(session, input, ordinal, markers[i])) {
             status = FMD_MEDIA_ERROR;
         }
     }
-    if (status == FMD_OK && videos == 2 && !consume_marker(session, 0, 1, 'W')) {
+    if (status == FMD_OK && videos == 2 && (!consume_marker(session, 0, 1, 'W') ||
+        (layout == two_video && !consume_marker(session, 2, 1, 'W')))) {
         status = FMD_MEDIA_ERROR;
     }
     return finish(&fixture, status, &error) && session->buffered_audio == 0 &&
         session->buffered_audio_bytes == 0 && session->outstanding_media == 0;
+}
+
+static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes)
+{
+    return check_lookahead(slots, limit, bytes, video_bytes, one_pair);
 }
 
 static bool reuses_consumed_video_block(bool audio_first)
@@ -831,7 +857,11 @@ int main(void)
         bounds_lookahead(24, 44, 1, 1024) && bounds_lookahead(20, 36, 80 * 1024, 944 * 1024) &&
         bounds_lookahead(20, 35, 80 * 1024 + 1, 944 * 1024) && bounds_lookahead(20, 35, 80 * 1024, 944 * 1024 + 1) &&
         bounds_lookahead(20, 30, 144 * 1024, 1360 * 1024) && bounds_lookahead(20, 30, 1, 2 * 1024 * 1024) &&
-        bounds_lookahead(20, 20, 320 * 1024 + 1, 1024);
+        bounds_lookahead(20, 20, 320 * 1024 + 1, 1024) &&
+        check_lookahead(20, 36, 80 * 1024, 944 * 1024, two_audio) &&
+        check_lookahead(20, 35, 80 * 1024, 944 * 1024 + 1, two_audio) &&
+        check_lookahead(20, 24, 80 * 1024, 0, two_audio) &&
+        check_lookahead(20, 24, 80 * 1024, 944 * 1024, two_video);
     bool reuse = reuses_consumed_video_block(false) && reuses_consumed_video_block(true);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();

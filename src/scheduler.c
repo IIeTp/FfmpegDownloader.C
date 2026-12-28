@@ -104,6 +104,18 @@ static bool sooner(const struct fmd_session *session, size_t candidate, size_t c
     return a->segments[a->assigned].order < b->segments[b->assigned].order;
 }
 
+static size_t single_video(const struct fmd_session *session)
+{
+    size_t index = SIZE_MAX;
+    for (size_t i = 0; i < session->plan->input_count; ++i) {
+        if (session->inputs[i].video) {
+            if (index != SIZE_MAX) { return SIZE_MAX; }
+            index = i;
+        }
+    }
+    return index;
+}
+
 static bool window_full(const struct fmd_session *session, size_t slots)
 {
     size_t window = slots < 2 ? 2 : slots;
@@ -121,8 +133,8 @@ static bool window_full(const struct fmd_session *session, size_t slots)
      * for a video fragment of the largest size observed so far per position. */
     size_t positions = extra + 1;
     size_t allowance = extra < slots / 2 && extra < 10 ? FMD_AUDIO_LOOKAHEAD_BYTES : 0;
-    if (session->plan->input_count == 2) {
-        size_t index = session->inputs[0].video ? 0 : 1;
+    size_t index = single_video(session);
+    if (index != SIZE_MAX) {
         const struct fmd_input_data *video = &session->inputs[index];
         if (video->largest_video_fragment != 0 && video->assigned < session->plan->inputs[index].segment_count &&
             video->largest_video_fragment <= pair_budget / positions) {
