@@ -196,7 +196,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "peak storage MiB", "block reuses", "written by download %", "video wait ms",
                  "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms",
                  "before own fetch %", "after last fetch %", "max write gap ms",
-                 "pre-packet bytes", "unread at packet %")
+                 "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -220,6 +220,7 @@ def startup_times(path, kind, http=False):
     allocations = []
     storage = []
     writes = []
+    tail_spans = defaultdict(list)
     packets = []
     fetch_ends = {}
     receipts = []
@@ -279,6 +280,9 @@ def startup_times(path, kind, http=False):
                 if media:
                     times.setdefault("media", start)
                 writes.append((start, start + int(event[col.wall_ns]), media))
+            elif name in ("wait.packet", "ffmpeg.trailer", "download.finish"):
+                start = int(event[col.start_ns])
+                tail_spans[name].append((start, start + int(event[col.wall_ns])))
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
                 stamp = int(event[col.start_ns])
                 times[name] = min(stamp, times.get(name, stamp))
@@ -327,7 +331,11 @@ def startup_times(path, kind, http=False):
     publication_ns = times["output.publish"] - origin
     written = sum(size for _, _, size in writes)
     early = sum(size for _, end, size in writes if end <= last)
-    tail_io = sum(max(0, min(end, times["output.publish"]) - max(start, last)) for start, end, _ in writes)
+
+    def tail_ms(spans):
+        return sum(max(0, min(end, times["output.publish"]) - max(start, last)) for start, end in spans) / 1e6
+
+    tail_io = tail_ms((start, end) for start, end, _ in writes)
     if not written:
         raise AssertionError("no staging writes after packet submission")
     media_writes = [(start, end) for start, end, size in writes if size]
@@ -356,9 +364,10 @@ def startup_times(path, kind, http=False):
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
                reserved / 1048576, reuses, 100 * early / written, video_wait / 1e6, window_wait / 1e6,
-               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io / 1e6,
+               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io,
                100 * before / located if located else -1, 100 * after / located if located else -1, longest_gap,
-               delivered or -1, 100 * unread / delivered if delivered else -1)
+               delivered or -1, 100 * unread / delivered if delivered else -1,
+               tail_ms(tail_spans["wait.packet"]), tail_ms(tail_spans["ffmpeg.trailer"]), tail_ms(tail_spans["download.finish"]))
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -619,8 +628,12 @@ def benchmark(args, root, source, kind, base, stock):
             if pending < 1 or f"Scheduler peak pending media: {pending}," not in summary:
                 raise AssertionError("pending media counts differ from profile report")
             tail_io = metrics[TRACE_METRICS.index("tail output I/O ms")]
-            if f"Within mux: output I/O {tail_io:.3f} ms" not in summary:
-                raise AssertionError("output I/O after downloads differs from profile report")
+            packet_wait = metrics[TRACE_METRICS.index("tail packet wait ms")]
+            trailer = metrics[TRACE_METRICS.index("tail trailer ms")]
+            shutdown = metrics[TRACE_METRICS.index("tail shutdown ms")]
+            tail = f"Within mux: output I/O {tail_io:.3f} ms, packet wait {packet_wait:.3f} ms, trailer {trailer:.3f} ms"
+            if tail not in summary or f"download shutdown {shutdown:.3f} ms" not in summary:
+                raise AssertionError("work after downloads differs from profile report")
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")

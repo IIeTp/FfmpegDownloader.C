@@ -162,6 +162,11 @@ publication and after that download. The mux breakdown includes output I/O, pack
 waits and trailer writing. Trailer time includes its own output I/O.
 In `--startup` comparisons, `tail output I/O ms` counts only the time inside
 write callbacks in this interval, including partial overlap with the last download.
+`tail packet wait ms` counts waiting for a reader to supply the next packet.
+With a single input the mux thread reads directly, so this wait is zero.
+`tail trailer ms` includes the trailer's write callbacks, which also count
+toward output I/O. `tail shutdown ms` covers the download shutdown call.
+All four measurements end at the start of publication.
 
 To compare Matroska cluster sizes, run the same profiling build twice per pair.
 The candidate below asks FFmpeg to close clusters after about 128 KiB. Smaller clusters

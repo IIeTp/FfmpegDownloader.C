@@ -78,10 +78,24 @@ def check_startup(path):
     expected = {"planning ms": 1, "first video read ms": 1, "download MB/s": 1.5, "tail output I/O ms": 1.5,
                 "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1,
                 "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1,
-                "pre-packet bytes": -1, "unread at packet %": -1}
+                "pre-packet bytes": -1, "unread at packet %": -1,
+                "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
+    # Keep only time between the last segment completion at 3 ms and publication at 5 ms.
+    # A trailer can contain writes. Their time is included in both metrics.
+    tail = """1,wait.packet,0,0,100000,2200000,0,0
+1,wait.packet,0,0,1000000,2500000,0,0
+1,wait.packet,0,0,100000,3500000,0,0
+1,ffmpeg.trailer,0,0,900000,3600000,0,0
+1,io.write,0,0,400000,4000000,0,1000
+1,download.finish,0,0,700000,4500000,0,0"""
+    path.write_text(sample.replace("1,io.write,0,0,2000000,2500000,0,1000", tail) + footer)
+    clipped = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if [clipped[key] for key in ("tail packet wait ms", "tail trailer ms", "tail output I/O ms",
+                                 "tail shutdown ms")] != [0.6, 0.9, 0.4, 0.5]:
+        raise AssertionError(clipped)
     more = """1,io.write,0,0,200000,2500000,0,100
 1,io.write,0,0,100000,3000000,1,0
 1,io.write,0,0,600000,3500000,0,500
