@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import delivery_midpoint, tls_handshake_us
+from profile_report import delivery_midpoint, StagingWrites, tls_handshake_us
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
@@ -254,7 +254,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "before own fetch %", "after last fetch %", "max write gap ms",
                  "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms",
                  "written at half %", "midpoint lag ms", "video open+probe bytes", "video open+probe ms",
-                 "video open+probe wait ms")
+                 "video open+probe wait ms", "to first write packets", "to first write bytes",
+                 "to first write wait ms")
 TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
@@ -291,6 +292,7 @@ def startup_times(path, kind, http=False, *, https=False):
     allocations = []
     storage = []
     writes = []
+    staging = StagingWrites()
     tail_spans = defaultdict(list)
     packets = []
     fetch_ends = {}
@@ -321,6 +323,9 @@ def startup_times(path, kind, http=False, *, https=False):
             if len(event) != len(header):
                 raise AssertionError(f"invalid startup trace row {reader.line_num}")
             name = event[col.operation]
+            if staging.first is None and name in ("ffmpeg.write", "io.write", "wait.packet", "wait.segment"):
+                stamp = int(event[col.start_ns])
+                staging.observe(name, event[col.thread], stamp, stamp + int(event[col.wall_ns]), int(event[col.bytes]))
             # Only one reader owns input zero at a time. Traces are in
             # preorder by thread. Count nested AVIO work across all epochs.
             if name in ("ffmpeg.open", "ffmpeg.probe") and event[col.input] == "1":
@@ -465,6 +470,10 @@ def startup_times(path, kind, http=False, *, https=False):
                tail_ms(tail_spans["wait.packet"]), tail_ms(tail_spans["ffmpeg.trailer"]), tail_ms(tail_spans["download.finish"]))
     metrics += (midpoint[0], midpoint[1] / 1e6) if midpoint else (-1, -1)
     metrics += (setup_bytes, setup_ns / 1e6, setup_wait / 1e6) if setup_thread else (-1, -1, -1)
+    first = staging.first
+    if first is None or first.start + first.duration != times["media"] or first.wait > first.duration:
+        raise AssertionError("incorrect first media write or mux wait")
+    metrics += (first.packets, first.size, first.wait / 1e6)
     if https:
         if not handshakes:
             raise AssertionError("no TLS handshake recorded on the HTTPS origin")
@@ -767,6 +776,12 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             gap = metrics[TRACE_METRICS.index("max write gap ms")]
             if gap >= 0 and f"Longest gap between staging writes: {gap:.3f} ms" not in summary:
                 raise AssertionError("maximum write gap differs from profile report")
+            n = metrics[TRACE_METRICS.index("to first write packets")]
+            size = metrics[TRACE_METRICS.index("to first write bytes")]
+            wait = metrics[TRACE_METRICS.index("to first write wait ms")]
+            if (f"By first media write: {n} packets submitted, {size} bytes, "
+                    f"mux thread waiting for input {wait:.3f} ms") not in summary:
+                raise AssertionError("first media write counters differ from profile report")
             setup_bytes = metrics[TRACE_METRICS.index("video open+probe bytes")]
             setup_ms = metrics[TRACE_METRICS.index("video open+probe ms")]
             setup_wait = metrics[TRACE_METRICS.index("video open+probe wait ms")]

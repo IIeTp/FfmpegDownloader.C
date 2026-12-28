@@ -105,7 +105,8 @@ def check_startup(path):
                 "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1,
                 "pre-packet bytes": -1, "unread at packet %": -1,
                 "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0,
-                "written at half %": -1, "midpoint lag ms": -1}
+                "written at half %": -1, "midpoint lag ms": -1,
+                "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
@@ -122,6 +123,20 @@ def check_startup(path):
     if [clipped[key] for key in ("tail packet wait ms", "tail trailer ms", "tail output I/O ms",
                                  "tail shutdown ms")] != [0.6, 0.9, 0.4, 0.5]:
         raise AssertionError(clipped)
+    if clipped["to first write wait ms"] != 1.2:
+        raise AssertionError("incorrect packet wait before the first write")
+    # Ignore the background reader's wait. Include both submissions, even
+    # when the write starts inside the second call and inputs differ.
+    initial = """2,wait.segment,1,1,380000,2110000,0,0
+1,wait.segment,1,1,150000,2150000,0,0
+1,ffmpeg.write,1,2,2200000,2400000,0,750
+1,io.write,0,0,2000000,2500000,0,1000"""
+    path.write_text(sample.replace("1,io.write,0,0,2000000,2500000,0,1000", initial) + footer)
+    first = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if [first[key] for key in ("to first write packets", "to first write bytes", "to first write wait ms")] != [
+        2, 1750, 0.15
+    ]:
+        raise AssertionError(first)
     more = """1,io.write,0,0,200000,2500000,0,100
 1,io.write,0,0,100000,3000000,1,0
 1,io.write,0,0,600000,3500000,0,500

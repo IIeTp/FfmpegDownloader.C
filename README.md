@@ -197,6 +197,13 @@ With a single input the mux thread reads directly, so this wait is zero.
 toward output I/O. `tail shutdown ms` covers the download shutdown call.
 All four measurements end at the start of publication.
 
+The `to first write` columns count packets and their bytes submitted up to
+and including the call that triggers the first media write. The wait column
+counts the time the mux thread spent blocked on packets or segment bytes
+after the first submission and before that write. This separates time
+waiting for more input from time spent on other work while filling a cluster.
+Packet bytes exclude container overhead and can span multiple clusters.
+
 To compare Matroska cluster sizes, run the same profiling build twice per pair.
 The candidate below asks FFmpeg to close clusters after about 128 KiB. Smaller clusters
 can bring the first media write forward and increase container overhead. Omit the
