@@ -96,6 +96,11 @@ The optional profile tests `manifest-hevc` and `manifest-av1` use libx265 and
 libsvtav1, respectively. If needed, set `FMD_TEST_HEVC_ENCODER` or
 `FMD_TEST_AV1_ENCODER` to the path of a separate FFmpeg executable for fixture
 generation. This leaves the downloader's FFmpeg runtime unchanged.
+For generated AV1 with `--profile`, the benchmark checks the source frame
+count and compares decoded SHA-256 frame hashes against the warm-up output
+outside the timed runs. This extra check uses the fixture encoder or the
+selected FFmpeg executable with libdav1d or libaom-av1, rawvideo and
+framehash support. The benchmark reports when it skips the check.
 For clear fMP4 with a single H.264, HEVC or AV1 video stream, the reader can supply
 a missing common frame rate when 20 indexed DTS intervals match the declared average.
 This applies to 15, 24, 25, 30, 48, 50, 60 and 120 fps, plus 15000, 24000,

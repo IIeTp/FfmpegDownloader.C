@@ -36,7 +36,7 @@ def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=No
     if stereo_kbps:
         source.extend(["-ac:a", "2", "-b:a", f"{stereo_kbps}k"])
     if codec == "av1":
-        video = ["-c:v", "libsvtav1", "-preset", "11", "-crf", "35", "-svtav1-params", "lp=2"]
+        video = ["-c:v", "libsvtav1", "-preset", "10", "-crf", "35", "-svtav1-params", "lp=2"]
     elif codec == "hevc":
         video = ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "26",
                  "-x265-params", "pools=none:frame-threads=1:scenecut=0:open-gop=0:log-level=error"]
@@ -578,19 +578,51 @@ def video_info(ffprobe, path):
                "-show_data_hash", "sha256", "-of", "csv=p=0", path).strip()
 
 
+def join_fmp4(source, index, complete):
+    if (source / "combined-init.m4s").is_file():
+        parts = [source / "combined-init.m4s", *sorted(source.glob("combined-[0-9]*.m4s"))]
+    else:
+        parts = [source / f"init-stream{index}.m4s", *sorted(source.glob(f"chunk-stream{index}-*.m4s"))]
+    with complete.open("xb") as target:
+        for part in parts:
+            with part.open("rb") as stream:
+                shutil.copyfileobj(stream, target)
+
+
+def verify_av1_frames(args, source, output):
+    """A stream copy can preserve broken encoder output byte for byte."""
+    for decoder in dict.fromkeys((os.environ.get("FMD_TEST_AV1_ENCODER", args.ffmpeg), args.ffmpeg)):
+        names = run(decoder, "-hide_banner", "-decoders").split()
+        codec = next((name for name in ("libdav1d", "libaom-av1") if name in names), None)
+        if (codec and "framehash" in run(decoder, "-hide_banner", "-muxers").split() and
+                "rawvideo" in run(decoder, "-hide_banner", "-encoders").split()):
+            break
+    else:
+        print("Skipping AV1 frame check (requires a software decoder, rawvideo and framehash)", file=sys.stderr)
+        return
+
+    def frames(path):
+        digest = run(decoder, "-nostdin", "-v", "error", "-xerror", "-c:v", codec, "-threads:v", "2", "-i", path,
+                     "-map", "0:v:0", "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
+                     "-f", "framehash", "-hash", "sha256", "pipe:1", timeout=args.runner_timeout)
+        return [line.rsplit(",", 1)[-1].strip() for line in digest.splitlines() if line and not line.startswith("#")]
+
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        video = Path(temp) / "source.mp4"
+        join_fmp4(source, 0, video)
+        original = frames(video)
+        if len(original) != args.fps * args.seconds or any(len(value) != 64 for value in original):
+            raise AssertionError(f"unexpected generated AV1 frame count or hash ({len(original)} frames)")
+        if frames(output) != original:
+            raise AssertionError("AV1 frame hashes changed during remux")
+
+
 def stock_fmp4_inputs(root, source):
     inputs = []
     combined = (source / "combined-init.m4s").is_file()
     for index in range(1 if combined else 2):
         complete = root / f"stream{index}.mp4"
-        if combined:
-            parts = [source / "combined-init.m4s", *sorted(source.glob("combined-[0-9]*.m4s"))]
-        else:
-            parts = [source / f"init-stream{index}.m4s", *sorted(source.glob(f"chunk-stream{index}-*.m4s"))]
-        with complete.open("xb") as target:
-            for part in parts:
-                with part.open("rb") as stream:
-                    shutil.copyfileobj(stream, target)
+        join_fmp4(source, index, complete)
         inputs.extend(["-i", complete])
     return inputs, "0:a:0" if combined else "1:a:0"
 
@@ -785,6 +817,8 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                 if previous != current:
                     raise AssertionError(f"video metadata changed: {previous!r} -> {current!r}")
         if not cycle and args.profile:
+            if args.codec == "av1":
+                verify_av1_frames(args, source, outputs[1])
             path = root / f"{kind}.csv"
             metrics = startup_times(path, kind, args.http, https=args.https)
             if args.http and metrics[-1] < 1:
