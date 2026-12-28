@@ -61,12 +61,66 @@ static bool release_reference(struct fmd_block *block)
     return true;
 }
 
+enum { block_size = 64 * 1024, first_block_size = 16 * 1024, max_spares = 512 };
+
+/* Multi-input downloads have short audio transfers interleaved with bursts
+ * of large video fragments. Let any worker reuse a reader's full-size block.
+ * The session owns the free list and never preallocates its capacity. */
+static struct fmd_block *take_spare(struct fmd_session *session)
+{
+    fmd_lock(&session->mutex);
+    struct fmd_block *block = session->spare_blocks;
+    if (block != NULL) {
+        session->spare_blocks = block->next;
+        --session->spare_count;
+    }
+    fmd_unlock(&session->mutex);
+    return block;
+}
+
+static void discard_block(struct fmd_block *block)
+{
+    FMD_SCOPE("buffer.discard");
+    FMD_VALUES(sizeof(*block) + block->capacity, 0);
+    free(block);
+}
+
+void fmd_release_spares(struct fmd_session *session)
+{
+    /* All readers and workers have joined. */
+    while (session->spare_blocks != NULL) {
+        struct fmd_block *block = session->spare_blocks;
+        session->spare_blocks = block->next;
+        discard_block(block);
+    }
+    session->spare_count = 0;
+}
+
+static void release_block(struct fmd_session *session, struct fmd_block *block)
+{
+    FMD_SCOPE("buffer.free", .input = block->source_input, .segment = block->source_segment);
+    FMD_VALUES(sizeof(*block) + block->capacity, 0);
+    if (session != NULL && session->plan->input_count > 1 && block->capacity == block_size) {
+        fmd_lock(&session->mutex);
+        if (session->spare_count < max_spares &&
+            session->completed < session->work_count - session->initialization_aliases) {
+            block->next = session->spare_blocks;
+            session->spare_blocks = block;
+            ++session->spare_count;
+            fmd_unlock(&session->mutex);
+            return;
+        }
+        fmd_unlock(&session->mutex);
+    }
+    discard_block(block);
+}
+
 void fmd_release_blocks(struct fmd_block *block)
 {
     while (block != NULL) {
         struct fmd_block *next = block->next;
         if (release_reference(block)) {
-            free(block);
+            release_block(NULL, block);
         }
         block = next;
     }
@@ -79,7 +133,7 @@ void fmd_release_payload_block(struct fmd_session *session, size_t input, struct
             (void)atomic_fetch_sub_explicit(&session->inputs[input].retained_bytes, block->length,
                                             memory_order_relaxed);
         }
-        free(block);
+        release_block(session, block);
     }
 }
 
@@ -97,6 +151,8 @@ static void publish(struct transfer_sink *sink, struct fmd_buffer *buffer)
     if (buffer->head == NULL) {
         return;
     }
+    FMD_SCOPE("buffer.publish");
+    FMD_VALUES(buffer->length, sink->streaming);
     struct fmd_buffer *destination = &sink->segment->published;
     if (destination->tail == NULL) {
         destination->head = buffer->head;
@@ -105,6 +161,13 @@ static void publish(struct transfer_sink *sink, struct fmd_buffer *buffer)
     }
     destination->tail = buffer->tail;
     sink->segment->body_length = sink->body_length;
+    if (!sink->published && sink->can_stream && sink->segment->input_format == FMD_INPUT_FMP4 &&
+        sink->session->plan->input_count > 1) {
+        struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+        if (input->video && sink->body_length > input->largest_video_fragment) {
+            input->largest_video_fragment = sink->body_length;
+        }
+    }
     *buffer = (struct fmd_buffer){0};
     sink->published = true;
 }
@@ -135,8 +198,12 @@ static enum fmd_status begin_body(void *opaque, const struct fmd_response *respo
     if (sink->received == 0) {
         /* Transfer validation forwards an ETag only for a verified range. */
         sink->streaming = sink->can_stream && response->etag != NULL;
+        FMD_SCOPE(!sink->can_stream ? "response.buffered" :
+                  sink->streaming ? "response.range" :
+                  response->http_status == 200 ? "response.whole" : "response.untagged");
+        sink->body_length = response->has_range ? response->range_end - response->range_start + 1 :
+            (response->has_content_length ? response->content_length : 0);
         if (sink->streaming) {
-            sink->body_length = response->range_end - response->range_start + 1;
             struct fmd_session *session = sink->session;
             struct fmd_input_data *input = &session->inputs[sink->input_index];
             if (sink->segment == &input->segments[input->first_media]) {
@@ -179,6 +246,8 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
     if (bandwidth == 0 || bytes == 0) {
         return true;
     }
+    FMD_SCOPE("bandwidth.reserve");
+    FMD_VALUES(bytes, 0);
     fmd_lock(&session->mutex);
     uint64_t generation = session->bandwidth_generation;
     uint64_t due = 0;
@@ -211,15 +280,54 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
             return true;
         }
         uint64_t wait = due - now;
+        FMD_SCOPE("wait.bandwidth");
         fmd_wait_ms(&session->changed, &session->mutex, wait > 50000 ? 50 : (uint32_t)((wait + 999) / 1000));
     }
     fmd_unlock(&session->mutex);
     return false;
 }
 
+static struct fmd_block *allocate_block(const struct transfer_sink *sink)
+{
+    /* Cap allocations even when the response advertises an untrusted size. */
+    uint64_t total = sink->body_length != 0 ? sink->body_length : sink->expected_length;
+    const struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+    size_t limit = block_size;
+    if (sink->streaming && sink->received < block_size && sink->segment == &input->segments[input->first_media]) {
+        /* Publish at 16, 32 and 64 KiB before returning to regular block boundaries. */
+        limit = sink->received < first_block_size ? first_block_size : (size_t)sink->received;
+    }
+    size_t capacity = total > sink->received && total - sink->received < limit ?
+        (size_t)(total - sink->received) : limit;
+    FMD_SCOPE("buffer.alloc");
+    struct fmd_block *block = capacity == block_size && sink->session->plan->input_count > 1 ?
+        take_spare(sink->session) : NULL;
+    if (block == NULL) {
+        FMD_SCOPE("buffer.reserve");
+        block = malloc(sizeof(*block) + capacity);
+        FMD_VALUES(sizeof(*block) + capacity, block == NULL);
+    }
+    FMD_VALUES(sizeof(*block) + capacity, block == NULL);
+    if (block != NULL) {
+        block->next = NULL;
+        block->length = 0;
+        block->references = 1;
+        block->capacity = capacity;
+#ifdef FMD_PROFILE
+        /* A reader, a retry or session cleanup can free this on a different
+         * thread. Shared initialization aliases retain the original owner. */
+        block->source_input = fmd_profile_index(sink->session->input_indices, sink->input_index);
+        block->source_segment = (size_t)(sink->segment - input->segments) + 1;
+#endif
+    }
+    return block;
+}
+
 static enum fmd_status append_body(void *opaque, const void *data, size_t length)
 {
     struct transfer_sink *sink = opaque;
+    FMD_SCOPE("download.receive");
+    FMD_VALUES(length, 0);
     struct fmd_buffer *buffer = &sink->buffer;
     if (sink->error != FMD_OK) {
         return sink->error;
@@ -239,14 +347,11 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
     const unsigned char *source = data;
     while (length > 0) {
         struct fmd_block *tail = buffer->tail;
-        if (tail == NULL || tail->length == sizeof(tail->data)) {
-            struct fmd_block *block = malloc(sizeof(*block));
+        if (tail == NULL || tail->length == tail->capacity) {
+            struct fmd_block *block = allocate_block(sink);
             if (block == NULL) {
                 return sink->error = FMD_OUT_OF_MEMORY;
             }
-            block->next = NULL;
-            block->length = 0;
-            block->references = 1;
             if (tail != NULL) {
                 tail->next = block;
             } else {
@@ -255,10 +360,13 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
             buffer->tail = block;
             tail = block;
         }
-        size_t available = sizeof(tail->data) - tail->length;
+        size_t available = tail->capacity - tail->length;
         size_t chunk = length < available ? length : available;
         memcpy(tail->data + tail->length, source, chunk);
         tail->length += chunk;
+#ifdef FMD_PROFILE
+        buffer->length += chunk;
+#endif
         sink->received += chunk;
         if (sink->session->plan->progress != NULL) {
             (void)atomic_fetch_add_explicit(&sink->session->inputs[sink->input_index].retained_bytes, chunk,
@@ -266,10 +374,15 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         }
         source += chunk;
         length -= chunk;
-        if (sink->streaming && tail->length == sizeof(tail->data)) {
+        if (sink->streaming && tail->length == tail->capacity && sink->received < sink->body_length) {
             fmd_lock(&sink->session->mutex);
+            struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+            bool requested = input->demand != SIZE_MAX && &input->segments[input->demand] == sink->segment;
+            bool empty = sink->segment->published.head == NULL;
             publish(sink, buffer);
-            fmd_signal(&sink->session->changed);
+            if (requested && empty) {
+                fmd_notify_one(&input->payload_ready);
+            }
             fmd_unlock(&sink->session->mutex);
         }
     }
@@ -302,11 +415,20 @@ static void share_initialization(struct fmd_input_data *input, const struct fmd_
     }
 }
 
+static bool small_audio(const struct fmd_input_data *input, const struct fmd_ready_segment *segment)
+{
+    return input->av && !input->video && segment->input_format == FMD_INPUT_FMP4 &&
+        segment->body_length <= FMD_AUDIO_LOOKAHEAD_BYTES;
+}
+
 void fmd_download_worker(void *opaque)
 {
     struct fmd_session *session = opaque;
+    FMD_SCOPE("download");
     struct fmd_work work;
     while (fmd_take_work(session, &work)) {
+        FMD_SCOPE("download.segment", .input = fmd_profile_index(session->input_indices, work.input),
+                  .segment = work.ordinal + 1);
         const struct fmd_input *input = &session->plan->inputs[work.input];
         const struct fmd_segment *segment = &input->segments[work.ordinal];
         struct fmd_request request = segment->request;
@@ -353,6 +475,10 @@ void fmd_download_worker(void *opaque)
                 sink.segment->body_length = sink.received;
                 sink.segment->ready = true;
                 struct fmd_input_data *state = &session->inputs[work.input];
+                if (!segment->initialization && small_audio(state, sink.segment)) {
+                    ++session->buffered_audio;
+                    session->buffered_audio_bytes += sink.received;
+                }
                 share_initialization(state, sink.segment);
                 ++state->completed;
                 while (state->ready_prefix < input->segment_count && state->segments[state->ready_prefix].ready) {
@@ -364,6 +490,11 @@ void fmd_download_worker(void *opaque)
                 session->has_mux_media |= has_input_media(state);
                 ++session->completed;
                 session->finished_work[session->finished_count++] = work;
+                /* Other media completions cannot satisfy this reader. Keep
+                 * wakeups for map aliases and WebVTT demand for the tail. */
+                if (!can_stream || state->demand == work.ordinal || state->demand == SIZE_MAX) {
+                    fmd_notify_one(&state->payload_ready);
+                }
                 fmd_signal(&session->changed);
             } else {
                 session->failure = error;
@@ -376,6 +507,7 @@ void fmd_download_worker(void *opaque)
             }
         }
         fmd_unlock(&session->mutex);
+        FMD_VALUES(sink.received, status);
         fmd_release_payload(session, work.input, sink.buffer.head);
     }
 }
@@ -400,7 +532,6 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
             if (input->demand == ordinal) {
                 input->demand = SIZE_MAX;
                 ++input->demand_generation;
-                fmd_signal(&session->changed);
             }
             fmd_unlock(&session->mutex);
             return 1;
@@ -408,13 +539,33 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
         if (input->demand != demand) {
             input->demand = demand;
             ++input->demand_generation;
-            fmd_signal(&session->changed);
+            /* The scheduler can only act on an unassigned ordinal. A reader
+             * waiting for the next block still records demand for publish(). */
+            if (input->assigned <= demand) {
+                fmd_signal(&session->changed);
+            }
         }
         if (!wait) {
             fmd_unlock(&session->mutex);
             return 0;
         }
-        fmd_wait(&session->changed, &session->mutex);
+        FMD_SCOPE("wait.segment", .input = fmd_profile_index(session->input_indices, input_index),
+                  .segment = ordinal + 1);
+        /* Status zero in earlier traces did not distinguish timeouts. */
+        FMD_VALUES(0, 1);
+        /* The sole AVIO reader runs on the caller, which must continue polling cancellation. */
+        if (allow_partial && session->plan->input_count == 1 && session->plan->is_cancelled != NULL) {
+            if (fmd_poll_wait(&input->payload_ready, &session->mutex)) {
+                FMD_VALUES(0, 2);
+            }
+            fmd_unlock(&session->mutex);
+            if (fmd_cancelled(session->plan)) {
+                return -1;
+            }
+            fmd_lock(&session->mutex);
+        } else {
+            fmd_wait(&input->payload_ready, &session->mutex);
+        }
     }
     fmd_unlock(&session->mutex);
     return -1;
@@ -433,14 +584,44 @@ int fmd_read_segment_blocks(struct fmd_session *session, size_t input, size_t or
     return take(session, input, ordinal, wait, true, blocks, complete, total_length);
 }
 
+static void retire_video_size(struct fmd_input_data *input, const struct fmd_input *descriptor, size_t index)
+{
+    /* A long opening fragment can overestimate later video sizes.
+     * Recompute when the maximum leaves the window, or when the
+     * backlog shrinks enough to scan it under the session mutex. */
+    enum { scan_limit = 2 * FMD_MAX_EXTRA_MEDIA };
+    size_t pending = input->assigned - input->consumed_prefix;
+    if (input->largest_video_fragment == 0 || pending > scan_limit ||
+        (pending != scan_limit && input->segments[index].body_length != input->largest_video_fragment)) {
+        return;
+    }
+    uint64_t largest = 0;
+    for (size_t i = input->consumed_prefix; i < input->assigned; ++i) {
+        const struct fmd_ready_segment *segment = &input->segments[i];
+        if (!descriptor->segments[i].initialization && segment->input_format == FMD_INPUT_FMP4 &&
+            segment->body_length > largest) {
+            largest = segment->body_length;
+        }
+    }
+    input->largest_video_fragment = largest;
+}
+
 void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_t ordinal)
 {
+    FMD_SCOPE("reader.consumed", .input = fmd_profile_index(session->input_indices, input_index),
+              .segment = ordinal + 1);
     fmd_lock(&session->mutex);
     struct fmd_input_data *input = &session->inputs[input_index];
     const struct fmd_input *descriptor = &session->plan->inputs[input_index];
     input->segments[ordinal].consumed = true;
     while (input->consumed_prefix < descriptor->segment_count && input->segments[input->consumed_prefix].consumed) {
-        if (!descriptor->segments[input->consumed_prefix++].initialization) {
+        size_t index = input->consumed_prefix++;
+        retire_video_size(input, descriptor, index);
+        if (!descriptor->segments[index].initialization) {
+            if (small_audio(input, &input->segments[index])) {
+                --session->buffered_audio;
+                session->buffered_audio_bytes -= input->segments[index].body_length;
+            }
             --session->outstanding_media;
         }
     }

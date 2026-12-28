@@ -175,6 +175,12 @@ def early_fixture(ffmpeg, folder):
             f'#EXT-X-MAP:URI="{name}.mp4",BYTERANGE="{first}@0"\n'
             f"#EXTINF:12,\n#EXT-X-BYTERANGE:{len(data) - first}@{start}\n{name}.mp4\n#EXT-X-ENDLIST\n"
         ).encode()
+    routes["/early.mpd"] = f"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+        mediaPresentationDuration="PT12S"><Period><AdaptationSet mimeType="video/mp4">
+        <Representation id="video" bandwidth="200000"><BaseURL>early.mp4</BaseURL>
+        <SegmentList timescale="1" duration="12"><Initialization range="0-{first - 1}"/>
+        <SegmentURL mediaRange="{first}-{len(data) - 1}"/></SegmentList></Representation>
+        </AdaptationSet></Period></MPD>""".encode()
     reference = folder / "early-reference.mkv"
     run(ffmpeg, "-v", "error", "-nostdin", "-i", source, "-c", "copy", reference)
     return routes, prefix_size, reference
@@ -448,6 +454,7 @@ def check_mux(options, folder):
         "/late-tail.vtt": routes["/part2.vtt"].removeprefix(b"WEBVTT\n\n"),
     })
 
+    routes["/early-pair.m3u8"] = routes["/late-master.m3u8"].replace(b"late-video.m3u8", b"early.m3u8")
     waiting = threading.Event()
     invalid_sent = threading.Event()
     release = threading.Event()
@@ -615,16 +622,28 @@ def check_mux(options, folder):
                     raise AssertionError(f"Late subtitles changed {stream} media packets")
 
             reference_packets = packets(options.ffprobe, early_reference)
-            for name in ("early", "shifted"):
+            pair_reference = folder / "pair-reference.mkv"
+            run(options.cli, pair_reference, "--hls", base_url + "/late-master.m3u8", env=env)
+            cases = {
+                "early": ["--hls", base_url + "/early.m3u8", "--video-only"],
+                "shifted": ["--hls", base_url + "/shifted.m3u8", "--video-only"],
+                "early-pair": ["--hls", base_url + "/early-pair.m3u8"],
+            }
+            if options.dash:
+                cases["early-dash"] = ["--dash", base_url + "/early.mpd", "--video-only", "--video-id", "video"]
+            for name, selection in cases.items():
                 output = folder / f"{name}.mkv"
-                args = [options.cli, output, "--hls", base_url + f"/{name}.m3u8", "--video-only"]
+                args = [options.cli, output, *selection]
                 early_prefix_sent.clear()
                 release_early.clear()
                 with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                     try:
                         if not early_prefix_sent.wait(4):
                             raise AssertionError(f"{name}: ranged fMP4 fixture did not deliver its media prefix")
-                        wait_for_stage(folder, output.name, process, 5)
+                        # Require media data, since a header alone does not demonstrate early packet submission.
+                        wait_for_stage(folder, output.name, process, 5, minimum=16384)
+                        if output.exists():
+                            raise AssertionError(f"{name}: published before the response completed")
                         release_early.set()
                         _, stderr = process.communicate(timeout=10)
                         if process.returncode != 0:
@@ -634,7 +653,9 @@ def check_mux(options, folder):
                         if process.poll() is None:
                             process.kill()
                             process.communicate()
-                if packets(options.ffprobe, output) != reference_packets:
+                if name == "early-pair":
+                    compare_remux(options.ffprobe, output, pair_reference)
+                elif packets(options.ffprobe, output) != reference_packets:
                     raise AssertionError(f"{name}: incremental fMP4 changed the packet sequence")
 
             rejected = folder / "rejected.mkv"
@@ -669,6 +690,7 @@ def main():
     parser.add_argument("--cli", type=Path, required=True, help="Path to ffmpeg-downloader")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--dash", action="store_true")
     options = parser.parse_args()
     options.cli = options.cli.resolve()
     artifacts = Path(__file__).resolve().parents[1] / "_artifacts"

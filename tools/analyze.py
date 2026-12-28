@@ -101,10 +101,14 @@ def main():
     else:
         expected.remove(root / "src" / "ffmpeg_loader_win.c")
     cache = (options.build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+    if not cmake_option(cache, "FMD_PROFILE"):
+        expected.remove(root / "src" / "profile.c")
     testing = cmake_option(cache, "BUILD_TESTING")
     curl_tests = cmake_option(cache, "FMD_BUILD_CURL_TESTS")
     manifest_adapter = cmake_option(cache, "FMD_BUILD_MANIFEST_ADAPTER") or curl_tests
     if testing:
+        if cmake_option(cache, "FMD_PROFILE"):
+            expected.add(root / "tests" / "profile_contract.c")
         expected.update(root / "tests" / name for name in (
             "core_contract.c", "scheduler_contract.c", "retry_contract.c", "naming_contract.c", "preset_contract.c",
         ))
@@ -113,6 +117,8 @@ def main():
         expected.update((root / "adapters" / "manifest").glob("*.c"))
         if testing:
             expected.add(root / "tests" / "manifest_contract.c")
+            if os.name != "nt":
+                expected.add(root / "tests" / "manifest_memory.c")
     if curl_tests:
         expected.update((main_source, root / "tests" / "curl_transport.c"))
     observed = {(Path(entry["directory"]) / entry["file"]).resolve() for entry in entries}

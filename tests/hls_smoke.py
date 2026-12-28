@@ -9,7 +9,7 @@ import re
 import struct
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Barrier, BrokenBarrierError, Thread
 
 from smoke import compare_remux, make_fixtures, probe, run, split_fragmented_mp4
 
@@ -58,6 +58,15 @@ def make_server(routes, requests):
             if requested_range == "bytes=0-":
                 requested_range = None  # The fixture ignores optional whole-resource range probes.
             requests[(self.path, requested_range)] += 1
+            barrier = getattr(self.server, "playlist_barrier", None)
+            if barrier and self.path in (
+                "/media/video.m3u8", "/media/audio.m3u8", "/media/captions.m3u8", "/media/other.m3u8"
+            ):
+                try:
+                    barrier.wait(timeout=5)
+                except BrokenBarrierError:
+                    self.send_error(500, "Selected playlists were fetched serially")
+                    return
             data = routes.get(self.path)
             if data is None:
                 self.send_error(404)
@@ -166,7 +175,9 @@ unused-variant.m3u8
             compare_remux(options.ffprobe, direct, shared_reference)
 
             split = folder / "split.mkv"
+            server.playlist_barrier = Barrier(2)
             run(options.cli, split, "--hls", base + "/catalog/master.m3u8", "--variant", "1", "--audio-rendition", "1")
+            server.playlist_barrier = None
             compare_remux(options.ffprobe, split, split_reference)
 
             ts_output = folder / "transport.mkv"
@@ -193,14 +204,49 @@ unused-variant.m3u8
             if requests != expected:
                 raise AssertionError(f"HLS request mismatch. Actual={requests!r}, expected={expected!r}")
 
+            # A single slot must reject the primary before requesting a sibling.
+            routes["/catalog/bad-master.m3u8"] = master.replace(b"video.m3u8", b"gap.m3u8")
+            invalid = folder / "bad-master.mkv"
+            count = requests["/media/audio.m3u8", None]
+            captions = requests["/media/captions.m3u8", None]
+            expect_status(8, options.cli, invalid, "--hls", base + "/catalog/bad-master.m3u8",
+                          "--variant", "1", "--audio-rendition", "1", "--subtitle-rendition", "0", "--parallel", "1")
+            if (requests["/media/audio.m3u8", None] != count or requests["/media/captions.m3u8", None] != captions
+                    or invalid.exists()):
+                raise AssertionError("A failed single-slot variant should not request any external renditions")
+            routes["/catalog/bad-audio.m3u8"] = master.replace(b"audio.m3u8", b"bad.m3u8")
+            routes["/media/bad.m3u8"] = b"invalid"
+            expect_status(7, options.cli, invalid, "--hls", base + "/catalog/bad-audio.m3u8",
+                          "--variant", "1", "--audio-rendition", "1", "--subtitle-rendition", "0")
+            if invalid.exists():
+                raise AssertionError("Invalid prefetched audio yielded an output")
+
             multitrack = folder / "multitrack.mkv"
+            server.playlist_barrier = Barrier(3)
             run(options.cli, multitrack, "--hls", base + "/catalog/master.m3u8", "--variant", "1",
-                "--audio-rendition", "0", "--audio-rendition", "1", "--subtitle-rendition", "0")
+                "--audio-rendition", "0", "--audio-rendition", "1", "--subtitle-rendition", "0", "--parallel", "20")
+            server.playlist_barrier = None
             for index, reference in enumerate((shared_reference, split_reference)):
                 if packet_hashes(options.ffprobe, multitrack, f"a:{index}") != packet_hashes(options.ffprobe, reference, "a:0"):
                     raise AssertionError(f"HLS rendition {index} did not preserve the selected audio track")
             if len(packet_hashes(options.ffprobe, multitrack, "s:0")) != 1:
                 raise AssertionError("HLS WebVTT rendition did not produce the expected subtitle packet")
+
+            # No primary request. Both external audio playlists should overlap
+            # while the selected track order stays independent of response order.
+            routes["/catalog/audio.m3u8"] = master.replace(b'NAME="In-band"', b'NAME="Second",URI="../media/other.m3u8"')
+            routes["/media/other.m3u8"] = variant
+            audio_only = folder / "audio-only.mkv"
+            video_requests = requests["/media/video.m3u8", None]
+            server.playlist_barrier = Barrier(2)
+            run(options.cli, audio_only, "--hls", base + "/catalog/audio.m3u8", "--variant", "1", "--audio-only",
+                "--audio-rendition", "1", "--audio-rendition", "0", "--parallel", "2")
+            server.playlist_barrier = None
+            if requests["/media/video.m3u8", None] != video_requests:
+                raise AssertionError("An unselected HLS variant was requested")
+            for index, reference in enumerate((split_reference, shared_reference)):
+                if packet_hashes(options.ffprobe, audio_only, f"a:{index}") != packet_hashes(options.ffprobe, reference, "a:0"):
+                    raise AssertionError("Audio-only HLS changed the selected rendition order")
 
             redirected = folder / "redirected.mkv"
             run(options.cli, redirected, "--hls", base + "/redirect.m3u8")

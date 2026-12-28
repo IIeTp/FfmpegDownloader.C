@@ -21,6 +21,14 @@ set(FMD_MPD_LIBRARY "" CACHE FILEPATH "Optional MPDParser.C library")
 set(FMD_MPD_RUNTIME_DIR "" CACHE PATH "Optional MPDParser.C runtime directory for the DASH smoke test")
 option(FMD_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
+option(FMD_PROFILE "Enable opt-in tracing in test runners" OFF)
+if(FMD_PROFILE)
+    if(NOT UNIX OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        message(FATAL_ERROR "FMD_PROFILE requires a POSIX host and Clang or GCC")
+    endif()
+    add_compile_definitions(FMD_PROFILE=1)
+endif()
+
 set(fmd_native_sources src/mux.c src/subtitle_transcode.c src/output_metadata.c)
 if(FMD_FFMPEG_ROOT)
     find_path(FMD_FFMPEG_INCLUDE libavformat/avformat.h PATHS "${FMD_FFMPEG_ROOT}/include"
@@ -156,6 +164,12 @@ if(FMD_BUILD_MANIFEST_ADAPTER OR FMD_BUILD_CURL_TESTS)
     endif()
 endif()
 if(BUILD_TESTING)
+    if(FMD_PROFILE)
+        add_executable(profile-contract tests/profile_contract.c)
+        list(APPEND fmd_targets profile-contract)
+        target_include_directories(profile-contract PRIVATE src)
+        target_link_libraries(profile-contract PRIVATE ffmpeg_downloader)
+    endif()
     add_executable(core-contract tests/core_contract.c)
     add_executable(scheduler-contract tests/scheduler_contract.c)
     add_executable(retry-contract tests/retry_contract.c)
@@ -195,6 +209,13 @@ if(BUILD_TESTING)
         add_executable(manifest-contract tests/manifest_contract.c)
         list(APPEND fmd_targets manifest-contract)
         target_link_libraries(manifest-contract PRIVATE ffmpeg_downloader_manifest)
+        if(UNIX)
+            add_executable(manifest-memory tests/manifest_memory.c)
+            list(APPEND fmd_targets manifest-memory)
+            target_include_directories(manifest-memory PRIVATE src)
+            target_compile_definitions(manifest-memory PRIVATE _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
+            target_link_libraries(manifest-memory PRIVATE ffmpeg_downloader_manifest)
+        endif()
     endif()
     if(NOT WIN32)
         target_compile_definitions(scheduler-contract PRIVATE _POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
@@ -218,6 +239,9 @@ if(FMD_BUILD_CURL_TESTS)
     if(MINGW)
         target_link_options(ffmpeg-downloader PRIVATE -municode)
     endif()
+endif()
+if(FMD_PROFILE)
+    target_sources(fmd_core PRIVATE src/profile.c)
 endif()
 foreach(target IN LISTS fmd_targets)
     if(MSVC)
@@ -281,9 +305,64 @@ if(BUILD_TESTING)
     add_test(NAME preset-contract COMMAND preset-contract)
     set(media_tests core-contract scheduler-contract retry-contract naming-contract preset-contract)
 
+    if(FMD_PROFILE)
+        set(profile_test_option --profile)
+        add_test(NAME profile-contract COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/profile_smoke.py"
+            "$<TARGET_FILE:profile-contract>")
+    endif()
     if(TARGET manifest-contract)
         add_test(NAME manifest-contract COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_smoke.py"
             --cli "$<TARGET_FILE:manifest-contract>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+        if(TARGET manifest-memory)
+            set(bench_kinds hls hls-fmp4)
+            if(FMD_MPD_INCLUDE)
+                list(APPEND bench_kinds dash)
+            endif()
+            add_test(NAME manifest-memory COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --runs 0 --seconds 6 --size 320x180 --progress --prefer-avc --kinds ${bench_kinds} ${profile_test_option})
+            add_test(NAME manifest-memory-paced COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --runs 1 --workers 20 --reference-workers 1 --seconds 6 --size 320x180 --prefer-avc --progress
+                --source-MBps 60 --request-ms 5 --source-chunk-kib 32 --kinds hls hls-fmp4 ${profile_test_option})
+            list(APPEND media_tests manifest-memory manifest-memory-paced)
+            add_test(NAME manifest-ts-timing COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}"
+                --reference-workers 1 --workers 20 --runs 0 --prefer-avc --kinds hls
+                --seconds 8 --size 480x270 --b-frames 3 --stereo-kbps 192)
+            list(APPEND media_tests manifest-ts-timing)
+            set(ts_aac_test "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}"
+                --reference-workers 1 --workers 20 --runs 0 --prefer-avc --kinds hls
+                --seconds 4 --size 320x180 --fps 48 --b-frames 3 ${profile_test_option})
+            add_test(NAME manifest-ts-aac COMMAND ${ts_aac_test})
+            add_test(NAME manifest-ts-aac-44100 COMMAND ${ts_aac_test} --audio-hz 44100)
+            list(APPEND media_tests manifest-ts-aac manifest-ts-aac-44100)
+            if(FMD_PROFILE)
+                add_test(NAME manifest-interleaved COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                    --runs 0 --seconds 6 --size 320x180 --workers 20 --prefer-avc --kinds hls-fmp4 --hls-interleave 4 --profile)
+                list(APPEND media_tests manifest-interleaved)
+                add_test(NAME manifest-index-rate COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                    --runs 0 --seconds 6 --size 320x180 --fps 48 --b-frames 3 --prefer-avc --kinds hls-fmp4 --profile
+                    --workers 20 --reference-workers 1 --reference-ffmpeg "${FFMPEG_EXECUTABLE}"
+                    --reference-runtime "${fmd_test_runtime_dir}")
+                list(APPEND media_tests manifest-index-rate)
+                foreach(codec IN ITEMS hevc av1)
+                    set(codec_test "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                        --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                        --runs 0 --seconds 6 --size 320x180 --workers 20 --${codec} --kinds hls-fmp4 --profile)
+                    add_test(NAME manifest-${codec} COMMAND ${codec_test})
+                    add_test(NAME manifest-${codec}-interleaved COMMAND ${codec_test} --hls-interleave 4
+                        --reference-workers 1 --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}")
+                    set_tests_properties(manifest-${codec} manifest-${codec}-interleaved PROPERTIES SKIP_RETURN_CODE 77)
+                    list(APPEND media_tests manifest-${codec} manifest-${codec}-interleaved)
+                endforeach()
+            endif()
+        endif()
         list(APPEND media_tests manifest-contract)
         set(manifest_tests manifest-contract)
     endif()
@@ -293,14 +372,48 @@ if(BUILD_TESTING)
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
         add_test(NAME hls-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/hls_smoke.py"
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+        if(FMD_MPD_INCLUDE)
+            set(mux_smoke_options --dash)
+        endif()
         add_test(NAME mux-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/mux_smoke.py"
-            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${mux_smoke_options})
         add_test(NAME retry-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/retry_smoke.py"
-            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+            --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${profile_test_option})
         set(curl_tests media-smoke hls-smoke mux-smoke retry-smoke)
+        if(FMD_PROFILE AND TARGET manifest-memory)
+            find_program(FMD_TEST_OPENSSL openssl)
+            if(FMD_TEST_OPENSSL)
+                add_test(NAME manifest-https COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    --https --cli "$<TARGET_FILE:ffmpeg-downloader>" --reference-workers 1 --workers 20
+                    --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --profile
+                    --prefer-avc --kinds hls-fmp4 --seconds 12 --segment-ms 500 --size 160x90 --source-MBps 60)
+                set_property(TEST manifest-https APPEND PROPERTY ENVIRONMENT "FMD_TEST_OPENSSL=${FMD_TEST_OPENSSL}")
+                list(APPEND curl_tests manifest-https)
+            endif()
+            add_test(NAME manifest-http COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --reference "$<TARGET_FILE:ffmpeg-downloader>"
+                --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --workers 20
+                --profile --progress --prefer-avc --seconds 48 --size 160x90 --kinds hls-fmp4
+                --source-MBps 60 --request-ms 10 --connection-ms 10 --candidate-mux-option cluster_size_limit=131072)
+            foreach(response IN ITEMS whole untagged)
+                add_test(NAME manifest-http-${response} COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --response ${response} --reference-response range
+                    --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --workers 20
+                    --profile --prefer-avc --seconds 8 --size 160x90 --segment-ms 4000 --stereo-kbps 160
+                    --source-chunk-kib 64 --kinds hls-fmp4)
+                list(APPEND curl_tests manifest-http-${response})
+            endforeach()
+            add_test(NAME manifest-parallelism COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --reference-workers 1 --workers 20 --runs 1 --startup --prefer-avc --kinds hls
+                --seconds 12 --segment-ms 500 --size 160x90 --request-ms 5 --source-MBps 60
+                --source-chunk-kib 4 --pause-segment playlist0.ts 50)
+            list(APPEND curl_tests manifest-http manifest-parallelism)
+        endif()
         if(FMD_MPD_INCLUDE)
             add_test(NAME dash-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dash_smoke.py"
-                --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+                --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                ${profile_test_option})
             list(APPEND curl_tests dash-smoke)
         endif()
         list(APPEND media_tests ${curl_tests})

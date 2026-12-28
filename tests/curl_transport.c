@@ -1,5 +1,6 @@
 #include "curl_transport.h"
 #include "manifest.h"
+#include "profile.h"
 
 #include <curl/curl.h>
 #include <inttypes.h>
@@ -8,10 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { IDLE_HANDLES = 4, MAX_REDIRECTS = 8 };
+/* Keep connections across bursts of completed segments. Only handles
+ * that have actually been used occupy space in the idle pool. */
+enum { IDLE_HANDLES = 32, MAX_REDIRECTS = 8 };
 
 struct curl_adapter {
     _Atomic(CURL *) idle[IDLE_HANDLES];
+    const char *test_ca_file;
 };
 
 struct curl_fetch {
@@ -208,6 +212,9 @@ static int poll_cancellation(void *context, curl_off_t read_total, curl_off_t re
 static CURL *borrow_handle(struct curl_adapter *adapter)
 {
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
+        if (atomic_load_explicit(&adapter->idle[i], memory_order_relaxed) == NULL) {
+            continue;
+        }
         CURL *easy = atomic_exchange(&adapter->idle[i], NULL);
         if (easy != NULL) {
             return easy;
@@ -221,6 +228,9 @@ static void release_handle(struct curl_adapter *adapter, CURL *easy)
     /* Reset callbacks and options while retaining libcurl's connection cache. */
     curl_easy_reset(easy);
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
+        if (atomic_load_explicit(&adapter->idle[i], memory_order_relaxed) != NULL) {
+            continue;
+        }
         CURL *empty = NULL;
         if (atomic_compare_exchange_strong(&adapter->idle[i], &empty, easy)) {
             return;
@@ -438,7 +448,26 @@ static char *resolve_redirect(CURL *easy)
 
 static enum fmd_status fetch_response(struct curl_fetch *fetch, char **redirect, struct fmd_error *error)
 {
-    CURLcode result = curl_easy_perform(fetch->easy);
+    CURLcode result;
+    {
+        FMD_SCOPE("http.perform");
+        result = curl_easy_perform(fetch->easy);
+#ifdef FMD_PROFILE
+        if (fmd_scope_.event != NULL) {
+            const CURLINFO keys[] = {CURLINFO_NAMELOOKUP_TIME_T, CURLINFO_CONNECT_TIME_T,
+                                     CURLINFO_APPCONNECT_TIME_T, CURLINFO_STARTTRANSFER_TIME_T, CURLINFO_TOTAL_TIME_T};
+            int64_t times[6];
+            for (size_t i = 0; i < 5; ++i) {
+                curl_off_t value;
+                times[i] = curl_easy_getinfo(fetch->easy, keys[i], &value) == CURLE_OK ? value : -1;
+            }
+            long opened;
+            times[5] = curl_easy_getinfo(fetch->easy, CURLINFO_NUM_CONNECTS, &opened) == CURLE_OK ? opened : -1;
+            fmd_profile_http(fmd_scope_, times);
+            FMD_VALUES(0, result);
+        }
+#endif
+    }
     if (result == CURLE_ABORTED_BY_CALLBACK || cancelled(fetch->receiver)) {
         return curl_error(error, FMD_CANCELLED, "Download cancelled");
     }
@@ -501,6 +530,15 @@ static enum fmd_status fetch_url(void *context, const struct fmd_request *reques
     if (easy == NULL) {
         return curl_error(error, FMD_OUT_OF_MEMORY, "Could not allocate an HTTP request");
     }
+    /* A benchmark child can trust its temporary loopback certificate.
+     * curl_easy_reset clears this option between requests. */
+    if (adapter->test_ca_file != NULL && *adapter->test_ca_file != '\0') {
+        CURLcode trust = curl_easy_setopt(easy, CURLOPT_CAINFO, adapter->test_ca_file);
+        if (trust != CURLE_OK) {
+            curl_easy_cleanup(easy);
+            return curl_error(error, classify_curl(trust), "Could not configure the test certificate");
+        }
+    }
     CURLcode cookie_engine = curl_easy_setopt(easy, CURLOPT_COOKIEFILE, "");
     if (cookie_engine != CURLE_OK) {
         curl_easy_cleanup(easy);
@@ -560,6 +598,7 @@ enum fmd_status fmd_curl_open(struct fmd_transport *transport, struct fmd_error 
         enum fmd_status status = initialized == CURLE_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
         return curl_error(error, status, "Could not initialize libcurl");
     }
+    adapter->test_ca_file = getenv("FMD_TEST_HTTPS_CA_FILE");
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
         atomic_init(&adapter->idle[i], NULL);
     }

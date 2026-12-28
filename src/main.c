@@ -1,6 +1,7 @@
 #include "ffmpeg_downloader_manifest.h"
 #include "curl_transport.h"
 #include "test_ffmpeg.h"
+#include "profile.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -28,6 +29,16 @@ static bool is_cancelled(void *context)
     return interrupted != 0;
 }
 
+static void progress_summary(void *context, const struct fmd_progress *progress)
+{
+    (void)context;
+    if (progress->stage == FMD_COMPLETED) {
+        printf("events=%" PRIu64 " segments=%zu/%zu bytes=%" PRIu64 "\n",
+               progress->sequence, progress->completed_segments, progress->total_segments,
+               progress->bytes_downloaded);
+    }
+}
+
 static bool parse_size(const char *text, size_t *value)
 {
     if (*text == '\0' || strspn(text, "0123456789") != strlen(text)) {
@@ -50,13 +61,16 @@ static void usage(FILE *output)
           "       ffmpeg-downloader OUTPUT.mkv --dash URL [--video-id ID] [--audio-id ID] [--subtitle-id ID]\n"
           "       Manifest options: [--audio-only | --video-only] [--subtitle-codec NAME|copy] [--parallel N]\n"
           "       Output options: [--container matroska|webm|mp4|mov] [--mux-option NAME=VALUE ...]\n"
+          "       --progress-summary enables progress callbacks and prints final counts on success.\n"
           "Indices start at zero. Repeat audio or subtitle options to select several tracks.\n",
           output);
 }
 
 static int run_cli(int argc, char **argv)
 {
-    fmd_test_load_ffmpeg();
+    fmd_profile_start();
+    FMD_SCOPE("cli");
+    FMD_MEASURE("runtime.load", fmd_test_load_ffmpeg());
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         usage(stdout);
         return 0;
@@ -98,6 +112,11 @@ static int run_cli(int argc, char **argv)
     bool dash_selection = false;
     for (int i = 2; i < argc;) {
         const char *option = argv[i++];
+        if (strcmp(option, "--progress-summary") == 0) {
+            plan.progress = progress_summary;
+            manifest.progress = progress_summary;
+            continue;
+        }
         if (strcmp(option, "--video-only") == 0) {
             manifest.select_video = true;
             continue;

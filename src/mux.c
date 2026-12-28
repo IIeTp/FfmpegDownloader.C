@@ -47,6 +47,7 @@ struct mux_track {
     int64_t last_dts;
     int64_t written_us;
     int64_t previous_queue_timestamp;
+    int64_t next_aac_dts;
     size_t next_in_input;
     int source_index;
     bool ended;
@@ -66,6 +67,27 @@ struct cue_list {
     size_t capacity;
 };
 
+struct mux_packet {
+    AVPacket *packet;
+#ifdef FMD_PROFILE
+    size_t segment;
+    int64_t demux_position;
+#endif
+    AVRational time_base;
+    int64_t queue_time;
+    int64_t clock_us;
+    bool clock_valid;
+};
+
+/* A reader owns the storage until publication. The muxer returns it only
+ * after submitting the last packet. Large packets end a batch immediately. */
+enum { batch_packets = 32, batch_bytes = 256 * 1024 };
+struct packet_batch {
+    struct mux_packet packets[batch_packets];
+    size_t first, count, bytes;
+    bool started;
+};
+
 struct mux_input {
     struct fmd_session *session;
     struct mux_track *tracks;
@@ -73,6 +95,9 @@ struct mux_input {
     size_t first_track_index;
     size_t av_track_count;
     size_t next_segment;
+#ifdef FMD_PROFILE
+    size_t epoch_first;
+#endif
     size_t epoch_end;
     uint64_t position;
     int64_t epoch_start_us;
@@ -90,12 +115,9 @@ struct mux_input {
     enum AVCodecID placeholder_codec;
     enum fmd_input_format epoch_format;
     const char *group_demuxer;
-    AVPacket *pending;
-    AVRational pending_time_base;
-    int64_t pending_queue_time;
-    int64_t pending_clock_us;
+    struct mux_packet pending;
+    struct packet_batch *batch;
     int read_error;
-    bool pending_clock_valid;
     bool probe_epoch;
     bool relocate_offsets;
     bool first_epoch;
@@ -167,14 +189,42 @@ static void acknowledge_segment(struct mux_input *input)
     }
 }
 
+static bool handoff_partial_batch(struct mux_input *input)
+{
+    struct fmd_session *session = input->session;
+    struct packet_batch *batch = input->batch;
+    fmd_lock(&session->mutex);
+    input->result = 0;
+    input->ready = true;
+    fmd_notify_one(session->mux_result_ready);
+    while ((input->ready || !input->requested) && !interrupt_mux(input)) {
+        FMD_MEASURE("wait.reader_request", fmd_wait(&input->read_requested, &session->mutex));
+    }
+    bool resume = !interrupt_mux(input);
+    fmd_unlock(&session->mutex);
+    if (resume) {
+        batch->first = batch->count = batch->bytes = 0;
+    }
+    return resume;
+}
+
 static int acquire_payload(struct mux_input *input, bool wait)
 {
     const struct fmd_input *source = &input->session->plan->inputs[input->input_index];
     const struct fmd_segment *segment = &source->segments[input->next_segment];
     bool complete;
     uint64_t length = 0;
+    /* Do not hide already demuxed packets behind a stalled network read. */
+    bool partial = wait && input->batch != NULL && input->batch->count != 0;
     int acquired = fmd_read_segment_blocks(input->session, input->input_index, input->next_segment,
-                                          wait, &input->block, &complete, &length);
+                                          wait && !partial, &input->block, &complete, &length);
+    if (partial && acquired == 0) {
+        if (!handoff_partial_batch(input)) {
+            return AVERROR_EXIT;
+        }
+        acquired = fmd_read_segment_blocks(input->session, input->input_index, input->next_segment,
+                                           true, &input->block, &complete, &length);
+    }
     if (acquired <= 0) {
         return acquired == 0 ? AVERROR(EAGAIN) : AVERROR_EXIT;
     }
@@ -186,6 +236,9 @@ static int acquire_payload(struct mux_input *input, bool wait)
         return 0;
     }
     input->segment_started = true;
+#ifdef FMD_PROFILE
+    input->session->inputs[input->input_index].segments[input->next_segment].io_start = input->position;
+#endif
     input->transform_segment = false;
     if (input->block == NULL) {
         return 0;
@@ -229,7 +282,11 @@ static int read_payload(void *opaque, uint8_t *destination, size_t capacity, boo
         size_t available = input->block->length - input->block_offset;
         size_t remaining = capacity - copied;
         size_t take = available < remaining ? available : remaining;
-        memcpy(destination + copied, input->block->data + input->block_offset, take);
+        {
+            FMD_SCOPE("io.copy", .segment = input->next_segment + 1);
+            memcpy(destination + copied, input->block->data + input->block_offset, take);
+            FMD_VALUES(take, 0);
+        }
         copied += take;
         input->block_offset += take;
         if (input->block_offset == input->block->length) {
@@ -242,9 +299,8 @@ static int read_payload(void *opaque, uint8_t *destination, size_t capacity, boo
     return (int)copied;
 }
 
-static int read_input(void *opaque, uint8_t *destination, int capacity)
+static int read_input_data(struct mux_input *input, uint8_t *destination, int capacity)
 {
-    struct mux_input *input = opaque;
     if (interrupt_mux(input)) {
         return AVERROR_EXIT;
     }
@@ -283,6 +339,18 @@ static int read_input(void *opaque, uint8_t *destination, int capacity)
     return copied > 0 ? (int)copied : AVERROR_EOF;
 }
 
+static int read_input(void *opaque, uint8_t *destination, int capacity)
+{
+    struct mux_input *input = opaque;
+    /* AVIO may pass a buffer supplied by the demuxer. Its own buffer can
+     * change during probing, so use the current range on each callback. */
+    FMD_SCOPE((uintptr_t)destination - (uintptr_t)input->io->buffer < (uintptr_t)input->io->buffer_size ?
+              "io.read" : "io.read_external", .input = fmd_profile_index(input->session->input_indices, input->input_index));
+    int result = read_input_data(input, destination, capacity);
+    FMD_VALUES(result > 0 ? (uint64_t)result : 0, result < 0 ? result : 0);
+    return result;
+}
+
 #if defined(FF_API_AVIO_WRITE_NONCONST) && FF_API_AVIO_WRITE_NONCONST
 static int write_output(void *opaque, uint8_t *source, int length)
 #else
@@ -290,7 +358,10 @@ static int write_output(void *opaque, const uint8_t *source, int length)
 #endif
 {
     FILE *file = opaque;
-    return fwrite(source, 1, (size_t)length, file) == (size_t)length ? length : AVERROR(EIO);
+    FMD_SCOPE("io.write");
+    size_t written = fwrite(source, 1, (size_t)length, file);
+    FMD_VALUES(written, written != (size_t)length);
+    return written == (size_t)length ? length : AVERROR(EIO);
 }
 
 static int64_t tell_output(FILE *file)
@@ -448,6 +519,74 @@ static int open_demux(struct mux_input *input, const AVInputFormat *format, cons
     return result;
 }
 
+enum { probe_intervals = 20 };
+
+/* A fragmented MOV header can expose an average rate and the entire first
+ * sample index before any packets have been read. Only supply the missing
+ * rate when the indexed DTS intervals prove it over the normal probe span. */
+static bool indexed_frame_rate(AVStream *stream)
+{
+    AVRational rate = stream->avg_frame_rate;
+    AVRational base = stream->time_base;
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+        stream->r_frame_rate.num != 0 || (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
+        base.num <= 0 || base.den <= 0 || (int64_t)base.num * 2000 > base.den) {
+        return false;
+    }
+    bool standard = (rate.den == 1 && (rate.num == 15 || rate.num == 24 || rate.num == 25 || rate.num == 30 ||
+                                      rate.num == 48 || rate.num == 50 || rate.num == 60 || rate.num == 120)) ||
+                    (rate.den == 1001 && (rate.num == 15000 || rate.num == 24000 || rate.num == 30000 ||
+                                         rate.num == 48000 || rate.num == 60000));
+    if (!standard || avformat_index_get_entries_count(stream) <= probe_intervals) {
+        return false;
+    }
+    int64_t numerator = (int64_t)base.den * rate.den;
+    int64_t denominator = (int64_t)base.num * rate.num;
+    if (numerator % denominator != 0) {
+        return false;
+    }
+    int64_t step = numerator / denominator;
+    int64_t expected = 0;
+    for (int i = 0; i <= probe_intervals; ++i) {
+        const AVIndexEntry *entry = avformat_index_get_entry(stream, i);
+        if (entry == NULL || entry->timestamp == AV_NOPTS_VALUE ||
+            (i && (ckd_add(&expected, expected, step) || expected != entry->timestamp))) {
+            return false;
+        }
+        expected = entry->timestamp;
+    }
+    return true;
+}
+
+static bool indexed_codec(enum AVCodecID codec)
+{
+    return codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_AV1;
+}
+
+static AVStream *indexed_video(const AVFormatContext *format)
+{
+    if (format->nb_streams == 1) {
+        AVStream *stream = format->streams[0];
+        return indexed_codec(stream->codecpar->codec_id) && indexed_frame_rate(stream) ? stream : NULL;
+    }
+    if (format->nb_streams != 2) {
+        return NULL;
+    }
+    unsigned int index = format->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? 0u : 1u;
+    AVStream *video = format->streams[index];
+    AVStream *audio = format->streams[1u - index];
+    if (audio->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || audio->codecpar->codec_id != AV_CODEC_ID_AAC ||
+        !indexed_codec(video->codecpar->codec_id) || !indexed_frame_rate(video)) {
+        return NULL;
+    }
+    /* If the first AAC packet follows the probe span, FFmpeg must read that
+     * far anyway and may use more video samples when estimating the rate. */
+    const AVIndexEntry *first_audio = avformat_index_get_entry(audio, 0);
+    const AVIndexEntry *last_video = avformat_index_get_entry(video, probe_intervals);
+    return first_audio != NULL && last_video != NULL && first_audio->pos >= 0 &&
+        first_audio->pos < last_video->pos ? video : NULL;
+}
+
 static int open_epoch(struct mux_input *input)
 {
     const struct fmd_input *source = &input->session->plan->inputs[input->input_index];
@@ -482,6 +621,9 @@ static int open_epoch(struct mux_input *input)
         ++end;
     }
     input->first_epoch = first == 0;
+#ifdef FMD_PROFILE
+    input->epoch_first = first;
+#endif
     input->epoch_end = end;
     input->position = 0;
     input->relocate_offsets = type == FMD_INPUT_FMP4;
@@ -552,11 +694,19 @@ static int open_epoch(struct mux_input *input)
         input->format->probesize = 64 * 1024;
         input->format->max_analyze_duration = 1000000;
     }
-    int result = open_demux(input, format, &state->cenc);
+    int result;
+    FMD_RESULT("ffmpeg.open", result, open_demux(input, format, &state->cenc));
     if (result < 0) {
         return result;
     }
-    result = avformat_find_stream_info(input->format, NULL);
+    if (type == FMD_INPUT_FMP4 && state->cenc.key == NULL) {
+        AVStream *stream = indexed_video(input->format);
+        if (stream != NULL) {
+            FMD_SCOPE("ffmpeg.index_rate");
+            stream->r_frame_rate = stream->avg_frame_rate;
+        }
+    }
+    FMD_RESULT("ffmpeg.probe", result, avformat_find_stream_info(input->format, NULL));
     if (input->read_error < 0 || result < 0) {
         return input->read_error < 0 ? input->read_error : result;
     }
@@ -729,6 +879,7 @@ static int map_epoch(struct mux_input *input)
                                                              mapping->queue_base, queue_base);
         }
         mapping->queue_base = queue_base;
+        mapping->next_aac_dts = AV_NOPTS_VALUE;
         mapping->source_index = stream_index;
         input->stream_map[stream_index] = (int)index;
     }
@@ -893,7 +1044,7 @@ static bool adjust_timestamp(int64_t *value, int64_t pto, int64_t shift)
 
 static int unique_cue(struct mux_input *input, int track)
 {
-    const AVPacket *packet = input->pending;
+    const AVPacket *packet = input->pending.packet;
     struct cue_list *current = &input->current_cues;
     struct cue_key key = {
         .pts = packet->pts, .duration = packet->duration, .size = packet->size, .track = track
@@ -929,10 +1080,58 @@ static int unique_cue(struct mux_input *input, int track)
     return 1;
 }
 
+/* libavformat can finish probing before it fills the first audio
+ * PES's empty timestamps. Match update_initial_durations() in libavformat
+ * by rounding each frame duration down in the 90 kHz TS clock. */
+static void fill_aac_clock(struct mux_track *track, const AVStream *stream, AVPacket *packet)
+{
+    int64_t next = track->next_aac_dts;
+    track->next_aac_dts = AV_NOPTS_VALUE;
+    const AVCodecParameters *codec = stream->codecpar;
+    if (packet->duration != 0 || packet->dts != packet->pts || (packet->flags & AV_PKT_FLAG_CORRUPT) ||
+        stream->time_base.num != 1 || stream->time_base.den != 90000 ||
+        codec->frame_size != 1024 || codec->sample_rate != track->codec->sample_rate) {
+        return;
+    }
+    /* ADTS sync, layer zero, matching sampling frequency, one raw data block. */
+    const uint8_t *data = packet->data;
+    if (packet->size < 7 || data == NULL || data[0] != 0xff || (data[1] & 0xf6) != 0xf0 ||
+        (data[6] & 3) != 0) {
+        return;
+    }
+    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                22050, 16000, 12000, 11025, 8000, 7350};
+    unsigned int index = (data[2] >> 2) & 15u;
+    if (index >= sizeof(rates) / sizeof(*rates) || rates[index] != codec->sample_rate) {
+        return;
+    }
+    int header = (data[1] & 1) != 0 ? 7 : 9;
+    int length = ((data[3] & 3) << 11) | (data[4] << 3) | (data[5] >> 5);
+    if (length <= header || length != packet->size) {
+        return;
+    }
+    if (packet->dts == AV_NOPTS_VALUE) {
+        if (next == AV_NOPTS_VALUE || packet->pos >= 0) {
+            return;
+        }
+        packet->pts = packet->dts = next;
+    }
+    packet->duration = 1024 * 90000 / codec->sample_rate;
+    if (packet->dts <= INT64_MAX - packet->duration) {
+        track->next_aac_dts = packet->dts + packet->duration;
+    }
+}
+
 static int prepare_packet(struct mux_input *input, int track_index, AVRational source_base)
 {
-    AVPacket *packet = input->pending;
+    AVPacket *packet = input->pending.packet;
+    FMD_SCOPE("packet.prepare", .track = fmd_profile_index(input->session->track_indices, track_index),
+              .segment = input->pending.segment);
+    FMD_VALUES(packet->size, 0);
     struct mux_track *track = &input->tracks[track_index];
+    if (input->epoch_format == FMD_INPUT_MPEGTS && track->codec->codec_id == AV_CODEC_ID_AAC) {
+        fill_aac_clock(track, input->format->streams[track->source_index], packet);
+    }
     int64_t timestamp = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
     bool media_timestamp = timestamp != AV_NOPTS_VALUE;
     int64_t time_us = timestamp == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
@@ -974,16 +1173,16 @@ static int prepare_packet(struct mux_input *input, int track_index, AVRational s
         return AVERROR(EOVERFLOW);
     }
     track->previous_queue_timestamp = timestamp;
-    input->pending_queue_time = av_rescale_q(timestamp, source_base, (AVRational){1, 90000});
+    input->pending.queue_time = av_rescale_q(timestamp, source_base, (AVRational){1, 90000});
     av_packet_rescale_ts(packet, source_base, track->output_base);
     if (input->session->plan->tracks[track_index].type == FMD_SUBTITLE &&
         !fix_subtitle_timestamps(packet, track->last_dts)) {
         return AVERROR(EOVERFLOW);
     }
     int64_t output_timestamp = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
-    input->pending_clock_valid = output_timestamp != AV_NOPTS_VALUE &&
+    input->pending.clock_valid = output_timestamp != AV_NOPTS_VALUE &&
         (media_timestamp || input->session->plan->tracks[track_index].type == FMD_SUBTITLE);
-    if (input->pending_clock_valid) {
+    if (input->pending.clock_valid) {
         AVRational time_base = track->output_base;
         signed _BitInt(128) numerator = (signed _BitInt(128))time_base.num * 1000000;
         int64_t duration = packet->duration > 0 ? packet->duration : 0;
@@ -997,8 +1196,8 @@ static int prepare_packet(struct mux_input *input, int track_index, AVRational s
         if (end < INT64_MIN || end > INT64_MAX) {
             return AVERROR(EOVERFLOW);
         }
-        input->pending_clock_us = (int64_t)end;
-        int64_t timeline_end = input->pending_clock_us;
+        input->pending.clock_us = (int64_t)end;
+        int64_t timeline_end = input->pending.clock_us;
         if (input->session->plan->inputs[input->input_index].timescale == 0 && input->output_origin_known &&
             ckd_sub(&timeline_end, timeline_end, input->output_origin_adjustment_us)) {
             return AVERROR(EOVERFLOW);
@@ -1009,22 +1208,75 @@ static int prepare_packet(struct mux_input *input, int track_index, AVRational s
     }
     packet->stream_index = track_index;
     packet->pos = -1;
-    input->pending_time_base = track->output_base;
+    input->pending.time_base = track->output_base;
     return 0;
 }
+
+#ifdef FMD_PROFILE
+/* AVPacket.pos names a source position, not necessarily every byte of a
+ * packet. FFmpeg buffers and reorders packets, so use the logical AVIO
+ * boundaries of this demux context rather than the most recent read. */
+static size_t packet_segment(const struct mux_input *input, int64_t position)
+{
+    if (position < 0 || (uint64_t)position >= input->position ||
+        (!input->relocate_offsets && input->epoch_format != FMD_INPUT_MPEGTS)) {
+        return 0;
+    }
+    const struct fmd_ready_segment *segments = input->session->inputs[input->input_index].segments;
+    size_t first = input->epoch_first;
+    size_t end = input->next_segment + (input->segment_started ? 1u : 0u);
+    while (first < end) {
+        size_t mid = first + (end - first) / 2;
+        if (segments[mid].io_start <= (uint64_t)position) {
+            first = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    return first > input->epoch_first ? first : 0; /* one-based */
+}
+#endif
 
 static int read_pending(struct mux_input *input)
 {
     struct fmd_session *session = input->session;
     while (!interrupt_mux(input)) {
-        int result = av_read_frame(input->format, input->pending);
+        int result;
+        {
+            FMD_SCOPE("ffmpeg.read");
+            result = av_read_frame(input->format, input->pending.packet);
+            FMD_VALUES(result < 0 ? 0 : input->pending.packet->size, result);
+#ifdef FMD_PROFILE
+            if (result >= 0 && fmd_scope_.event != NULL) {
+                int stream = input->pending.packet->stream_index;
+                int track = stream >= 0 && (unsigned int)stream < input->stream_map_count ?
+                    input->stream_map[stream] : -1;
+                input->pending.demux_position = input->pending.packet->pos;
+                input->pending.segment = packet_segment(input, input->pending.demux_position);
+                size_t owner = track >= 0 ? fmd_profile_index(session->track_indices, (size_t)track) : 0;
+                fmd_profile_source(fmd_scope_, input->pending.segment, owner);
+                if (track >= 0) {
+                    /* Preserve the demuxer's timestamps before any queue or
+                     * output adjustments, including TS audio clock recovery. */
+                    AVRational base = input->format->streams[stream]->time_base;
+                    FMD_PACKET(owner, input->pending.packet, base, input->pending.demux_position);
+                }
+            }
+#endif
+        }
         if (input->read_error < 0) {
             return input->read_error;
         }
         if (result == AVERROR(EAGAIN)) {
+            if (input->batch && input->batch->count && !handoff_partial_batch(input)) {
+                return AVERROR_EXIT;
+            }
             fmd_lock(&session->mutex);
-            fmd_poll_wait(&session->changed, &session->mutex);
+            fmd_poll_wait(&session->inputs[input->input_index].payload_ready, &session->mutex);
             fmd_unlock(&session->mutex);
+            if (session->plan->input_count == 1 && fmd_cancelled(session->plan)) {
+                return AVERROR_EXIT;
+            }
             continue;
         }
         if (result == AVERROR_EOF) {
@@ -1045,7 +1297,7 @@ static int read_pending(struct mux_input *input)
         if (result < 0) {
             return result;
         }
-        int index = input->pending->stream_index;
+        int index = input->pending.packet->stream_index;
         if (index >= 0 && (unsigned int)index < input->stream_map_count && input->stream_map[index] >= 0) {
             int track = input->stream_map[index];
             int unique = input->epoch_format == FMD_INPUT_WEBVTT && input->cue_hash != NULL ?
@@ -1056,7 +1308,7 @@ static int read_pending(struct mux_input *input)
             if (unique != 0) {
                 struct fmd_subtitle_transcoder *subtitle = &input->tracks[track].subtitle;
                 if (subtitle->encoder != NULL) {
-                    result = fmd_convert_subtitle_packet(subtitle, input->pending);
+                    result = fmd_convert_subtitle_packet(subtitle, input->pending.packet);
                     if (result < 0) {
                         return result;
                     }
@@ -1068,19 +1320,85 @@ static int read_pending(struct mux_input *input)
                 }
             }
         }
-        av_packet_unref(input->pending);
+        av_packet_unref(input->pending.packet);
     }
     return AVERROR_EXIT;
+}
+
+static int read_batch(struct mux_input *input)
+{
+    struct packet_batch *batch = input->batch;
+    if (batch == NULL) {
+        return read_pending(input);
+    }
+    batch->first = batch->count = batch->bytes = 0;
+    do {
+        int result = read_pending(input);
+        if (result < 0) {
+            if (batch->count && !handoff_partial_batch(input)) {
+                return AVERROR_EXIT;
+            }
+            return result;
+        }
+        struct mux_packet *slot = &batch->packets[batch->count++];
+        AVPacket *spare = slot->packet;
+        *slot = input->pending;
+        input->pending.packet = spare;
+        batch->bytes += (size_t)slot->packet->size;
+        if (!batch->started) {
+            batch->started = true;
+            break;
+        }
+    } while (batch->count < batch_packets && batch->bytes < batch_bytes);
+    return 0;
+}
+
+static void free_batch(struct packet_batch *batch)
+{
+    if (batch != NULL) {
+        for (size_t i = 0; i < batch_packets; ++i) {
+            av_packet_free(&batch->packets[i].packet);
+        }
+        av_free(batch);
+    }
+}
+
+static struct packet_batch *allocate_batch(const struct mux_input *input)
+{
+    const struct fmd_plan *plan = input->session->plan;
+    /* Subtitle timestamp correction depends on the last submitted DTS. An
+     * epoch change also needs all earlier packets to have been submitted. */
+    /* relocate_offsets covers both explicit fMP4 and positively probed MP4. */
+    if (!input->relocate_offsets || input->av_track_count != 1 ||
+        input->tracks[input->first_track_index].next_in_input != plan->track_count ||
+        input->epoch_end != plan->inputs[input->input_index].segment_count) {
+        return NULL;
+    }
+    struct packet_batch *batch = av_calloc(1, sizeof(*batch));
+    if (batch != NULL) {
+        for (size_t i = 0; i < batch_packets; ++i) {
+            batch->packets[i].packet = av_packet_alloc();
+            if (batch->packets[i].packet == NULL) {
+                free_batch(batch);
+                return NULL;
+            }
+        }
+    }
+    return batch;
 }
 
 static void run_reader(void *opaque)
 {
     struct mux_input *input = opaque;
     struct fmd_session *session = input->session;
-    input->pending = av_packet_alloc();
-    input->placeholder_codec = input->pending == NULL ? AV_CODEC_ID_NONE : subtitle_placeholder(input);
-    int result = input->pending == NULL ? AVERROR(ENOMEM) :
+    FMD_SCOPE("reader", .input = fmd_profile_index(session->input_indices, input->input_index));
+    input->pending.packet = av_packet_alloc();
+    input->placeholder_codec = input->pending.packet == NULL ? AV_CODEC_ID_NONE : subtitle_placeholder(input);
+    int result = input->pending.packet == NULL ? AVERROR(ENOMEM) :
         input->placeholder_codec == AV_CODEC_ID_NONE ? open_reader_epoch(input) : 0;
+    if (result >= 0 && input->placeholder_codec == AV_CODEC_ID_NONE) {
+        input->batch = allocate_batch(input);
+    }
     fmd_lock(&session->mutex);
     input->result = result;
     input->opened = true;
@@ -1089,7 +1407,7 @@ static void run_reader(void *opaque)
         // The output description is complete. Open the decoder on the first
         // read request, which can wait for subtitle bytes on this worker.
         while (!input->requested && !interrupt_mux(input)) {
-            fmd_wait(&input->read_requested, &session->mutex);
+            FMD_MEASURE("wait.reader_request", fmd_wait(&input->read_requested, &session->mutex));
         }
         if (!interrupt_mux(input)) {
             fmd_unlock(&session->mutex);
@@ -1104,17 +1422,34 @@ static void run_reader(void *opaque)
     }
     while (result >= 0 && !interrupt_mux(input)) {
         if (!input->requested || input->ready) {
-            fmd_wait(&input->read_requested, &session->mutex);
+            FMD_MEASURE("wait.reader_request", fmd_wait(&input->read_requested, &session->mutex));
             continue;
         }
         fmd_unlock(&session->mutex);
-        result = read_pending(input);
+        {
+            FMD_SCOPE("reader.fill");
+            result = read_batch(input);
+            FMD_VALUES(input->batch == NULL ? 0 : input->batch->bytes, result);
+        }
         fmd_lock(&session->mutex);
         input->result = result;
         input->ready = true;
         fmd_notify_one(session->mux_result_ready);
     }
     fmd_unlock(&session->mutex);
+}
+
+/* Keep the polling interval unchanged. Older traces used status zero
+ * for both notifications and timeouts. */
+static void wait_for_reader(struct fmd_session *session, const char *operation)
+{
+    (void)operation;
+    FMD_SCOPE(operation);
+    if (fmd_poll_wait(session->mux_result_ready, &session->mutex)) {
+        FMD_VALUES(0, 2);
+    } else {
+        FMD_VALUES(0, 1);
+    }
 }
 
 static int await_open(const struct fmd_plan *plan, struct mux_input *inputs, struct fmd_session *session)
@@ -1140,7 +1475,7 @@ static int await_open(const struct fmd_plan *plan, struct mux_input *inputs, str
             fmd_unlock(&session->mutex);
             return result < 0 || !stopped ? result : AVERROR_EXIT;
         }
-        fmd_poll_wait(session->mux_result_ready, &session->mutex);
+        wait_for_reader(session, "wait.reader_open");
         fmd_unlock(&session->mutex);
     }
 }
@@ -1184,6 +1519,11 @@ struct write_watermark {
     bool submitted_unknown;
 };
 
+static const struct mux_packet *front_packet(const struct mux_input *input)
+{
+    return input->batch ? &input->batch->packets[input->batch->first] : &input->pending;
+}
+
 static bool can_drain(const struct fmd_plan *plan, const struct mux_input *inputs,
                        const struct mux_track *tracks, const struct write_watermark *watermark)
 {
@@ -1195,9 +1535,12 @@ static bool can_drain(const struct fmd_plan *plan, const struct mux_input *input
             continue;
         }
         const struct mux_input *input = &inputs[plan->tracks[index].input_index];
-        if (!input->ready || input->result < 0 || (size_t)input->pending->stream_index != index ||
-            input->pending->dts == AV_NOPTS_VALUE ||
-            av_compare_ts(input->pending->dts, input->pending_time_base, watermark->dts, watermark->time_base) <= 0) {
+        if (!input->ready || input->result < 0) {
+            return false;
+        }
+        const struct mux_packet *front = front_packet(input);
+        if ((size_t)front->packet->stream_index != index || front->packet->dts == AV_NOPTS_VALUE ||
+            av_compare_ts(front->packet->dts, front->time_base, watermark->dts, watermark->time_base) <= 0) {
             return false;
         }
     }
@@ -1219,13 +1562,91 @@ static void mark_ended(struct mux_input *input)
 static bool sooner_packet(const struct fmd_plan *plan, const struct mux_input *candidate,
                            const struct mux_input *current)
 {
-    if (current == NULL || candidate->pending_queue_time != current->pending_queue_time) {
-        return current == NULL || candidate->pending_queue_time < current->pending_queue_time;
+    if (current == NULL || front_packet(candidate)->queue_time != front_packet(current)->queue_time) {
+        return current == NULL || front_packet(candidate)->queue_time < front_packet(current)->queue_time;
     }
-    enum fmd_media_type candidate_type = plan->tracks[candidate->pending->stream_index].type;
-    enum fmd_media_type current_type = plan->tracks[current->pending->stream_index].type;
+    enum fmd_media_type candidate_type = plan->tracks[front_packet(candidate)->packet->stream_index].type;
+    enum fmd_media_type current_type = plan->tracks[front_packet(current)->packet->stream_index].type;
     return candidate_type == current_type ? candidate->first_track_index < current->first_track_index :
         candidate_type < current_type;
+}
+
+static int next_packet(struct fmd_session *session, struct mux_input *inputs, const struct mux_track *tracks,
+                       const struct write_watermark *watermark, size_t *remaining,
+                       const struct mux_packet **selected, bool *drain)
+{
+    const struct fmd_plan *plan = session->plan;
+    if (plan->input_count == 1) {
+        /* No competing DTS or other reader to service while this input waits for bytes. */
+        FMD_SCOPE("reader.direct", .input = fmd_profile_index(session->input_indices, 0));
+        int result = read_pending(inputs);
+        if (result == AVERROR_EOF) {
+            mark_ended(inputs);
+            *remaining = 0;
+            return 0;
+        }
+        *selected = &inputs->pending;
+        return result;
+    }
+    fmd_lock(&session->mutex);
+    if (interrupt_mux(&inputs[0])) {
+        fmd_unlock(&session->mutex);
+        return AVERROR_EXIT;
+    }
+
+    struct mux_input *finished = NULL;
+    int failure = 0;
+    for (size_t index = 0; index < plan->input_count; ++index) {
+        struct mux_input *input = &inputs[index];
+        if (input->ready && !input->ended && input->result < 0) {
+            if (input->result == AVERROR_EOF) {
+                finished = input;
+            } else {
+                failure = input->result;
+                break;
+            }
+        }
+    }
+    if (failure < 0) {
+        fmd_unlock(&session->mutex);
+        return failure;
+    }
+    if (finished != NULL) {
+        finished->ended = true;
+        fmd_unlock(&session->mutex);
+        mark_ended(finished);
+        --*remaining;
+        return 0;
+    }
+
+    int64_t trailing = *remaining > 1 ? trailing_dts(plan, tracks) : INT64_MAX;
+    struct mux_input *next = NULL;
+    for (size_t index = 0; index < plan->input_count; ++index) {
+        struct mux_input *input = &inputs[index];
+        if (input->ended || !may_advance(input, trailing)) {
+            continue;
+        }
+        if (!input->requested) {
+            input->requested = true;
+            fmd_notify_one(&input->read_requested);
+        }
+        if (input->ready && sooner_packet(plan, input, next)) {
+            next = input;
+        }
+    }
+    if (next == NULL) {
+        wait_for_reader(session, "wait.packet");
+        fmd_unlock(&session->mutex);
+        return 0;
+    }
+    *drain = *remaining < plan->input_count && can_drain(plan, inputs, tracks, watermark);
+    *selected = front_packet(next);
+    if (next->batch == NULL || ++next->batch->first == next->batch->count) {
+        next->ready = false;
+        next->requested = false;
+    }
+    fmd_unlock(&session->mutex);
+    return 0;
 }
 
 static enum fmd_status write_packets(struct fmd_session *session, struct mux_input *inputs,
@@ -1239,73 +1660,39 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
         if (fmd_cancelled(plan)) {
             return fmd_fail(error, FMD_CANCELLED, "Mux cancelled.");
         }
-        fmd_lock(&session->mutex);
-        if (interrupt_mux(&inputs[0])) {
-            fmd_unlock(&session->mutex);
-            return fmd_fail(error, FMD_CANCELLED, "Mux stopped.");
-        }
-
-        struct mux_input *finished = NULL;
-        int failure = 0;
-        for (size_t index = 0; index < plan->input_count; ++index) {
-            struct mux_input *input = &inputs[index];
-            if (input->ready && !input->ended && input->result < 0) {
-                if (input->result == AVERROR_EOF) {
-                    finished = input;
-                } else {
-                    failure = input->result;
-                    break;
-                }
-            }
-        }
-        if (failure < 0) {
-            fmd_unlock(&session->mutex);
-            return ffmpeg_failure(plan, error, failure, FMD_MEDIA_ERROR, "Could not demux media packet.");
-        }
-        if (finished != NULL) {
-            finished->ended = true;
-            fmd_unlock(&session->mutex);
-            mark_ended(finished);
-            --remaining;
-            continue;
-        }
-
-        int64_t trailing = remaining > 1 ? trailing_dts(plan, tracks) : INT64_MAX;
-        struct mux_input *next = NULL;
-        for (size_t index = 0; index < plan->input_count; ++index) {
-            struct mux_input *input = &inputs[index];
-            if (input->ended || !may_advance(input, trailing)) {
-                continue;
-            }
-            if (!input->requested) {
-                input->requested = true;
-                fmd_notify_one(&input->read_requested);
-            }
-            if (input->ready && sooner_packet(plan, input, next)) {
-                next = input;
-            }
+        const struct mux_packet *next = NULL;
+        bool drain = false;
+        int read_result = next_packet(session, inputs, tracks, &watermark, &remaining, &next, &drain);
+        if (read_result < 0) {
+            return ffmpeg_failure(plan, error, read_result, FMD_MEDIA_ERROR, "Could not demux media packet.");
         }
         if (next == NULL) {
-            fmd_poll_wait(session->mux_result_ready, &session->mutex);
-            fmd_unlock(&session->mutex);
             continue;
         }
-        bool drain = remaining < plan->input_count && can_drain(plan, inputs, tracks, &watermark);
-        next->ready = false;
-        next->requested = false;
-        fmd_unlock(&session->mutex);
         if (drain) {
-            int result = av_interleaved_write_frame(output, NULL);
+            int result;
+            FMD_RESULT("ffmpeg.drain", result, av_interleaved_write_frame(output, NULL));
             if (result < 0) {
                 return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not drain FFmpeg interleaver.");
             }
         }
 
-        AVPacket *packet = next->pending;
+        AVPacket *packet = next->packet;
         size_t track_index = (size_t)packet->stream_index;
         int64_t dts = packet->dts;
-        AVRational time_base = next->pending_time_base;
-        int result = av_interleaved_write_frame(output, packet);
+        AVRational time_base = next->time_base;
+        int result;
+        {
+            FMD_SCOPE("ffmpeg.write", .input = fmd_profile_index(session->input_indices,
+                                                                 plan->tracks[track_index].input_index),
+                      .segment = next->segment);
+            FMD_PACKET(fmd_profile_index(session->track_indices, track_index), packet, time_base, next->demux_position);
+#ifdef FMD_PROFILE
+            int submitted = packet->size; /* FFmpeg takes ownership even on failure. */
+#endif
+            result = av_interleaved_write_frame(output, packet);
+            FMD_VALUES(submitted, result);
+        }
         if (result < 0) {
             return ffmpeg_failure(plan, error, result, FMD_OUTPUT_ERROR, "Could not write media packet.");
         }
@@ -1323,8 +1710,8 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
                 tracks[track_index].written_us = written;
             }
         }
-        if (next->pending_clock_valid) {
-            fmd_mux_track_accepted(session, track_index, next->pending_clock_us);
+        if (next->clock_valid) {
+            fmd_mux_track_accepted(session, track_index, next->clock_us);
         }
     }
     return FMD_OK;
@@ -1332,6 +1719,13 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
 
 enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_error *error)
 {
+#ifdef FMD_PROFILE
+    /* A single executable can select different shared libraries at run time. */
+    int version;
+    FMD_RESULT("runtime.avformat_version", version, (int)avformat_version());
+    FMD_RESULT("runtime.avcodec_version", version, (int)avcodec_version());
+    FMD_RESULT("runtime.avutil_version", version, (int)avutil_version());
+#endif
     const struct fmd_plan *plan = session->plan;
     enum fmd_status status;
     AVFormatContext *format = NULL;
@@ -1365,6 +1759,9 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     for (size_t index = 0; index < plan->input_count; ++index) {
         inputs[index].first_track_index = plan->track_count;
+        inputs[index].input_index = index;
+        inputs[index].session = session;
+        inputs[index].tracks = tracks;
     }
     // The prepared plan places all A/V tracks before subtitles. The links preserve that order for each input.
     for (size_t index = plan->track_count; index-- > 0;) {
@@ -1376,23 +1773,27 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     size_t readers = 0;
     size_t reader_conditions = 0;
-    for (; readers < plan->input_count; ++readers) {
+    for (; plan->input_count > 1 && readers < plan->input_count; ++readers) {
         struct mux_input *input = &inputs[readers];
         if (!fmd_condition_init(&input->read_requested)) {
             status = fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize media reader notification.");
             goto cleanup;
         }
         ++reader_conditions;
-        input->input_index = readers;
-        input->session = session;
-        input->tracks = tracks;
         input->call = (struct fmd_thread_call){ .run = run_reader, .context = input };
         if (!fmd_thread_start(&input->reader, &input->call)) {
             status = fmd_fail(error, FMD_SYSTEM_ERROR, "Could not start media reader.");
             goto cleanup;
         }
     }
-    int result = await_open(plan, inputs, session);
+    int result;
+    if (plan->input_count == 1) {
+        FMD_SCOPE("reader.open", .input = fmd_profile_index(session->input_indices, 0));
+        inputs->pending.packet = av_packet_alloc();
+        result = inputs->pending.packet == NULL ? AVERROR(ENOMEM) : open_reader_epoch(inputs);
+    } else {
+        result = await_open(plan, inputs, session);
+    }
     if (result < 0) {
         status = ffmpeg_failure(plan, error, result, FMD_MEDIA_ERROR, "Could not open media input.");
         goto cleanup;
@@ -1413,7 +1814,7 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
         result = fmd_output_options(&options, plan);
     }
     if (result >= 0) {
-        result = avformat_write_header(format, &options);
+        FMD_RESULT("ffmpeg.header", result, avformat_write_header(format, &options));
     }
     if (result >= 0 && av_dict_count(options) != 0) {
         result = AVERROR_OPTION_NOT_FOUND;
@@ -1441,7 +1842,7 @@ enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_er
     }
     format->io_open = reopen_staged_output;
     format->io_close2 = close_staged_output;
-    result = av_write_trailer(format);
+    FMD_RESULT("ffmpeg.trailer", result, av_write_trailer(format));
     avio_flush(io);
     if (result >= 0) {
         result = io->error;
@@ -1479,7 +1880,8 @@ cleanup:
     release_io(&io);
     for (size_t index = 0; index < plan->input_count; ++index) {
         close_epoch(&inputs[index]);
-        av_packet_free(&inputs[index].pending);
+        av_packet_free(&inputs[index].pending.packet);
+        free_batch(inputs[index].batch);
         av_free(inputs[index].cue_hash);
         av_free(inputs[index].previous_cues.keys);
         av_free(inputs[index].current_cues.keys);

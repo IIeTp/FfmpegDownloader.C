@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "profile.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -121,6 +122,7 @@ enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
                                    const struct fmd_request *request, char **data, size_t *length,
                                    char **effective_url, struct fmd_error *error)
 {
+    FMD_SCOPE("manifest.fetch");
     if (!fmd_valid_request(request)) {
         return fmd_fail(error, FMD_MANIFEST_ERROR, "Invalid manifest resource request");
     }
@@ -143,6 +145,7 @@ enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
     enum fmd_status status = options->transport->fetch(options->transport->context, &prepared, &receiver,
                                                        &transport_error);
     free(owned);
+    FMD_VALUES(reader.length, status);
     if (reader.failure != FMD_OK) {
         status = fmd_fail(error, reader.failure, "Could not receive manifest resource");
     } else if (status == FMD_OK && (reader.length == 0 ||
@@ -177,6 +180,83 @@ enum fmd_status fmd_manifest_fetch(const struct fmd_manifest_options *options,
         *effective_url = reader.effective_url;
     }
     return FMD_OK;
+}
+
+// Match fmd_cancel_fn.
+// cppcheck-suppress constParameterCallback
+static bool job_stopped(void *opaque)
+{
+    const struct fmd_manifest_job *job = opaque;
+    return atomic_load_explicit(&job->stop, memory_order_relaxed);
+}
+
+static void run_job(void *opaque)
+{
+    struct fmd_manifest_job *job = opaque;
+    struct fmd_manifest_options options = *job->options;
+    options.is_cancelled = job_stopped;
+    options.cancel_context = job;
+    job->status = job->run(job->context, &options, &job->error);
+    fmd_lock(&job->mutex);
+    job->done = true;
+    fmd_notify_one(&job->changed);
+    fmd_unlock(&job->mutex);
+}
+
+bool fmd_start_manifest_job(struct fmd_manifest_job *job)
+{
+    if (!fmd_sync_init(&job->mutex, &job->changed)) {
+        return false;
+    }
+    atomic_init(&job->stop, false);
+    job->call = (struct fmd_thread_call){run_job, job};
+    if (!fmd_thread_start(&job->thread, &job->call)) {
+        fmd_sync_destroy(&job->mutex, &job->changed);
+        return false;
+    }
+    return true;
+}
+
+enum fmd_status fmd_finish_manifest_job(struct fmd_manifest_job *job, enum fmd_status primary,
+                                        struct fmd_error *error)
+{
+    const struct fmd_manifest_options *options = job->options;
+    while (primary == FMD_OK && options->is_cancelled != NULL) {
+        fmd_lock(&job->mutex);
+        if (!job->done) {
+            FMD_MEASURE("wait.manifest", fmd_poll_wait(&job->changed, &job->mutex));
+        }
+        bool done = job->done;
+        fmd_unlock(&job->mutex);
+        if (done) {
+            break;
+        }
+        if (options->is_cancelled(options->cancel_context)) {
+            primary = fmd_fail(error, FMD_CANCELLED, "Cancelled");
+        }
+    }
+    if (primary != FMD_OK) {
+        atomic_store_explicit(&job->stop, true, memory_order_relaxed);
+    }
+    fmd_thread_join(job->thread);
+    fmd_sync_destroy(&job->mutex, &job->changed);
+    if (primary != FMD_OK) {
+        return primary;
+    }
+    if (job->status != FMD_OK && error != NULL) {
+        *error = job->error;
+    }
+    return job->status;
+}
+
+void fmd_manifest_free(struct fmd_manifest *manifest)
+{
+    for (size_t index = 0; index < manifest->input_count; ++index) {
+        struct fmd_input *input = &manifest->inputs[index];
+        fmd_manifest_free_segments((struct fmd_segment *)input->segments, input->segment_count);
+    }
+    free(manifest->inputs);
+    free(manifest->tracks);
 }
 
 static void normalize_path(char *url, size_t origin, size_t length)
@@ -338,22 +418,22 @@ enum fmd_status fmd_run_manifest(const struct fmd_manifest_options *options, str
     }
 
     struct fmd_manifest manifest = {0};
-    enum fmd_status status = options->kind == FMD_HLS ?
-        fmd_hls_build(&manifest, options->url, options, error) :
-        fmd_dash_build(&manifest, options->url, options, error);
+    enum fmd_status status;
+    {
+        FMD_SCOPE(options->kind == FMD_HLS ? "manifest.hls" : "manifest.dash");
+        status = options->kind == FMD_HLS ?
+            fmd_hls_build(&manifest, options->url, options, error) :
+            fmd_dash_build(&manifest, options->url, options, error);
+        FMD_VALUES(0, status);
+    }
     if (status == FMD_OK) {
         scope_segment_requests(&manifest, options);
         plan.inputs = manifest.inputs;
         plan.input_count = manifest.input_count;
         plan.tracks = manifest.tracks;
         plan.track_count = manifest.track_count;
-        status = fmd_run(&plan, NULL, error);
+        FMD_MEASURE("run", status = fmd_run(&plan, NULL, error));
     }
-    for (size_t index = 0; index < manifest.input_count; ++index) {
-        struct fmd_input *input = &manifest.inputs[index];
-        fmd_manifest_free_segments((struct fmd_segment *)input->segments, input->segment_count);
-    }
-    free(manifest.inputs);
-    free(manifest.tracks);
+    fmd_manifest_free(&manifest);
     return status;
 }

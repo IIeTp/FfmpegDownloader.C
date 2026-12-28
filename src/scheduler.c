@@ -104,8 +104,76 @@ static bool sooner(const struct fmd_session *session, size_t candidate, size_t c
     return a->segments[a->assigned].order < b->segments[b->assigned].order;
 }
 
-static size_t choose_input(const struct fmd_session *session, struct schedule_priority *preferred,
-                            enum fmd_dispatch_reason *reason)
+static size_t single_video(const struct fmd_session *session)
+{
+    size_t index = SIZE_MAX;
+    for (size_t i = 0; i < session->plan->input_count; ++i) {
+        if (session->inputs[i].video) {
+            if (index != SIZE_MAX) { return SIZE_MAX; }
+            index = i;
+        }
+    }
+    return index;
+}
+
+static size_t audio_allowance(const struct fmd_input_data *video, size_t count, size_t slots, size_t positions)
+{
+    size_t budget = 16 * 1024 * 1024;
+    uint64_t bytes = video->largest_video_fragment;
+    if (bytes == 0 || video->assigned == 0 || video->assigned == count) {
+        return 0;
+    }
+    size_t half = slots / 2;
+    size_t assigned = video->segments[video->assigned - 1].media_assigned;
+    size_t consumed = video->consumed_prefix == 0 ? 0 :
+        video->segments[video->consumed_prefix - 1].media_assigned;
+    size_t pending = assigned - consumed;
+    if (half >= 2 && pending >= half) {
+        /* Large fragments can leave half the workers idle for repeated
+         * windows. Require two windows of video before spending more RAM. */
+        bool large = bytes > budget / half;
+        bool extend = large && video->segments[count - 1].media_assigned / 2 >= slots;
+        if (extend) {
+            budget *= 2;
+        }
+        /* Count video beyond its existing half-window, including the next
+         * request as video. Keep the conservative charge on short plans. */
+        size_t extra = pending - half + 1;
+        if ((!large || extend) && extra < positions) {
+            positions = extra;
+        }
+    }
+    return bytes <= budget / positions ? budget - (size_t)bytes * positions : 0;
+}
+
+static bool window_full(const struct fmd_session *session, size_t slots)
+{
+    size_t window = slots < 2 ? 2 : slots;
+    if (session->outstanding_media < window) {
+        return false;
+    }
+    size_t extra = session->outstanding_media - window;
+    if (slots < 2 || !session->has_timeline || session->plan->input_count < 2 ||
+        extra >= slots || extra >= FMD_MAX_EXTRA_MEDIA || extra >= session->buffered_audio) {
+        return true;
+    }
+    /* Charge every extra position at least one mean audio fragment.
+     * Price video at the largest known fragment still pending. */
+    size_t positions = extra + 1;
+    size_t allowance = extra < slots / 2 && extra < 10 ? FMD_AUDIO_LOOKAHEAD_BYTES : 0;
+    size_t index = single_video(session);
+    if (index != SIZE_MAX) {
+        const struct fmd_input_data *video = &session->inputs[index];
+        size_t remaining = audio_allowance(video, session->plan->inputs[index].segment_count, slots, positions);
+        if (remaining > allowance) {
+            allowance = remaining;
+        }
+    }
+    return positions * session->buffered_audio_bytes > (unsigned _BitInt(128))session->buffered_audio * allowance;
+}
+
+static size_t choose_input(const struct fmd_session *session, size_t slots,
+                           struct schedule_priority *preferred, enum fmd_dispatch_reason *reason)
 {
     size_t demand = SIZE_MAX;
     size_t initialization = SIZE_MAX;
@@ -146,7 +214,7 @@ static size_t choose_input(const struct fmd_session *session, struct schedule_pr
         return initialization;
     }
     *reason = FMD_DISPATCH_NORMAL;
-    if (session->outstanding_media >= session->dispatch_window) {
+    if (window_full(session, slots)) {
         return SIZE_MAX;
     }
     if (session->has_timeline) {
@@ -272,6 +340,10 @@ static bool ensure_workers(struct fmd_session *session, size_t slots)
     if (slots > requests) {
         slots = requests;
     }
+    if (slots <= session->worker_count) {
+        return true;
+    }
+    FMD_SCOPE("scheduler.grow");
     if (slots > session->worker_capacity) {
         if (slots > SIZE_MAX / sizeof(*session->workers)) {
             return false;
@@ -292,16 +364,49 @@ static bool ensure_workers(struct fmd_session *session, size_t slots)
     return true;
 }
 
+static size_t fmp4_startup_requests(const struct fmd_session *session, size_t slots)
+{
+    const struct fmd_input_data *video = &session->inputs[0];
+    if (slots < 2 || !session->has_timeline || !video->video || video->cenc.key != NULL ||
+        video->first_media != 1 || video->segments[0].input_format != FMD_INPUT_FMP4) {
+        return 0;
+    }
+    if (session->plan->input_count == 1) {
+        return 2;
+    }
+    if (slots < 4 || session->plan->input_count != 2) {
+        return 0;
+    }
+    const struct fmd_input_data *audio = &session->inputs[1];
+    return audio->av && !audio->video && audio->cenc.key == NULL && audio->first_media == 1 &&
+        audio->segments[0].input_format == FMD_INPUT_FMP4 ? 4 : 0;
+}
+
 static void schedule(void *opaque)
 {
     struct fmd_session *session = opaque;
+    FMD_SCOPE("scheduler");
     bool downloaded = false;
     for (;;) {
         fmd_lock(&session->mutex);
         uint64_t event = session->runtime_event;
         fmd_unlock(&session->mutex);
         size_t slots = update_parallelism(session);
-        bool workers = slots != 0 && ensure_workers(session, slots);
+        /* Dispatch the first media request while starting the other workers.
+         * It can reuse the playlist connection. Do not wait for a response or
+         * sample a live runtime callback an extra time during startup. */
+        bool starting = session->work_write == 0 && session->plan->runtime_settings == NULL;
+        bool start_first = starting && slots > 1 &&
+            session->plan->input_count == 1 && session->work_count > 1 &&
+            !session->plan->inputs[0].segments[0].initialization;
+        /* Queue the maps and first media for one fMP4 video input with
+         * optional separate audio. Let video reuse a warm connection while
+         * the maps arrive in parallel. Keep dispatch callbacks in order. */
+        size_t startup = starting ? fmp4_startup_requests(session, slots) : 0;
+        if (start_first) {
+            slots = 1;
+        }
+        bool workers = startup != 0 || (slots != 0 && ensure_workers(session, slots));
         fmd_lock(&session->mutex);
         if (fmd_session_cancelled(session)) {
             break;
@@ -312,7 +417,6 @@ static void schedule(void *opaque)
             fmd_stop_session_locked(session);
             break;
         }
-        session->dispatch_window = slots < 2 ? 2 : slots;
         if (session->finished_read < session->finished_count) {
             --session->active_count;
             report_work(session, session->finished_work[session->finished_read++], FMD_DISPATCH_NORMAL, false);
@@ -324,18 +428,22 @@ static void schedule(void *opaque)
         if (!session->has_timeline && session->active_count < slots) {
             preferred = percentage_priority(session, slots - session->active_count);
         }
-        while (!fmd_session_cancelled(session) && session->remaining_to_assign != 0 && session->active_count < slots) {
+        size_t limit = startup != 0 ? startup : slots;
+        while (!fmd_session_cancelled(session) && session->remaining_to_assign != 0 && session->active_count < limit) {
             if (session->has_timeline) {
                 observe_consumption(session);
             }
             enum fmd_dispatch_reason reason;
-            size_t index = choose_input(session, &preferred, &reason);
+            size_t index = choose_input(session, slots, &preferred, &reason);
             if (index == SIZE_MAX) {
                 break;
             }
             struct fmd_input_data *input = &session->inputs[index];
             struct fmd_work work = {index, input->assigned++};
-            --session->remaining_to_assign;
+            if (--session->remaining_to_assign == 0) {
+                /* No future work, including when the last ordinal is an initialization alias. */
+                fmd_signal(&session->work_ready);
+            }
             if (input->segments[work.ordinal].initialization_alias) {
                 continue;
             }
@@ -343,17 +451,30 @@ static void schedule(void *opaque)
             if (!session->plan->inputs[index].segments[work.ordinal].initialization) {
                 ++session->outstanding_media;
             }
+            FMD_SCOPE("scheduler.dispatch", .input = fmd_profile_index(session->input_indices, index),
+                      .segment = work.ordinal + 1);
+            FMD_VALUES(0, reason);
             ++session->active_count;
-            session->assigned_work[session->work_write++] = work;
-            fmd_signal(&session->changed);
+            FMD_QUEUE(slots, session);
+            size_t position = session->work_write++;
+            if (startup != 0 && index == 0 && work.ordinal == 1) {
+                session->assigned_work[position] = session->assigned_work[0];
+                position = 0;
+            }
+            session->assigned_work[position] = work;
+            if (session->remaining_to_assign != 0) {
+                fmd_notify_one(&session->work_ready);
+            }
             report_work(session, work, reason, true);
         }
         downloaded = session->remaining_to_assign == 0 && session->active_count == 0;
         if (fmd_session_cancelled(session) || downloaded) {
             break;
         }
-        if (session->finished_read == session->finished_count && session->runtime_event == event &&
-            !session->progress_pending) {
+        if (!start_first && startup == 0 && session->finished_read == session->finished_count &&
+            session->runtime_event == event && !session->progress_pending) {
+            FMD_SCOPE(session->active_count < slots && session->remaining_to_assign ? "wait.window" : "wait.scheduler");
+            FMD_QUEUE(slots, session);
             if (session->plan->runtime_settings == NULL || session->runtime_watched) {
                 fmd_wait(&session->changed, &session->mutex);
             } else {
@@ -386,6 +507,12 @@ void fmd_stop_session_locked(struct fmd_session *session)
 {
     atomic_store_explicit(&session->stopped, true, memory_order_release);
     fmd_signal(&session->changed);
+    if (session->work_ready_initialized) {
+        fmd_signal(&session->work_ready);
+    }
+    for (size_t i = 0; i < session->payload_conditions; ++i) {
+        fmd_notify_one(&session->inputs[i].payload_ready);
+    }
     if (session->mux_result_ready != NULL) {
         fmd_notify_one(session->mux_result_ready);
     }
@@ -409,6 +536,16 @@ enum fmd_status fmd_start_downloads(struct fmd_session *session, struct fmd_erro
     if (session->assigned_work == NULL || session->finished_work == NULL) {
         return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate download queues");
     }
+    if (!fmd_condition_init(&session->work_ready)) {
+        return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize download notification");
+    }
+    session->work_ready_initialized = true;
+    for (size_t i = 0; i < session->plan->input_count; ++i) {
+        if (!fmd_condition_init(&session->inputs[i].payload_ready)) {
+            return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize segment notification");
+        }
+        ++session->payload_conditions;
+    }
     if (session->plan->watch_runtime != NULL) {
         enum fmd_status status = session->plan->watch_runtime(session->plan->runtime_context, notify_runtime, session);
         if (status != FMD_OK) {
@@ -430,7 +567,8 @@ bool fmd_take_work(struct fmd_session *session, struct fmd_work *work)
     fmd_lock(&session->mutex);
     while (session->work_read == session->work_write && !fmd_session_cancelled(session) &&
            session->remaining_to_assign != 0) {
-        fmd_wait(&session->changed, &session->mutex);
+        FMD_SCOPE("wait.work");
+        fmd_wait(&session->work_ready, &session->mutex);
     }
     bool ready = !fmd_session_cancelled(session) && session->work_read != session->work_write;
     if (ready) {
@@ -463,11 +601,19 @@ enum fmd_status fmd_finish_downloads(struct fmd_session *session, enum fmd_statu
     for (size_t i = 0; i < session->worker_count; ++i) {
         fmd_thread_join(session->workers[i]);
     }
+    fmd_release_spares(session);
+    while (session->payload_conditions != 0) {
+        fmd_condition_destroy(&session->inputs[--session->payload_conditions].payload_ready);
+    }
     if (session->failure.code != FMD_OK) {
         if (error != NULL) {
             *error = session->failure;
         }
         status = session->failure.code;
+    }
+    if (session->work_ready_initialized) {
+        fmd_condition_destroy(&session->work_ready);
+        session->work_ready_initialized = false;
     }
     free(session->workers);
     free(session->assigned_work);

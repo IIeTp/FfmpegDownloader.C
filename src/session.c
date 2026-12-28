@@ -770,9 +770,9 @@ void fmd_emit_progress(struct fmd_session *session, struct fmd_progress *progres
         session->progress_reported_us = now;
         session->progress_pending = false;
     }
-    snapshot_progress(session, progress);
+    FMD_MEASURE("progress.snapshot", snapshot_progress(session, progress));
     fmd_unlock(&session->mutex);
-    session->plan->progress(session->plan->progress_context, progress);
+    FMD_MEASURE("progress.callback", session->plan->progress(session->plan->progress_context, progress));
     fmd_lock(&session->mutex);
 }
 
@@ -1057,7 +1057,9 @@ static enum fmd_status run_prepared(const struct prepared_plan *view, struct fmd
     enum fmd_status status = FMD_OK;
     for (size_t track = 0; track < plan->track_count; ++track) {
         if (plan->tracks[track].type != FMD_SUBTITLE) {
-            inputs[plan->tracks[track].input_index].av = true;
+            struct fmd_input_data *state = &inputs[plan->tracks[track].input_index];
+            state->av = true;
+            state->video |= plan->tracks[track].type == FMD_VIDEO;
         }
     }
     for (size_t i = 0; i < input_count; i++) {

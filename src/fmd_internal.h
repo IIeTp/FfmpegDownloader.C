@@ -3,6 +3,7 @@
 
 #include "ffmpeg_downloader.h"
 #include "platform.h"
+#include "profile.h"
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -19,7 +20,11 @@ struct fmd_block {
     struct fmd_block *next;
     size_t length;
     size_t references;
-    unsigned char data[65536];
+    size_t capacity;
+#ifdef FMD_PROFILE
+    size_t source_input, source_segment;
+#endif
+    unsigned char data[];
 };
 
 struct fmd_buffer {
@@ -30,6 +35,9 @@ struct fmd_buffer {
 
 struct fmd_ready_segment {
     struct fmd_buffer published;
+#ifdef FMD_PROFILE
+    uint64_t io_start; /* Logical AVIO offset, set and used only by the input reader. */
+#endif
     uint64_t body_length;
     int64_t end_ticks;
     size_t order;
@@ -46,8 +54,11 @@ struct fmd_cenc {
     char *keys; /* FFmpeg's dictionary option, allocated only for differing keys. */
 };
 
+enum { FMD_AUDIO_LOOKAHEAD_BYTES = 320 * 1024, FMD_MAX_EXTRA_MEDIA = 20 };
+
 struct fmd_input_data {
     struct fmd_ready_segment *segments;
+    fmd_condition payload_ready; /* One reader per physical input, under the session mutex. */
     size_t assigned;
     size_t assigned_requests;
     size_t initialization_aliases;
@@ -58,12 +69,14 @@ struct fmd_input_data {
     size_t completed;
     size_t ready_prefix;
     size_t ready_media;
+    uint64_t largest_video_fragment;
     int64_t start_ticks;
     int64_t timescale;
     int64_t observed_ticks;
     int64_t observed_scale;
     atomic_uint_fast64_t retained_bytes;
     bool av;
+    bool video;
     bool ended;
     bool first_media_started;
     struct fmd_cenc cenc;
@@ -100,6 +113,9 @@ struct fmd_session {
     struct fmd_input_data *inputs;
     fmd_mutex mutex;
     fmd_condition changed;
+    fmd_condition work_ready;
+    bool work_ready_initialized;
+    size_t payload_conditions;
     fmd_condition *mux_result_ready; /* Registered by the muxer under the session mutex. */
     fmd_thread *workers;
     struct fmd_thread_call download_call;
@@ -123,7 +139,10 @@ struct fmd_session {
     size_t remaining_to_assign;
     size_t completed;
     size_t outstanding_media;
-    size_t dispatch_window;
+    size_t buffered_audio;
+    unsigned _BitInt(128) buffered_audio_bytes;
+    struct fmd_block *spare_blocks;
+    size_t spare_count;
     bool has_timeline;
     bool has_mux_media;
     struct fmd_runtime_settings runtime_snapshot;
@@ -179,6 +198,7 @@ void fmd_report_stage_locked(struct fmd_session *session, enum fmd_progress_stag
 void fmd_release_payload(struct fmd_session *session, size_t input, struct fmd_block *block);
 void fmd_release_payload_block(struct fmd_session *session, size_t input, struct fmd_block *block);
 void fmd_release_blocks(struct fmd_block *block);
+void fmd_release_spares(struct fmd_session *session);
 void fmd_download_worker(void *opaque);
 bool fmd_take_work(struct fmd_session *session, struct fmd_work *work);
 enum fmd_status fmd_fetch_segment(struct fmd_session *session, size_t input_index, const struct fmd_request *request,

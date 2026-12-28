@@ -306,23 +306,40 @@ enum fmd_status fmd_publish_mux(struct fmd_session *session, struct fmd_error *e
         (void)close_stage(fd);
         status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not open staging stream");
     } else {
-        status = fmd_start_downloads(session, error);
+        /* MP4/MOV flush AVIO at packet boundaries. Coalesce these writes
+         * in the private staging stream until the next seek or flush. */
+        const struct fmd_plan *plan = session->plan;
+        enum { stage_buffer_size = 128 * 1024 };
+        char *stage_buffer = NULL;
+        if (plan->container != NULL && (strcmp(plan->container, "mp4") == 0 || strcmp(plan->container, "mov") == 0)) {
+            stage_buffer = malloc(stage_buffer_size);
+            if (stage_buffer != NULL) {
+                (void)setvbuf(file, stage_buffer, _IOFBF, stage_buffer_size);
+            }
+        }
+        FMD_RESULT("download.start", status, fmd_start_downloads(session, error));
         if (status == FMD_OK) {
-            status = fmd_wait_for_mux_media(session, error);
+            FMD_RESULT("wait.first_media", status, fmd_wait_for_mux_media(session, error));
         }
         if (status == FMD_OK) {
-            status = fmd_mux(session, file, error);
+            FMD_RESULT("mux", status, fmd_mux(session, file, error));
         }
-        status = fmd_finish_downloads(session, status, error);
-        if (fclose(file) != 0 && status == FMD_OK) {
+        FMD_RESULT("download.finish", status, fmd_finish_downloads(session, status, error));
+        int closed;
+        FMD_RESULT("io.close", closed, fclose(file));
+        free(stage_buffer);
+        if (closed != 0 && status == FMD_OK) {
             status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not close staging stream");
         }
-        const struct fmd_plan *plan = session->plan;
         if (status == FMD_OK && fmd_cancelled(plan)) {
             status = fmd_fail(error, FMD_CANCELLED, "Cancelled");
         }
-        if (status == FMD_OK && !publish(stage, dest, plan->overwrite)) {
-            status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not publish output. The destination may already exist");
+        if (status == FMD_OK) {
+            FMD_SCOPE("output.publish");
+            if (!publish(stage, dest, plan->overwrite)) {
+                status = fmd_fail(error, FMD_OUTPUT_ERROR, "Could not publish output. The destination may already exist");
+            }
+            FMD_VALUES(0, status);
         }
     }
 #ifdef _WIN32

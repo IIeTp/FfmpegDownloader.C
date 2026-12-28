@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "profile.h"
 
 #ifdef _WIN32
 #include <process.h>
@@ -42,14 +43,9 @@ void fmd_wait(fmd_condition *condition, fmd_mutex *mutex)
 {
     (void)SleepConditionVariableSRW(condition, mutex, INFINITE, 0);
 }
-void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex)
+bool fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds)
 {
-    fmd_wait_ms(condition, mutex, 50);
-}
-
-void fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds)
-{
-    (void)SleepConditionVariableSRW(condition, mutex, milliseconds, 0);
+    return !SleepConditionVariableSRW(condition, mutex, milliseconds, 0) && GetLastError() == ERROR_TIMEOUT;
 }
 
 uint64_t fmd_clock_us(void)
@@ -88,6 +84,7 @@ void fmd_thread_join(fmd_thread thread)
 }
 #else
 #include <arpa/inet.h>
+#include <errno.h>
 #include <time.h>
 
 bool fmd_ipv6_address(const char *text)
@@ -116,21 +113,36 @@ void fmd_sync_destroy(fmd_mutex *mutex, fmd_condition *condition)
 
 bool fmd_condition_init(fmd_condition *condition) { return pthread_cond_init(condition, NULL) == 0; }
 void fmd_condition_destroy(fmd_condition *condition) { (void)pthread_cond_destroy(condition); }
+#ifdef FMD_PROFILE
+void fmd_lock_at(fmd_mutex *mutex, const char *function)
+{
+    struct fmd_scope scope = fmd_profile_lock_enter(function);
+    if (scope.event == NULL) {
+        (void)pthread_mutex_lock(mutex);
+        return;
+    }
+    /* Only the opt-in diagnostic changes the acquisition path. All FMD
+     * mutexes use default attributes, without recursive or robust mode. */
+    int result = pthread_mutex_trylock(mutex);
+    if (result != 0) {
+        (void)pthread_mutex_lock(mutex);
+    }
+    fmd_profile_leave(&scope);
+    fmd_profile_values(scope, 0, result == EBUSY);
+}
+#else
 void fmd_lock(fmd_mutex *mutex) { (void)pthread_mutex_lock(mutex); }
+#endif
 void fmd_unlock(fmd_mutex *mutex) { (void)pthread_mutex_unlock(mutex); }
 void fmd_signal(fmd_condition *condition) { (void)pthread_cond_broadcast(condition); }
 void fmd_notify_one(fmd_condition *condition) { (void)pthread_cond_signal(condition); }
 void fmd_wait(fmd_condition *condition, fmd_mutex *mutex) { (void)pthread_cond_wait(condition, mutex); }
-void fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex)
-{
-    fmd_wait_ms(condition, mutex, 50);
-}
 
-void fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds)
+bool fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t milliseconds)
 {
     struct timespec deadline;
     if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
-        return;
+        return false;
     }
     deadline.tv_sec += milliseconds / 1000;
     deadline.tv_nsec += milliseconds % 1000 * 1000000L;
@@ -138,7 +150,7 @@ void fmd_wait_ms(fmd_condition *condition, fmd_mutex *mutex, uint32_t millisecon
         deadline.tv_nsec -= 1000000000;
         ++deadline.tv_sec;
     }
-    (void)pthread_cond_timedwait(condition, mutex, &deadline);
+    return pthread_cond_timedwait(condition, mutex, &deadline) == ETIMEDOUT;
 }
 
 uint64_t fmd_clock_us(void)
@@ -169,3 +181,8 @@ void fmd_thread_join(fmd_thread thread)
     (void)pthread_join(thread, NULL);
 }
 #endif
+
+bool fmd_poll_wait(fmd_condition *condition, fmd_mutex *mutex)
+{
+    return fmd_wait_ms(condition, mutex, 50);
+}

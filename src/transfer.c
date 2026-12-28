@@ -191,6 +191,7 @@ static bool rewind_transfer(struct transfer *transfer)
 
 static bool retry_delay(struct fmd_session *session, struct transfer *transfer, uint64_t delay)
 {
+    FMD_SCOPE("wait.retry");
     uint64_t start = fmd_clock_us();
     while (!transfer_cancelled(transfer)) {
         uint64_t elapsed = (fmd_clock_us() - start) / 1000;
@@ -204,6 +205,7 @@ static bool retry_delay(struct fmd_session *session, struct transfer *transfer, 
         }
         fmd_unlock(&session->mutex);
     }
+    FMD_VALUES(0, FMD_CANCELLED);
     return false;
 }
 
@@ -240,7 +242,13 @@ static enum fmd_status attempt_fetch(const struct fmd_transport *transport, stru
     struct fmd_receiver reader = {
         .context = transfer, .begin = begin_transfer, .write = write_transfer, .is_cancelled = transfer_cancelled
     };
-    enum fmd_status status = transport->fetch(transport->context, request, &reader, error);
+    enum fmd_status status;
+    {
+        FMD_SCOPE("transport.fetch");
+        status = transport->fetch(transport->context, request, &reader, error);
+        FMD_VALUES(transfer->accepted - transfer->attempt_start, status);
+        FMD_ATTEMPT(transfer->attempt_start, transfer->http_status ? transfer->http_status : error->http_status);
+    }
     if (transfer->failure != FMD_OK) {
         status = transfer->failure;
     }
@@ -570,7 +578,7 @@ enum fmd_status fmd_fetch_segment(struct fmd_session *session, size_t input_inde
             status = fmd_fail(&failure, FMD_CANCELLED, "Download cancelled");
             break;
         }
-        status = attempt_fetch(plan->transport, &transfer, &attempt, &failure);
+        FMD_RESULT("transfer.attempt", status, attempt_fetch(plan->transport, &transfer, &attempt, &failure));
         if (status == FMD_OK || transfer.destination_failed) {
             break;
         }
@@ -613,7 +621,8 @@ enum fmd_status fmd_fetch_segment(struct fmd_session *session, size_t input_inde
             .failed = &source, .error = &failure, .attempt = fallbacks,
             .is_cancelled = transfer_cancelled, .cancel_context = &transfer
         };
-        enum fmd_status resolved = policy.fallback(policy.fallback_context, &fallback, &replacement);
+        enum fmd_status resolved;
+        FMD_RESULT("transfer.fallback", resolved, policy.fallback(policy.fallback_context, &fallback, &replacement));
         if (transfer_cancelled(&transfer)) {
             status = fmd_fail(&failure, FMD_CANCELLED, "Download cancelled");
             break;

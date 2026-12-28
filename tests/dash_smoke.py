@@ -1,6 +1,7 @@
 """Verify generated, unencrypted DASH over localhost against an FFmpeg remux."""
 
 import argparse
+import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import threading
 
 from hls_smoke import expect_status, packet_hashes
+from mux_smoke import packets as stream_packets
 from smoke import compare_remux, run
 
 
@@ -66,7 +68,7 @@ def make_sources(ffmpeg, folder):
         ffmpeg, "-v", "error", "-nostdin",
         "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000", "-t", "0.48",
         "-c:a", "aac", "-frag_duration", "160000",
-        "-movflags", "+empty_moov+default_base_moof", audio,
+        "-movflags", "+empty_moov+default_base_moof+global_sidx", audio,
     )
     reference = folder / "reference.mkv"
     run(
@@ -83,6 +85,7 @@ def make_routes(video, audio):
         raise AssertionError("Unexpected video fragments in generated fixture")
 
     audio_boundaries = [start for kind, start, _ in boxes(audio) if kind == b"moof"]
+    (_, audio_index, audio_end), = [box for box in boxes(audio) if box[0] == b"sidx"]
     audio_boundaries.append(len(audio))
     audio_rows = "".join(
         f'<SegmentURL mediaRange="{start}-{end - 1}"/>'
@@ -116,6 +119,12 @@ def make_routes(video, audio):
           </Representation>
         </AdaptationSet>
         <AdaptationSet mimeType="audio/mp4">
+          <Representation id="audio-index" bandwidth="64000">
+            <BaseURL>index-a.m4a</BaseURL>
+            <SegmentBase indexRange="{audio_index}-{audio_end - 1}">
+              <Initialization range="0-{audio_index - 1}"/>
+            </SegmentBase>
+          </Representation>
           <Representation id="ranged" bandwidth="64000">
             <BaseURL>a.m4a</BaseURL>
             <SegmentList>
@@ -155,6 +164,7 @@ def make_routes(video, audio):
         "/asset/content/v/templated-init.mp4": video[:index_start],
         "/asset/content/v/indexed.mp4": video,
         "/asset/content/a.m4a": audio,
+        "/asset/content/index-a.m4a": audio,
         "/asset/content/b.m4a": audio,
         "/asset/content/one.vtt": b"WEBVTT\n\n00:00:00.050 --> 00:00:00.350\nFirst caption\n",
         "/asset/content/two.vtt": b"WEBVTT\n\n00:00:00.080 --> 00:00:00.380\nSecond caption\n",
@@ -181,8 +191,34 @@ def make_routes(video, audio):
 def check_dash(options, folder):
     video, audio, reference = make_sources(options.ffmpeg, folder)
     routes = make_routes(video, audio)
+    run(options.ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+        "-t", "2", "-c:v", "mpeg2video", "-g", "25", "-bf", "0", "-sc_threshold", "1000000000",
+        "-f", "hls", "-hls_time", "1", folder / "transport.m3u8")
+    for i in range(2):
+        routes[f"/asset/transport{i}.ts"] = (folder / f"transport{i}.ts").read_bytes()
+    routes["/asset/transport.mpd"] = b"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+        mediaPresentationDuration="PT2S"><Period><AdaptationSet mimeType="video/mp2t">
+        <Representation id="ts" bandwidth="1000000"><SegmentList timescale="1" duration="1">
+        <SegmentURL media="transport0.ts"/><SegmentURL media="transport1.ts"/>
+        </SegmentList></Representation></AdaptationSet></Period></MPD>"""
+    routes["/asset/auto-ts.mpd"] = routes["/asset/transport.mpd"].replace(
+        b'mimeType="video/mp2t"', b'contentType="video"')
+    ts_ranges = []
     ranged_paths = {"/asset/content/v/indexed.mp4", "/asset/content/a.m4a", "/asset/content/b.m4a"}
+    ranged_paths.add("/asset/content/index-a.m4a")
+    index_gate = None
+    index_requests = []
+    corrupt_index = None
+    release_index = threading.Event()
+    peer_timed_out = threading.Event()
     requested_media = []
+    video_ranges = []
+    routes["/asset/probe.mpd"] = routes["/asset/static.mpd"].replace(
+        b'mimeType="video/mp4"', b'contentType="video"')
+    routes["/asset/parameter.mpd"] = routes["/asset/static.mpd"].replace(
+        b'mimeType="video/mp4"', b'mimeType="Video/MP4 ; codecs=&quot;mp4v.20.9&quot;"')
+    routes["/asset/other.mpd"] = routes["/asset/static.mpd"].replace(
+        b'mimeType="video/mp4"', b'mimeType="video/mp4-other"')
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -197,11 +233,12 @@ def check_dash(options, folder):
                 self.end_headers()
                 return
             range_header = self.headers.get("Range")
-            if range_header == "bytes=0-" and self.path not in ranged_paths:
-                # The origin can ignore a discovery probe and send the same full resource.
-                range_header = None
-            if range_header == "bytes=0-":
-                range_header = None  # The fixture ignores optional whole-resource range probes.
+            if self.path.endswith(".m4s"):
+                video_ranges.append(range_header)
+            if self.path.endswith(".ts"):
+                ts_ranges.append(range_header)
+            elif range_header == "bytes=0-":
+                range_header = None  # Other fixtures ignore optional whole-resource probes.
             if not self.path.endswith(".mpd"):
                 requested_media.append(self.path)
             if range_header is None:
@@ -221,7 +258,21 @@ def check_dash(options, folder):
                     return
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
+                if self.path.endswith(".ts"):
+                    self.send_header("ETag", '"transport"')
                 body = body[first:last + 1]
+                if body[4:8] == b"sidx":
+                    index_requests.append(self.path)
+                    stall = corrupt_index == "/asset/content/v/indexed.mp4" and self.path.endswith("index-a.m4a")
+                    if index_gate is not None:
+                        index_gate.wait(timeout=5)
+                    if stall:
+                        # The caller must stop and join this worker when the video index fails.
+                        if not release_index.wait(8):
+                            peer_timed_out.set()
+                        return
+                    if corrupt_index == self.path:
+                        body = bytes(len(body))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -235,6 +286,15 @@ def check_dash(options, folder):
         thread.start()
         try:
             base_url = f"http://127.0.0.1:{server.server_port}/asset"
+            for name, expected in (("auto-ts", None), ("transport", "bytes=0-")):
+                ts_ranges.clear()
+                run(options.cli, folder / f"{name}.mkv", "--dash", f"{base_url}/{name}.mpd",
+                    "--video-only", "--video-id", "ts", "--parallel", "20", env=env)
+                if ts_ranges != [expected, expected]:
+                    raise AssertionError(f"Unexpected DASH TS ranges for {name}: {ts_ranges}")
+            original_ts = stream_packets(options.ffprobe, folder / "auto-ts.mkv")
+            if len(original_ts) != 50 or stream_packets(options.ffprobe, folder / "transport.mkv") != original_ts:
+                raise AssertionError("DASH TS probe changed packets or timing")
             for video_id in ("templated", "numbered", "indexed", "open"):
                 output = folder / f"{video_id}.mkv"
                 run(
@@ -242,6 +302,35 @@ def check_dash(options, folder):
                     "--video-id", video_id, "--audio-id", "ranged", env=env,
                 )
                 compare_remux(options.ffprobe, output, reference)
+            pair = ("--dash", f"{base_url}/static.mpd", "--video-id", "indexed", "--audio-id", "audio-index")
+            indexes = ["/asset/content/v/indexed.mp4", "/asset/content/index-a.m4a"]
+            for workers in (1, 20):
+                index_requests.clear()
+                index_gate = threading.Barrier(2) if workers > 1 else None
+                output = folder / f"indexed-{workers}.mkv"
+                run(options.cli, output, *pair, "--parallel", str(workers), env=env)
+                if sorted(index_requests) != sorted(indexes) or (workers == 1 and index_requests != indexes):
+                    raise AssertionError(f"Unexpected DASH index requests: {index_requests}")
+                compare_remux(options.ffprobe, output, reference)
+            for corrupt_index in indexes:
+                output = folder / "invalid-index.mkv"
+                try:
+                    expect_status(7, options.cli, output, *pair, "--parallel", "20", env=env)
+                finally:
+                    release_index.set()
+                if output.exists() or peer_timed_out.is_set():
+                    raise AssertionError("Invalid DASH index published a file or failed to stop a stalled peer")
+            index_gate = corrupt_index = None
+            if not video_ranges or any(header != "bytes=0-" for header in video_ranges):
+                raise AssertionError(f"Expected whole-resource MP4 probes: {video_ranges}")
+            for name, expected in (("probe", None), ("other", None), ("parameter", "bytes=0-")):
+                video_ranges.clear()
+                output = folder / f"{name}.mkv"
+                run(options.cli, output, "--dash", f"{base_url}/{name}.mpd",
+                    "--video-id", "templated", "--audio-id", "ranged", env=env)
+                compare_remux(options.ffprobe, output, reference)
+                if video_ranges != [expected] * 3:
+                    raise AssertionError(f"Unexpected MP4 range mode for {name}: {video_ranges}")
             custom_output = folder / "custom-timescale.mp4"
             run(options.cli, custom_output, "--dash", f"{base_url}/static.mpd", "--video-only",
                 "--video-id", "templated", "--container", "mp4",
@@ -276,7 +365,27 @@ def check_dash(options, folder):
             compare_remux(options.ffprobe, offset, reference)
 
             periods = folder / "periods.mkv"
-            run(options.cli, periods, "--dash", f"{base_url}/periods.mpd", "--video-only", "--video-id", "templated", env=env)
+            trace = folder / "periods.csv"
+            run(options.cli, periods, "--dash", f"{base_url}/periods.mpd", "--video-only", "--video-id", "templated",
+                env=dict(env, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1") if options.profile else env)
+            if options.profile:
+                # Each demuxer starts at byte zero. The same initialization bytes
+                # and fragments appear twice, but the plan ordinals keep advancing.
+                with trace.open(newline="") as stream:
+                    events = list(csv.DictReader(stream))
+                writes = [e for e in events if e["operation"] == "ffmpeg.write"]
+                expected = [n for n in (2, 3, 4, 6, 7, 8) for _ in range(4)]
+                positions = [int(e["demux_position"]) for e in writes]
+                if [int(e["segment"]) for e in writes] != expected or positions[:12] != positions[12:]:
+                    raise AssertionError("incorrect packet source across DASH periods")
+
+                def blocks(operation):
+                    return sorted((e["input"], int(e["segment"]), int(e["bytes"]))
+                                  for e in events if e["operation"] == operation)
+
+                allocated = blocks("buffer.alloc")
+                if allocated != blocks("buffer.free") or {s for _, s, _ in allocated} != {1, 2, 3, 4, 6, 7, 8}:
+                    raise AssertionError("shared initialization must retain the first request as its buffer owner")
 
             def packets(path):
                 return json.loads(run(options.ffprobe, "-v", "error", "-select_streams", "v:0",
@@ -291,6 +400,11 @@ def check_dash(options, folder):
                 raise AssertionError("DASH Periods reset the output packet timeline")
 
             media_count = len(requested_media)
+            wrong_case = folder / "wrong-case.mkv"
+            expect_status(7, options.cli, wrong_case, "--dash", f"{base_url}/parameter.mpd",
+                          "--video-only", "--video-id", "Templated", env=env)
+            if wrong_case.exists() or len(requested_media) != media_count:
+                raise AssertionError("MIME normalization changed case-sensitive DASH representation IDs")
             for manifest in ("live", "protected"):
                 output = folder / f"{manifest}.mkv"
                 expect_status(8, options.cli, output, "--dash", f"{base_url}/{manifest}.mpd", env=env)
@@ -304,6 +418,7 @@ def check_dash(options, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True, help="Path to ffmpeg-downloader")
+    parser.add_argument("--profile", action="store_true")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     options = parser.parse_args()
