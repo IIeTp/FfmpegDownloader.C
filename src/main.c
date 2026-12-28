@@ -1,5 +1,5 @@
 #include "ffmpeg_downloader_manifest.h"
-#include "curl_transport.h"
+#include "ffmpeg_downloader_curl.h"
 #include "test_ffmpeg.h"
 #include "profile.h"
 
@@ -60,6 +60,7 @@ static void usage(FILE *output)
           "       ffmpeg-downloader OUTPUT.mkv --hls URL [--variant N] [--audio-rendition N] [--subtitle-rendition N]\n"
           "       ffmpeg-downloader OUTPUT.mkv --dash URL [--video-id ID] [--audio-id ID] [--subtitle-id ID]\n"
           "       Manifest options: [--audio-only | --video-only] [--subtitle-codec NAME|copy] [--parallel N]\n"
+          "       HTTP options: [--http-version auto|1.1|2] (default: auto)\n"
           "       Output options: [--container matroska|webm|mp4|mov] [--mux-option NAME=VALUE ...]\n"
           "       --progress-summary enables progress callbacks and prints final counts on success.\n"
           "Indices start at zero. Repeat audio or subtitle options to select several tracks.\n",
@@ -107,6 +108,7 @@ static int run_cli(int argc, char **argv)
         .hls_audio_renditions = hls_audio, .hls_subtitle_renditions = hls_subtitles,
         .dash_audio_ids = dash_audio, .dash_subtitle_ids = dash_subtitles
     };
+    struct fmd_curl_options curl = { .ca_file = getenv("FMD_TEST_HTTPS_CA_FILE") };
     size_t segment_count = 0;
     bool hls_selection = false;
     bool dash_selection = false;
@@ -178,6 +180,16 @@ static int run_cli(int argc, char **argv)
             dash_selection = true;
         } else if (strcmp(option, "--subtitle-codec") == 0) {
             manifest.subtitle_codec = value;
+        } else if (strcmp(option, "--http-version") == 0) {
+            if (strcmp(value, "auto") == 0) {
+                curl.http_version = FMD_CURL_AUTO;
+            } else if (strcmp(value, "1.1") == 0 || strcmp(value, "http1.1") == 0) {
+                curl.http_version = FMD_CURL_HTTP_1_1;
+            } else if (strcmp(value, "2") == 0 || strcmp(value, "http2") == 0) {
+                curl.http_version = FMD_CURL_HTTP_2;
+            } else {
+                goto invalid;
+            }
         } else if (strcmp(option, "--container") == 0) {
             plan.container = value;
         } else if (strcmp(option, "--mux-option") == 0) {
@@ -205,7 +217,7 @@ static int run_cli(int argc, char **argv)
     (void)signal(SIGINT, interrupt_handler);
     struct fmd_error error = {0};
     struct fmd_transport transport;
-    enum fmd_status status = fmd_curl_open(&transport, &error);
+    enum fmd_status status = fmd_curl_open_with_options(&transport, &curl, &error);
     if (status == FMD_OK) {
         if (manifest.url == NULL) {
             plan.transport = &transport;
