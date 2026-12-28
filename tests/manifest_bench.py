@@ -148,7 +148,7 @@ def http_usage(before, after):
             after.ru_nvcsw - before.ru_nvcsw, after.ru_nivcsw - before.ru_nivcsw)
 
 
-def http_run(args, runner, base, out, kind, env, mux_option=None, response="range"):
+def http_run(args, runner, base, out, kind, env, mux_option=None, response="range", workers=None):
     url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
     selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
     if mux_option:
@@ -159,7 +159,7 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
     run(runner, out, "--dash" if kind == "dash" else "--hls", f"{base}/{url}", *selection,
-        "--parallel", str(args.workers), "--container", args.container, env=env)
+        "--parallel", str(args.workers if workers is None else workers), "--container", args.container, env=env)
     wall = time.perf_counter() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     return (wall * 1000, *http_usage(before, after))
@@ -411,16 +411,19 @@ def benchmark(args, root, source, kind, base, stock):
                 env["FMD_PROFILE_PACKETS"] = "1"
                 env["FMD_PROFILE_CPU"] = "1"
             option = args.candidate_mux_option if i else args.reference_mux_option
+            workers = args.workers if i else args.reference_workers
             if base:
                 response = args.response if i else args.reference_response
-                timing = http_run(args, runners[i], base, out, kind, env, option, response)
+                timing = http_run(args, runners[i], base, out, kind, env, option, response, workers)
             else:
                 if option:
                     flags.append(f"--mux-option={option}")
-                raw = run(runners[i], out, kind, str(args.workers), args.container, *flags, *files, env=env)
+                raw = run(runners[i], out, kind, str(workers), args.container, *flags, *files, env=env)
                 timing = tuple(map(float, raw.split()))
             if cycle:
                 metrics = startup_times(trace, kind, args.http) if args.startup else timing
+                if args.startup and metrics[TRACE_METRICS.index("peak active fetches")] > workers:
+                    raise AssertionError(f"segment concurrency exceeded {workers} workers")
                 samples[i].append((*metrics, out.stat().st_size))
         if not cycle or cycle == args.runs:
             if stock and kind != "hls":
@@ -495,6 +498,8 @@ def benchmark(args, root, source, kind, base, stock):
             broken.write_text(text[:-12])
             run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", broken, expect_success=False)
     labels = sample_labels(args)
+    if args.runs and args.reference_workers != args.workers:
+        print(f"{kind:9} parallel segments {args.reference_workers} -> {args.workers}")
     if args.startup and args.runs:
         print(f"{kind:9} from first segment request (n={args.runs})")
         for k, label in enumerate(labels):
@@ -537,6 +542,8 @@ def main():
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--runs", type=int, default=5, help="paired runs following one warm-up pair")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--reference-workers", type=int,
+                        help="compare another parallelism setting, reusing --cli if --reference is omitted")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--segment-ms", type=int, default=2000,
                         help="generated segment length in milliseconds, aligned to 30 fps")
@@ -571,7 +578,12 @@ def main():
         parser.error("segment duration and audio bitrate apply only when generating fixtures")
     if args.hls_interleave is not None and (args.fixtures or args.hls_interleave < 0 or args.kinds != ["hls-fmp4"]):
         parser.error("--hls-interleave requires --kinds hls-fmp4, a nonnegative value and generated media")
-    if args.runs < 0 or args.workers < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
+    if args.reference_workers is None:
+        args.reference_workers = args.workers
+    elif not args.reference:
+        # Compare the same response mode when varying just the worker count.
+        args.reference = args.cli
+    if args.runs < 0 or min(args.workers, args.reference_workers) < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
         parser.error("invalid run count, worker count or delay")
     if args.http and args.progress:
         parser.error("--http does not support --progress")
@@ -620,7 +632,7 @@ def main():
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for index, (label, metrics) in enumerate(zip(("reference", "candidate"), values)):
-                            writer.writerow((kind, args.container, args.workers,
+                            writer.writerow((kind, args.container, args.workers if index else args.reference_workers,
                                              None if args.fixtures else args.segment_ms, args.stereo_kbps, args.hls_interleave,
                                              *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, run_order(pair).index(index) + 1,

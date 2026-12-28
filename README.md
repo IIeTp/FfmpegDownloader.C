@@ -39,7 +39,11 @@ For two or more pairs it also reports the median of candidate minus reference ti
 the median absolute deviation (MAD) of those differences, and the number of pairs where
 the candidate took less time. Negative differences mean shorter times. The CSV `order`
 column gives each build's position within its pair, starting at one.
-Without a reference it compares whole responses to validated ranges. Timings include output I/O.
+Use `--reference-workers 8 --workers 20` to compare parallelism on the same build with
+the same response mode. An explicit `--reference` can still select a different executable.
+The CSV records the actual setting for each run. With `--startup`, each trace is checked
+against its own concurrency limit. With neither reference option, the benchmark compares
+whole responses to validated ranges. Timings include output I/O.
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
 counts the client process only. Without `--startup`, HTTP runs also report system CPU
 time, minor page faults and voluntary and involuntary context switches for the client.
