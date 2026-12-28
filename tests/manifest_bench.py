@@ -1,6 +1,7 @@
 """Benchmark manifest resolution, memory transport, demux, remux and publication."""
 
 import argparse
+import csv
 from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
@@ -134,7 +135,13 @@ def benchmark(args, root, source, kind, base):
             if "fixture.invalid" in text or not text.endswith("# complete\n"):
                 raise AssertionError("invalid or unredacted profile")
             summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", path)
-            for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:"):
+            if not base:
+                rows = list(csv.DictReader(text.splitlines()[:-1]))
+                blocks = [int(e["bytes"]) for e in rows if e["operation"] == "buffer.alloc"]
+                payload = sum(int(e["bytes"]) for e in rows if e["operation"] == "download.segment")
+                if not blocks or not payload <= sum(blocks) <= payload + 64 * len(blocks):
+                    raise AssertionError("known lengths should only need the payload plus block headers")
+            for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"

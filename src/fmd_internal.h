@@ -20,7 +20,8 @@ struct fmd_block {
     struct fmd_block *next;
     size_t length;
     size_t references;
-    unsigned char data[65536];
+    size_t capacity;
+    unsigned char data[];
 };
 
 struct fmd_buffer {

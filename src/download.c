@@ -64,7 +64,7 @@ static bool release_reference(struct fmd_block *block)
 static void free_block(struct fmd_block *block)
 {
     FMD_SCOPE("buffer.free");
-    FMD_VALUES(sizeof(*block), 0);
+    FMD_VALUES(sizeof(*block) + block->capacity, 0);
     free(block);
 }
 
@@ -144,8 +144,9 @@ static enum fmd_status begin_body(void *opaque, const struct fmd_response *respo
     if (sink->received == 0) {
         /* Transfer validation forwards an ETag only for a verified range. */
         sink->streaming = sink->can_stream && response->etag != NULL;
+        sink->body_length = response->has_range ? response->range_end - response->range_start + 1 :
+            (response->has_content_length ? response->content_length : 0);
         if (sink->streaming) {
-            sink->body_length = response->range_end - response->range_start + 1;
             struct fmd_session *session = sink->session;
             struct fmd_input_data *input = &session->inputs[sink->input_index];
             if (sink->segment == &input->segments[input->first_media]) {
@@ -229,6 +230,26 @@ static bool consume_bandwidth(struct fmd_session *session, size_t bytes)
     return false;
 }
 
+enum { block_size = 64 * 1024 };
+
+static struct fmd_block *allocate_block(const struct transfer_sink *sink)
+{
+    /* Cap allocations even when the response advertises an untrusted size. */
+    uint64_t total = sink->body_length != 0 ? sink->body_length : sink->expected_length;
+    size_t capacity = total > sink->received && total - sink->received < block_size ?
+        (size_t)(total - sink->received) : block_size;
+    FMD_SCOPE("buffer.alloc");
+    struct fmd_block *block = malloc(sizeof(*block) + capacity);
+    FMD_VALUES(sizeof(*block) + capacity, block == NULL);
+    if (block != NULL) {
+        block->next = NULL;
+        block->length = 0;
+        block->references = 1;
+        block->capacity = capacity;
+    }
+    return block;
+}
+
 static enum fmd_status append_body(void *opaque, const void *data, size_t length)
 {
     struct transfer_sink *sink = opaque;
@@ -253,19 +274,11 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
     const unsigned char *source = data;
     while (length > 0) {
         struct fmd_block *tail = buffer->tail;
-        if (tail == NULL || tail->length == sizeof(tail->data)) {
-            struct fmd_block *block;
-            {
-                FMD_SCOPE("buffer.alloc");
-                block = malloc(sizeof(*block));
-                FMD_VALUES(sizeof(*block), block == NULL);
-            }
+        if (tail == NULL || tail->length == tail->capacity) {
+            struct fmd_block *block = allocate_block(sink);
             if (block == NULL) {
                 return sink->error = FMD_OUT_OF_MEMORY;
             }
-            block->next = NULL;
-            block->length = 0;
-            block->references = 1;
             if (tail != NULL) {
                 tail->next = block;
             } else {
@@ -274,7 +287,7 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
             buffer->tail = block;
             tail = block;
         }
-        size_t available = sizeof(tail->data) - tail->length;
+        size_t available = tail->capacity - tail->length;
         size_t chunk = length < available ? length : available;
         memcpy(tail->data + tail->length, source, chunk);
         tail->length += chunk;
@@ -288,7 +301,7 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         }
         source += chunk;
         length -= chunk;
-        if (sink->streaming && tail->length == sizeof(tail->data)) {
+        if (sink->streaming && tail->length == block_size) {
             fmd_lock(&sink->session->mutex);
             const struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
             bool requested = input->demand != SIZE_MAX && &input->segments[input->demand] == sink->segment;
