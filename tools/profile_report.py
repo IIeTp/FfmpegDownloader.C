@@ -565,6 +565,7 @@ def report(args, trace):
     queue_stats = QueueStats()
     batches = defaultdict(ReaderBatches)
     input_reads = defaultdict(Counter)
+    input_waits = defaultdict(Counter)
     destinations = defaultdict(Counter)
     http = defaultdict(list)
     connections = []
@@ -659,6 +660,7 @@ def report(args, trace):
         if name == "wait.segment":
             if owner[0] >= 0 and owner[1] >= 0:
                 reader_waits[owner[0]].append((start, end, owner[1]))
+                input_waits[owner[0]][e["ffmpeg"] or "other"] += end - start
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "buffer.alloc" and not e["status"]:
             allocations.append((end, e["bytes"], owner))
@@ -794,6 +796,8 @@ def report(args, trace):
             labels = ("before worker", "worker to bytes", "bytes to publish", "after first block", "unknown")
             print(f"  Reader blocked {sum(parts) / 1e6:.3f} ms: " + ", ".join(
                 f"{label} {duration / 1e6:.3f}" for label, duration in zip(labels, parts)))
+            print("  Reader waits by operation: " + ", ".join(
+                f"{op} {duration / 1e6:.3f} ms" for op, duration in sorted(input_waits[index].items())))
         reads = input_reads[index]
         if reads:
             print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))

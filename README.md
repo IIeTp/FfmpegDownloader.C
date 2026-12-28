@@ -272,6 +272,10 @@ It splits each wait at worker start, the first nonempty body callback and the
 first block publication. Later waits for more blocks count under `after first block`.
 Segments with missing milestones count under `unknown`. Waits on different
 inputs can run concurrently.
+The same waits are grouped by the enclosing FFmpeg operation. Compare
+`ffmpeg.probe` with `ffmpeg.read` to distinguish waiting for stream
+information from waiting while reading packets. The values exclude time
+spent processing data. A wait outside FFmpeg appears under `other`.
 The response mode describes eligibility for early reading. `range` has a strong ETag,
 `untagged` lacks a strong ETag, `whole` is HTTP 200 and `buffered` covers inputs that
 require buffering regardless of the response, such as initialization segments.

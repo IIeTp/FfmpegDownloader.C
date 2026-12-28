@@ -437,7 +437,17 @@ def check_http_details(trace):
                              first_byte_us=2, total_us=3, tls_us=-1))
         writer.writerow(dict(outer, id=5, parent=4, operation="download.receive", start_ns=4400, wall_ns=1800, bytes=800))
         writer.writerow(dict(outer, id=6, parent=5, operation="buffer.publish", start_ns=5800, wall_ns=200, bytes=800))
-        writer.writerow(dict(outer, thread=2, id=1, parent=0, operation="wait.segment", start_ns=0, wall_ns=7700))
+        # Two probe calls wait on the same segment. Their combined time
+        # belongs to probing even with an intermediate AVIO callback.
+        start = 0
+        for i, (name, duration) in enumerate((("ffmpeg.open", 1000), ("ffmpeg.probe", 2000),
+                                              ("ffmpeg.probe", 1000), ("ffmpeg.read", 3700))):
+            scope = dict(outer, thread=2, start_ns=start, wall_ns=duration, bytes=0)
+            root = 3 * i + 1
+            writer.writerow(dict(scope, id=root, parent=0, operation=name))
+            writer.writerow(dict(scope, id=root + 1, parent=root, operation="io.read"))
+            writer.writerow(dict(scope, id=root + 2, parent=root + 1, operation="wait.segment"))
+            start += duration
         dest.write("# complete\n")
     report = Path(__file__).parents[1] / "tools/profile_report.py"
     text = subprocess.check_output([sys.executable, "-B", report, sample, "--segment", "0", "0"],
@@ -447,7 +457,8 @@ def check_http_details(trace):
             or "new_connections=0" not in lines[1] or "tls_us" in lines[1]):
         raise AssertionError(f"wrong HTTP milestones for the selected segment: {lines}")
     for detail in ("max TTFB 0.003 ms (1 new connection)", "800 bytes in 0.008 ms (100.000 MB/s)",
-                   "Blocked before first block 0.006 ms, after first block 0.002 ms"):
+                   "Blocked before first block 0.006 ms, after first block 0.002 ms",
+                   "Reader waits by operation: ffmpeg.open 0.001 ms, ffmpeg.probe 0.003 ms, ffmpeg.read 0.004 ms"):
         if detail not in text:
             raise AssertionError(text)
 
