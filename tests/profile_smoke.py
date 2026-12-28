@@ -62,10 +62,31 @@ def check_startup(path):
     labels = sample_labels(SimpleNamespace(http=True, startup=True))
     result = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     expected = {"planning ms": 1, "first video read ms": 1, "download MB/s": 1.5, "tail output I/O ms": 1.5,
-                "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1}
+                "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1,
+                "before own fetch %": 100, "after last fetch %": 0}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
+    # The second input stays active after the first fetch. Only count
+    # packets from the first input and use the final attempt on a retry.
+    attempts = """2,transport.fetch,1,1,100000,1000000,1,0
+2,transport.fetch,1,1,1900000,1100000,0,3000
+3,download.segment,1,2,2000000,2000000,0,5000
+3,transport.fetch,1,2,2000000,2000000,0,5000"""
+    packets = """1,ffmpeg.write,1,1,1,3000000,0,1000
+1,ffmpeg.write,1,2,1,3500000,0,5000
+1,ffmpeg.write,1,1,1,4000000,0,2000
+1,ffmpeg.write,0,1,1,4100000,0,8000
+1,io.write,0,0,100000,4200000,0,17000"""
+    resumed = sample.replace("2,transport.fetch,1,1,2000000,1000000,0,3000", attempts)
+    path.write_text(resumed.replace("1,io.write,0,0,2000000,2500000,0,1000", packets) + footer)
+    mixed = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if mixed["before own fetch %"] != 25 or mixed["after last fetch %"] != 50:
+        raise AssertionError("incorrect packet share for a resumed segment")
+    path.write_text(sample.replace("ffmpeg.write,1,1", "ffmpeg.write,0,1") + footer)
+    missing = dict(zip(labels, startup_times(path, "hls", True), strict=True))
+    if missing["before own fetch %"] != -1 or missing["after last fetch %"] != -1:
+        raise AssertionError("missing packet locations must not be reported as zero overlap")
     for invalid in (sample, sample + footer * 2, sample + "2,wait.segment\n" + footer):
         path.write_text(invalid)
         try:

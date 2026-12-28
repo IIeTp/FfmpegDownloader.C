@@ -216,6 +216,11 @@ including any initialization), scheduler window wait time, peak pending media
 and mean free slots during window waits. These waits can overlap. A free-slot
 mean of -1 indicates no window waits or a trace without slot counts. Older
 traces also report -1 for peak pending media.
+For input zero, `before own fetch %` reports the share of located packet
+bytes submitted before their own fetch ended. The share submitted after the
+last fetch across all inputs appears under `after last fetch %`. Both values
+are -1 when no packet bytes could be matched to a fetch. A single input can
+carry both video and audio.
 For each reader, it measures the time spent waiting for a segment while blocks
 were allocated to later segments of the same input. It reports the largest such
 allocation and the segment the reader was waiting for. This counts block capacity

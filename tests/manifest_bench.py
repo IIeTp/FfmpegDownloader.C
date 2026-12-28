@@ -186,7 +186,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
                  "peak storage MiB", "block reuses", "written by download %", "video wait ms",
-                 "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms")
+                 "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms",
+                 "before own fetch %", "after last fetch %")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -210,6 +211,8 @@ def startup_times(path, kind, http=False):
     allocations = []
     storage = []
     writes = []
+    packets = []
+    fetch_ends = {}
     connections = []
     video_wait = window_wait = free_slot_time = 0
     peak_pending = -1
@@ -260,6 +263,9 @@ def startup_times(path, kind, http=False):
                 if name == "download.segment":
                     payload += int(event[col.bytes])
                     last = max(last, stamp + int(event[col.wall_ns]))
+                elif name == "ffmpeg.write" and event[col.input] == "1":
+                    if int(event[col.segment]) and int(event[col.status]) >= 0:
+                        packets.append((event[col.segment], stamp, int(event[col.bytes])))
             elif name == "http.perform" and "new_connections" in columns and event[col.new_connections]:
                 connections.append(int(event[col.new_connections]))
                 if event[col.input] == "1" and event[col.segment] == first_media:
@@ -271,6 +277,9 @@ def startup_times(path, kind, http=False):
                 duration = int(event[col.wall_ns])
                 busy += duration
                 requests.extend(((start, 1), (start + duration, -1)))
+                if event[col.input] == "1":
+                    segment = event[col.segment]
+                    fetch_ends[segment] = max(fetch_ends.get(segment, 0), start + duration)
             elif name == "buffer.alloc" and not int(event[col.status]):
                 allocations.append((int(event[col.start_ns]) + int(event[col.wall_ns]), int(event[col.bytes])))
             elif name == "buffer.free":
@@ -299,6 +308,16 @@ def startup_times(path, kind, http=False):
     tail_io = sum(max(0, min(end, times["output.publish"]) - max(start, last)) for start, end, _ in writes)
     if not written:
         raise AssertionError("no staging writes after packet submission")
+    # Mux and transport events are grouped by thread, not by timestamp.
+    last_fetch = max(requests)[0]
+    located = before = after = 0
+    for segment, stamp, size in packets:
+        if segment in fetch_ends:
+            located += size
+            if stamp < fetch_ends[segment]:
+                before += size
+            elif stamp >= last_fetch:
+                after += size
     metrics = ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
                publication_ns / 1e6, (publication_ns - transfer_ns) / 1e6,
                payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
@@ -306,7 +325,8 @@ def startup_times(path, kind, http=False):
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
                reserved / 1048576, reuses, 100 * early / written, video_wait / 1e6, window_wait / 1e6,
-               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io / 1e6)
+               free_slot_time / window_wait if window_wait and peak_pending >= 0 else -1, peak_pending, tail_io / 1e6,
+               100 * before / located if located else -1, 100 * after / located if located else -1)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -520,6 +540,13 @@ def benchmark(args, root, source, kind, base, stock):
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")
+            before = metrics[TRACE_METRICS.index("before own fetch %")]
+            after = metrics[TRACE_METRICS.index("after last fetch %")]
+            if before >= 0:
+                timing = summary.partition("Input 0 packet submissions:")[2].splitlines()
+                if (len(timing) < 2 or f"({before:.2f}%)" not in timing[1].split(",", 1)[0] or
+                        not timing[1].endswith(f"({after:.2f}%)")):
+                    raise AssertionError("packet submission timing differs from profile report")
             if (args.avc or args.hevc) and args.fixtures is None and kind != "hls" and args.seconds >= 2 and args.segment_ms >= 1000:
                 early_audio = args.hls_interleave is None or (args.avc and 0 < args.hls_interleave < 20)
                 if early_audio and "ffmpeg.index_rate" not in summary:
@@ -559,6 +586,8 @@ def benchmark(args, root, source, kind, base, stock):
                     ]:
                         raise AssertionError("first media request did not overlap worker startup")
                 if base:
+                    if args.response in ("whole", "untagged") and before > 0:
+                        raise AssertionError("buffered response submitted packets before its fetch returned")
                     opens, ttfb = check_http_response(rows, kind, args.response)
                     if opens not in (0, 1) or ttfb < 0 or metrics[-3:-1] != (opens, ttfb):
                         raise AssertionError("incorrect first video request timing")
