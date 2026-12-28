@@ -249,6 +249,49 @@ static bool demand_precedes_initialization_and_window(bool subtitles)
     return true;
 }
 
+/* The reader requests the tail to schedule all cues but still consumes
+ * the first segment before the last request can finish. */
+static enum fmd_status fetch_subtitle(void *opaque, const struct fmd_request *request,
+                                       const struct fmd_receiver *receiver, struct fmd_error *error)
+{
+    struct scheduler_fixture *fixture = opaque;
+    struct fmd_session *session = &fixture->session;
+    const struct fmd_input_data *input = session->inputs;
+    fmd_lock(&session->mutex);
+    uint64_t start = fmd_clock_us();
+    while (request->segment_index == 0 ? input->demand != 1 : input->consumed_prefix == 0) {
+        if (fmd_session_cancelled(session) || fmd_clock_us() - start >= 2000000) {
+            fmd_unlock(&session->mutex);
+            return fmd_fail(error, FMD_MEDIA_ERROR, "Subtitle demand or consumption stalled");
+        }
+        fmd_poll_wait(&session->changed, &session->mutex);
+    }
+    fmd_unlock(&session->mutex);
+    return fetch_marker(opaque, request, receiver, error);
+}
+
+static bool notifies_subtitle_reader(void)
+{
+    const struct fmd_segment media[] = {
+        {.request = {.url = "http://fixture/a"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/b"}, .duration_us = 100000}
+    };
+    const struct fmd_input input = {.segments = media, .segment_count = 2, .format = FMD_INPUT_WEBVTT};
+    struct scheduler_fixture fixture = {0};
+    if (!initialize_inputs(&fixture, &input, 1, 1)) {
+        return false;
+    }
+    fixture.transport.fetch = fetch_subtitle;
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK && (!consume_marker(session, 0, 0, 'a') || !consume_marker(session, 0, 1, 'b'))) {
+        fputs("WebVTT tail demand prevented ordered cue delivery\n", stderr);
+        status = FMD_MEDIA_ERROR;
+    }
+    return finish(&fixture, status, &error);
+}
+
 static bool balance_counts_assigned_media(bool overlap)
 {
     const struct fmd_segment first[] = {
@@ -1148,7 +1191,7 @@ int main(void)
 {
     fmd_test_load_ffmpeg();
     bool demand = demand_precedes_initialization_and_window(false);
-    bool subtitle_tail = demand_precedes_initialization_and_window(true);
+    bool subtitle_tail = demand_precedes_initialization_and_window(true) && notifies_subtitle_reader();
     bool balance = balance_counts_assigned_media(false);
     bool overlap = balance_counts_assigned_media(true);
     bool fallback = fallback_counts_completions();

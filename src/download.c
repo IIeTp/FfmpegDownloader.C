@@ -490,7 +490,11 @@ void fmd_download_worker(void *opaque)
                 session->has_mux_media |= has_input_media(state);
                 ++session->completed;
                 session->finished_work[session->finished_count++] = work;
-                fmd_notify_one(&state->payload_ready);
+                /* Other media completions cannot satisfy this reader. Keep
+                 * wakeups for map aliases and WebVTT demand for the tail. */
+                if (!can_stream || state->demand == work.ordinal || state->demand == SIZE_MAX) {
+                    fmd_notify_one(&state->payload_ready);
+                }
                 fmd_signal(&session->changed);
             } else {
                 session->failure = error;
