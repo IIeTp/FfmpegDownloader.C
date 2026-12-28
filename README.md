@@ -38,6 +38,9 @@ counts the client process only. The server shares `--source-MBps` across connect
 default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
 `--request-ms` adds latency per HTTP response, `--connection-ms` adds a delay on the first
 request of each connection and `--manifest-delay-ms` adds playlist latency.
+The curl test client keeps up to 32 idle handles to reuse connections between bursts. The
+application controls connection pooling in its own transport. The plan's parallelism limits
+active segment fetches independently of this cache.
 For FFmpeg comparisons, pass `--reference-runtime` with the reference build's shared library
 directory. A single executable built for both ABIs can be used as both runners. The same
 `ffprobe` checks both outputs. Use the same filesystem and Release builds with tracing disabled

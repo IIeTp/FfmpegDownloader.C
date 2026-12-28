@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { IDLE_HANDLES = 4, MAX_REDIRECTS = 8 };
+/* Keep connections across bursts of completed segments. Only handles
+ * that have actually been used occupy space in the idle pool. */
+enum { IDLE_HANDLES = 32, MAX_REDIRECTS = 8 };
 
 struct curl_adapter {
     _Atomic(CURL *) idle[IDLE_HANDLES];
@@ -209,6 +211,9 @@ static int poll_cancellation(void *context, curl_off_t read_total, curl_off_t re
 static CURL *borrow_handle(struct curl_adapter *adapter)
 {
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
+        if (atomic_load_explicit(&adapter->idle[i], memory_order_relaxed) == NULL) {
+            continue;
+        }
         CURL *easy = atomic_exchange(&adapter->idle[i], NULL);
         if (easy != NULL) {
             return easy;
@@ -222,6 +227,9 @@ static void release_handle(struct curl_adapter *adapter, CURL *easy)
     /* Reset callbacks and options while retaining libcurl's connection cache. */
     curl_easy_reset(easy);
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
+        if (atomic_load_explicit(&adapter->idle[i], memory_order_relaxed) != NULL) {
+            continue;
+        }
         CURL *empty = NULL;
         if (atomic_compare_exchange_strong(&adapter->idle[i], &empty, easy)) {
             return;

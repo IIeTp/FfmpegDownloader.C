@@ -332,6 +332,14 @@ if(BUILD_TESTING)
         add_test(NAME retry-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/retry_smoke.py"
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${profile_test_option})
         set(curl_tests media-smoke hls-smoke mux-smoke retry-smoke)
+        if(FMD_PROFILE AND TARGET manifest-memory)
+            add_test(NAME manifest-http COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --reference "$<TARGET_FILE:ffmpeg-downloader>"
+                --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --workers 20
+                --profile --prefer-avc --seconds 48 --size 160x90 --kinds hls-fmp4
+                --source-MBps 60 --request-ms 10 --connection-ms 10)
+            list(APPEND curl_tests manifest-http)
+        endif()
         if(FMD_MPD_INCLUDE)
             add_test(NAME dash-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dash_smoke.py"
                 --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")

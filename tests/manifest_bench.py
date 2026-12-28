@@ -133,12 +133,13 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB")
 
 
-def startup_times(path, kind):
+def startup_times(path, kind, http=False):
     """Use timestamps inside the runner, excluding post-run trace export."""
     times = {}
     payload = last = busy = 0
     requests = []
     allocations = []
+    connections = []
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
         for event in csv.DictReader(stream):
@@ -153,6 +154,8 @@ def startup_times(path, kind):
                 if name == "download.segment":
                     payload += int(event["bytes"])
                     last = max(last, stamp + int(event["wall_ns"]))
+            elif name == "http.perform" and event.get("new_connections", "") != "":
+                connections.append(int(event["new_connections"]))
             elif name == "transport.fetch" and int(event["segment"]):
                 start = int(event["start_ns"])
                 duration = int(event["wall_ns"])
@@ -176,10 +179,17 @@ def startup_times(path, kind):
     origin = times["download.segment"]
     transfer_ns = last - origin
     publication_ns = times["output.publish"] - origin
-    return ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
-            publication_ns / 1e6, (publication_ns - transfer_ns) / 1e6,
-            payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
-            busy / transfer_ns, peak, high / 1048576)
+    metrics = ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
+               publication_ns / 1e6, (publication_ns - transfer_ns) / 1e6,
+               payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
+               busy / transfer_ns, peak, high / 1048576)
+    if http:
+        metrics += (sum(connections) if connections and min(connections) >= 0 else -1,)
+    return metrics
+
+
+def trace_labels(args):
+    return TRACE_METRICS + (("new connections",) if args.http else ())
 
 
 def video_info(ffprobe, path):
@@ -247,7 +257,7 @@ def benchmark(args, root, source, kind, base, stock):
                 raw = run(runners[i], out, kind, str(args.workers), args.container, *flags, *files, env=env)
                 timing = tuple(map(float, raw.split()))
             if cycle:
-                samples[i].append(startup_times(trace, kind) if args.startup else timing)
+                samples[i].append(startup_times(trace, kind, args.http) if args.startup else timing)
         if not cycle or cycle == args.runs:
             if stock and kind != "hls":
                 for actual, expected in zip(outputs, stock):
@@ -265,7 +275,9 @@ def benchmark(args, root, source, kind, base, stock):
                     raise AssertionError(f"video metadata changed: {previous!r} -> {current!r}")
         if not cycle and args.profile:
             path = root / f"{kind}.csv"
-            metrics = startup_times(path, kind)
+            metrics = startup_times(path, kind, args.http)
+            if args.http and metrics[-1] < 1:
+                raise AssertionError("missing HTTP connection counts")
             if metrics[TRACE_METRICS.index("peak active fetches")] > args.workers:
                 raise AssertionError("segment concurrency exceeded the selected number of workers")
             text = path.read_text()
@@ -275,8 +287,12 @@ def benchmark(args, root, source, kind, base, stock):
             if args.avc and args.fixtures is None and kind != "hls" and args.seconds >= 2:
                 if "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
-            if not base:
-                rows = list(csv.DictReader(text.splitlines()[:-1]))
+            rows = list(csv.DictReader(text.splitlines()[:-1]))
+            if base:
+                calls = sum(e["operation"] == "http.perform" for e in rows)
+                if calls > args.workers and metrics[-1] >= calls:
+                    raise AssertionError("no loopback HTTP connections reused")
+            else:
                 blocks = [int(e["bytes"]) for e in rows if e["operation"] == "buffer.alloc"]
                 payload = sum(int(e["bytes"]) for e in rows if e["operation"] == "download.segment")
                 if not blocks or not payload <= sum(blocks) <= payload + 64 * len(blocks):
@@ -292,7 +308,7 @@ def benchmark(args, root, source, kind, base, stock):
             run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py", broken, expect_success=False)
     if args.startup and args.runs:
         print(f"{kind:9} from first segment request (n={args.runs})")
-        for k, label in enumerate(TRACE_METRICS):
+        for k, label in enumerate(trace_labels(args)):
             before, after = [median(row[k] for row in sample) for sample in samples]
             print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
     elif args.runs:
@@ -361,7 +377,7 @@ def main():
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
                 writer = csv.writer(stream)
-                labels = TRACE_METRICS if args.startup else ("wall ms", "cpu ms")
+                labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
                 writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "connection ms",
                                  "manifest ms", "chunk us", "pair", "build", *labels))
             for kind in args.kinds:
