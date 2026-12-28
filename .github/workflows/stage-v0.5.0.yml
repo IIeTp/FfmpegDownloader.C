@@ -36,14 +36,14 @@ jobs:
             local id="$1" workflow="$2"
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" |
               jq -e --arg sha "$SOURCE" --arg path ".github/workflows/$workflow-ci.yml" '
-                .event == "push" and .head_branch == "codex/release-v0.5.0" and
+                .event == "push" and .head_branch == "main" and
                 .head_sha == $sha and .path == $path and .conclusion == "success"'
             gh run download "$id" --repo "$GITHUB_REPOSITORY" -p 'FfmpegDownloader.C-*' -D "_artifacts/$workflow"
           }
-          get_run 52376954676 windows
-          get_run 52376954628 native
-          get_run 52376954661 android
-          get_run 52376954618 ios
+          get_run 52377862324 windows
+          get_run 52377862309 native
+          get_run 52377862230 android
+          get_run 52377862362 ios
           for platform in win-x64 win-x86 win-arm64; do
             mv "_artifacts/windows/FfmpegDownloader.C-$platform" "_artifacts/ci/$platform"
           done
