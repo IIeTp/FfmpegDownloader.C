@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay, pipeline_activity,
                             QueueStats, read_ahead, ReaderBatches, receive_rates, split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery)
-from manifest_bench import (check_source_activity, http_usage, paired_timing, run_order, sample_labels, SourceActivity,
-                            SOURCE_METRICS, startup_times, video_connections)
+from manifest_bench import (check_source_activity, http_progress, http_usage, paired_timing, run_order, sample_labels,
+                            SourceActivity, SOURCE_METRICS, startup_times, video_connections)
 
 
 def check_pairs():
@@ -53,6 +53,18 @@ def check_usage():
     if row != {"wall ms": 700, "cpu ms": 625, "system ms": 125, "minor faults": 9,
                "voluntary switches": 8, "involuntary switches": 3}:
         raise AssertionError(f"incorrect HTTP process counters: {row}")
+    args.progress = True
+    summary = "events=7 segments=2/2 bytes=42000000\n"
+    values = (700, *http_usage(before, after), *http_progress(summary, 0.7))
+    measured = dict(zip(sample_labels(args), values, strict=True))
+    if measured != {**row, "segment bytes": 42000000, "end-to-end MB/s": 60}:
+        raise AssertionError(f"incorrect HTTP progress metrics: {measured}")
+    for invalid in ("", summary.replace("2/2", "1/2"), summary.replace("events=7", "events=6")):
+        try:
+            http_progress(invalid, 0.7)
+        except AssertionError:
+            continue
+        raise AssertionError("accepted incomplete progress summary")
     args.http = False
     if sample_labels(args) != ("wall ms", "cpu ms"):
         raise AssertionError("memory transport does not collect child usage")

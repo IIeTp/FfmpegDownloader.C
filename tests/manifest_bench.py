@@ -208,6 +208,7 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
 
 TIMING_METRICS = ("wall ms", "cpu ms")
 USAGE_METRICS = ("system ms", "minor faults", "voluntary switches", "involuntary switches")
+PROGRESS_METRICS = ("segment bytes", "end-to-end MB/s")
 
 
 def http_usage(before, after):
@@ -216,6 +217,16 @@ def http_usage(before, after):
     cpu = after.ru_utime - before.ru_utime + system
     return (cpu * 1000, system * 1000, after.ru_minflt - before.ru_minflt,
             after.ru_nvcsw - before.ru_nvcsw, after.ru_nivcsw - before.ru_nivcsw)
+
+
+def http_progress(summary, seconds):
+    match = re.fullmatch(r"events=(\d+) segments=(\d+)/(\d+) bytes=(\d+)", summary.strip())
+    if not match:
+        raise AssertionError(f"missing progress summary: {summary!r}")
+    events, completed, total, size = map(int, match.groups())
+    if not (completed == total > 0 and events >= 2 * total + 3 and size > 0 and seconds > 0):
+        raise AssertionError(f"invalid final progress or elapsed time: {summary!r}, {seconds} s")
+    return size, size / (seconds * 1e6)
 
 
 def http_run(args, runner, base, out, kind, env, mux_option=None, response="range", workers=None, timeout=60):
@@ -236,14 +247,8 @@ def http_run(args, runner, base, out, kind, env, mux_option=None, response="rang
                   env=env, timeout=timeout)
     wall = time.perf_counter() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    if progress:
-        match = re.fullmatch(r"events=(\d+) segments=(\d+)/(\d+) bytes=(\d+)", summary.strip())
-        if not match:
-            raise AssertionError(f"missing progress summary: {summary!r}")
-        events, completed, total, size = map(int, match.groups())
-        if not (completed == total > 0 and events >= 2 * total + 3 and size > 0):
-            raise AssertionError(f"invalid final progress: {summary!r}")
-    return (wall * 1000, *http_usage(before, after))
+    payload = http_progress(summary, wall) if progress else ()
+    return (wall * 1000, *http_usage(before, after), *payload)
 
 
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
@@ -500,6 +505,8 @@ def sample_labels(args):
         labels = TRACE_METRICS + tls + (HTTP_METRICS if args.http else ())
     else:
         labels = TIMING_METRICS + (USAGE_METRICS if args.http else ())
+        if args.http and getattr(args, "progress", False):
+            labels += PROGRESS_METRICS
     return labels + (SOURCE_METRICS if getattr(args, "source_mbps", 0) else ())
 
 
@@ -806,9 +813,9 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             before = metrics[TRACE_METRICS.index("before own fetch %")]
             after = metrics[TRACE_METRICS.index("after last fetch %")]
             if before >= 0:
-                timing = summary.partition("Input 0 packet submissions:")[2].splitlines()
-                if (len(timing) < 2 or f"({before:.2f}%)" not in timing[1].split(",", 1)[0] or
-                        not timing[1].endswith(f"({after:.2f}%)")):
+                submission = summary.partition("Input 0 packet submissions:")[2].splitlines()
+                if (len(submission) < 2 or f"({before:.2f}%)" not in submission[1].split(",", 1)[0] or
+                        not submission[1].endswith(f"({after:.2f}%)")):
                     raise AssertionError("packet submission timing differs from profile report")
             if ((args.avc or args.codec) and args.fixtures is None and kind != "hls"
                     and args.seconds >= 2 and args.segment_ms >= 1000):
@@ -820,6 +827,10 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                 if args.hls_interleave == 0 and "ffmpeg.index_rate" in summary:
                     raise AssertionError("grouped video followed by AAC should use regular probing")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
+            if base and args.progress:
+                size = sum(int(row["bytes"]) for row in rows if row["operation"] == "download.segment")
+                if size != timing[-2]:
+                    raise AssertionError("progress payload differs from downloaded segment sizes")
             if activity and args.fixtures is None:
                 # The generated origin returns each resource once, without retries.
                 check_source_activity(rows, origin, args.source_chunk_kib, args.source_mbps)

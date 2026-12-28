@@ -61,6 +61,11 @@ The HTTP mode uses a loopback server and includes CLI startup and runtime loadin
 counts the client process only. Without `--startup`, HTTP runs also report system CPU
 time, minor page faults and voluntary and involuntary context switches for the client.
 System CPU time is included in total CPU time. These counters require no tracing build.
+With `--progress`, the same HTTP and HTTPS timings include `segment bytes`
+from the final progress event and `end-to-end MB/s`. This divides the segment
+payload, including initialization, by the full CLI wall time in decimal MB/s.
+Manifest requests and file publication take time but add no segment bytes.
+Use `--startup` for separate transfer and publication rates from the trace.
 Use `--https` for the same loopback benchmark with TLS. This needs the `openssl`
 executable and curl test clients with `FMD_TEST_HTTPS_CA_FILE` support. Before warm-up,
 the benchmark creates a temporary certificate for 127.0.0.1. Only the child clients
