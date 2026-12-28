@@ -67,7 +67,7 @@ def make_sources(ffmpeg, folder):
         ffmpeg, "-v", "error", "-nostdin",
         "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000", "-t", "0.48",
         "-c:a", "aac", "-frag_duration", "160000",
-        "-movflags", "+empty_moov+default_base_moof", audio,
+        "-movflags", "+empty_moov+default_base_moof+global_sidx", audio,
     )
     reference = folder / "reference.mkv"
     run(
@@ -84,6 +84,7 @@ def make_routes(video, audio):
         raise AssertionError("Unexpected video fragments in generated fixture")
 
     audio_boundaries = [start for kind, start, _ in boxes(audio) if kind == b"moof"]
+    (_, audio_index, audio_end), = [box for box in boxes(audio) if box[0] == b"sidx"]
     audio_boundaries.append(len(audio))
     audio_rows = "".join(
         f'<SegmentURL mediaRange="{start}-{end - 1}"/>'
@@ -117,6 +118,12 @@ def make_routes(video, audio):
           </Representation>
         </AdaptationSet>
         <AdaptationSet mimeType="audio/mp4">
+          <Representation id="audio-index" bandwidth="64000">
+            <BaseURL>index-a.m4a</BaseURL>
+            <SegmentBase indexRange="{audio_index}-{audio_end - 1}">
+              <Initialization range="0-{audio_index - 1}"/>
+            </SegmentBase>
+          </Representation>
           <Representation id="ranged" bandwidth="64000">
             <BaseURL>a.m4a</BaseURL>
             <SegmentList>
@@ -156,6 +163,7 @@ def make_routes(video, audio):
         "/asset/content/v/templated-init.mp4": video[:index_start],
         "/asset/content/v/indexed.mp4": video,
         "/asset/content/a.m4a": audio,
+        "/asset/content/index-a.m4a": audio,
         "/asset/content/b.m4a": audio,
         "/asset/content/one.vtt": b"WEBVTT\n\n00:00:00.050 --> 00:00:00.350\nFirst caption\n",
         "/asset/content/two.vtt": b"WEBVTT\n\n00:00:00.080 --> 00:00:00.380\nSecond caption\n",
@@ -183,6 +191,12 @@ def check_dash(options, folder):
     video, audio, reference = make_sources(options.ffmpeg, folder)
     routes = make_routes(video, audio)
     ranged_paths = {"/asset/content/v/indexed.mp4", "/asset/content/a.m4a", "/asset/content/b.m4a"}
+    ranged_paths.add("/asset/content/index-a.m4a")
+    index_gate = None
+    index_requests = []
+    corrupt_index = None
+    release_index = threading.Event()
+    peer_timed_out = threading.Event()
     requested_media = []
     video_ranges = []
     routes["/asset/probe.mpd"] = routes["/asset/static.mpd"].replace(
@@ -228,6 +242,18 @@ def check_dash(options, folder):
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
                 body = body[first:last + 1]
+                if body[4:8] == b"sidx":
+                    index_requests.append(self.path)
+                    stall = corrupt_index == "/asset/content/v/indexed.mp4" and self.path.endswith("index-a.m4a")
+                    if index_gate is not None:
+                        index_gate.wait(timeout=5)
+                    if stall:
+                        # The caller must stop and join this worker when the video index fails.
+                        if not release_index.wait(8):
+                            peer_timed_out.set()
+                        return
+                    if corrupt_index == self.path:
+                        body = bytes(len(body))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -248,6 +274,25 @@ def check_dash(options, folder):
                     "--video-id", video_id, "--audio-id", "ranged", env=env,
                 )
                 compare_remux(options.ffprobe, output, reference)
+            pair = ("--dash", f"{base_url}/static.mpd", "--video-id", "indexed", "--audio-id", "audio-index")
+            indexes = ["/asset/content/v/indexed.mp4", "/asset/content/index-a.m4a"]
+            for workers in (1, 20):
+                index_requests.clear()
+                index_gate = threading.Barrier(2) if workers > 1 else None
+                output = folder / f"indexed-{workers}.mkv"
+                run(options.cli, output, *pair, "--parallel", str(workers), env=env)
+                if sorted(index_requests) != sorted(indexes) or (workers == 1 and index_requests != indexes):
+                    raise AssertionError(f"Unexpected DASH index requests: {index_requests}")
+                compare_remux(options.ffprobe, output, reference)
+            for corrupt_index in indexes:
+                output = folder / "invalid-index.mkv"
+                try:
+                    expect_status(7, options.cli, output, *pair, "--parallel", "20", env=env)
+                finally:
+                    release_index.set()
+                if output.exists() or peer_timed_out.is_set():
+                    raise AssertionError("Invalid DASH index published a file or failed to stop a stalled peer")
+            index_gate = corrupt_index = None
             if not video_ranges or any(header != "bytes=0-" for header in video_ranges):
                 raise AssertionError(f"Expected whole-resource MP4 probes: {video_ranges}")
             video_ranges.clear()

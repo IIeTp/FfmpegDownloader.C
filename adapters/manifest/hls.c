@@ -831,87 +831,16 @@ struct hls_playlist {
 };
 
 struct playlist_fetch {
-    const struct fmd_manifest_options *options;
     const char *url;
     char *text, *base;
-    struct fmd_error error;
-    enum fmd_status status;
-    fmd_mutex mutex;
-    fmd_condition changed;
-    fmd_thread thread;
-    struct fmd_thread_call call;
-    atomic_bool stop;
-    bool done;
 };
 
-// Match fmd_cancel_fn.
-// cppcheck-suppress constParameterCallback
-static bool fetch_stopped(void *opaque)
-{
-    const struct playlist_fetch *fetch = opaque;
-    return atomic_load_explicit(&fetch->stop, memory_order_relaxed);
-}
-
-static void fetch_audio(void *opaque)
+static enum fmd_status fetch_audio(void *opaque, const struct fmd_manifest_options *options,
+                                   struct fmd_error *error)
 {
     FMD_SCOPE("manifest.audio");
     struct playlist_fetch *fetch = opaque;
-    struct fmd_manifest_options options = *fetch->options;
-    options.is_cancelled = fetch_stopped;
-    options.cancel_context = fetch;
-    fetch->status = fetch_playlist(&options, fetch->url, &fetch->text, &fetch->base, &fetch->error);
-    fmd_lock(&fetch->mutex);
-    fetch->done = true;
-    fmd_notify_one(&fetch->changed);
-    fmd_unlock(&fetch->mutex);
-}
-
-/* Only the caller invokes application cancellation and mutates the plan.
- * Limit prefetch to one sibling at the root, even for nested masters. */
-static bool start_audio(struct playlist_fetch *fetch)
-{
-    if (!fmd_sync_init(&fetch->mutex, &fetch->changed)) {
-        return false;
-    }
-    atomic_init(&fetch->stop, false);
-    fetch->call = (struct fmd_thread_call){fetch_audio, fetch};
-    if (!fmd_thread_start(&fetch->thread, &fetch->call)) {
-        fmd_sync_destroy(&fetch->mutex, &fetch->changed);
-        return false;
-    }
-    return true;
-}
-
-static enum fmd_status finish_audio(struct playlist_fetch *fetch, enum fmd_status primary,
-                                    struct fmd_error *error)
-{
-    const struct fmd_manifest_options *options = fetch->options;
-    while (primary == FMD_OK && options->is_cancelled != NULL) {
-        fmd_lock(&fetch->mutex);
-        if (!fetch->done) {
-            FMD_MEASURE("wait.playlist", fmd_poll_wait(&fetch->changed, &fetch->mutex));
-        }
-        bool done = fetch->done;
-        fmd_unlock(&fetch->mutex);
-        if (done) {
-            break;
-        }
-        if (options->is_cancelled(options->cancel_context)) {
-            primary = fmd_fail(error, FMD_CANCELLED, "Cancelled");
-        }
-    }
-    if (primary != FMD_OK) {
-        atomic_store_explicit(&fetch->stop, true, memory_order_relaxed);
-    }
-    fmd_thread_join(fetch->thread);
-    fmd_sync_destroy(&fetch->mutex, &fetch->changed);
-    if (primary != FMD_OK) {
-        return primary;
-    }
-    if (fetch->status != FMD_OK && error != NULL) {
-        *error = fetch->error;
-    }
-    return fetch->status;
+    return fetch_playlist(options, fetch->url, &fetch->text, &fetch->base, error);
 }
 
 static bool has_ancestor(const struct hls_playlist *playlist, const char *url);
@@ -977,7 +906,8 @@ static enum fmd_status build_master(struct fmd_manifest *manifest, const struct 
         }
     }
     if (subtitle_group.data != NULL) { primary.subtitle_count = 0; }
-    struct playlist_fetch fetch = {.options = playlist->options};
+    struct playlist_fetch fetch = {0};
+    struct fmd_manifest_job job = {.options = playlist->options, .run = fetch_audio, .context = &fetch};
     size_t prefetched = SIZE_MAX;
     if (status == FMD_OK && (primary.video || primary.audio_count != 0 || primary.subtitle_count != 0)) {
         if (playlist->depth == 0 && audio_urls != NULL && playlist->options->parallelism != 1 &&
@@ -985,7 +915,7 @@ static enum fmd_status build_master(struct fmd_manifest *manifest, const struct 
             for (size_t i = 0; i < selection.audio_count; ++i) {
                 if (audio_urls[i] != NULL) {
                     fetch.url = audio_urls[i];
-                    if (!has_ancestor(playlist, fetch.url) && start_audio(&fetch)) {
+                    if (!has_ancestor(playlist, fetch.url) && fmd_start_manifest_job(&job)) {
                         prefetched = i;
                     }
                     break;
@@ -994,7 +924,7 @@ static enum fmd_status build_master(struct fmd_manifest *manifest, const struct 
         }
         status = build_playlist(manifest, playlist->options, playlist, variant_url, primary, NULL, error);
         if (prefetched != SIZE_MAX) {
-            status = finish_audio(&fetch, status, error);
+            status = fmd_finish_manifest_job(&job, status, error);
         }
     }
     for (size_t i = 0; audio_urls != NULL && status == FMD_OK && i < selection.audio_count; ++i) {

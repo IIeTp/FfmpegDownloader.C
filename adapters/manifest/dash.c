@@ -433,13 +433,28 @@ static enum fmd_status append_track(struct fmd_manifest *manifest, const mpd_das
     return status;
 }
 
-static enum fmd_status plan_track(struct fmd_manifest *manifest, const mpd_dash_snapshot *snapshot,
-                                  const mpd_dash_plan_options *plan_options, int32_t ordinal,
+struct dash_audio {
+    struct fmd_manifest manifest;
+    struct fmd_manifest_job job;
+    bool started;
+};
+
+struct dash_selection_context {
+    struct fmd_manifest *manifest;
+    const mpd_dash_snapshot *snapshot;
+    const mpd_dash_plan_options *plan;
+    const struct fmd_manifest_options *options;
+    size_t periods;
+    struct dash_audio *audio;
+};
+
+static enum fmd_status plan_track(const struct dash_selection_context *context, int32_t ordinal,
                                   enum fmd_media_type type, enum fmd_input_format format,
                                   size_t *input, size_t sequence, int64_t period_start,
-                                  const struct fmd_manifest_options *options,
                                   struct fmd_error *error)
 {
+    const mpd_dash_snapshot *snapshot = context->snapshot;
+    const mpd_dash_plan_options *plan_options = context->plan;
     uint8_t *scratch = malloc(url_scratch_bytes);
     if (scratch == NULL) {
         return fmd_fail(error, FMD_OUT_OF_MEMORY, "Could not allocate DASH URL scratch");
@@ -474,11 +489,16 @@ static enum fmd_status plan_track(struct fmd_manifest *manifest, const mpd_dash_
                     if (track.initialization.length == 0 || (track.index.flags & MPD_DASH_LOCATION_RANGE) == 0) {
                         track.kind = MPD_DASH_ADDRESS_SINGLE;
                     } else {
-                        status = complete_sidx(&track, &work, plan_options, options, error);
+                        if (type == FMD_VIDEO && context->audio != NULL) {
+                            context->audio->started = fmd_start_manifest_job(&context->audio->job);
+                        }
+                        FMD_SCOPE("manifest.sidx");
+                        status = complete_sidx(&track, &work, plan_options, context->options, error);
+                        FMD_VALUES(0, status);
                     }
                 }
                 if (status == FMD_OK) {
-                    status = append_track(manifest, &track, &work, type, format, input, sequence,
+                    status = append_track(context->manifest, &track, &work, type, format, input, sequence,
                                           period_start, error);
                 }
             } else if (result == MPD_DASH_UNSUPPORTED_DECLARATION) {
@@ -503,14 +523,6 @@ static enum fmd_status plan_track(struct fmd_manifest *manifest, const mpd_dash_
     free(scratch);
     return status;
 }
-
-struct dash_selection_context {
-    struct fmd_manifest *manifest;
-    const mpd_dash_snapshot *snapshot;
-    const mpd_dash_plan_options *plan;
-    const struct fmd_manifest_options *options;
-    size_t periods;
-};
 
 static enum fmd_status add_selection(const struct dash_selection_context *context,
                                      enum fmd_media_type type, const char *id,
@@ -541,8 +553,7 @@ static enum fmd_status add_selection(const struct dash_selection_context *contex
             mpd_dash_read_period_start_utf8(&snapshot->document, snapshot->tokens, snapshot->names, period, &start) != 1) {
             return fmd_fail(error, FMD_UNSUPPORTED, "DASH Periods require known start times");
         }
-        status = plan_track(context->manifest, snapshot, context->plan, selected, type, format, &input,
-                            sequence++, start, context->options, error);
+        status = plan_track(context, selected, type, format, &input, sequence++, start, error);
         if (status != FMD_OK) { return status; }
     }
     return FMD_OK;
@@ -565,6 +576,46 @@ static enum fmd_status add_explicit_selections(const struct dash_selection_conte
         if (status != FMD_OK) { return status; }
     }
     return FMD_OK;
+}
+
+static enum fmd_status add_audio(const struct dash_selection_context *context, struct fmd_error *error)
+{
+    const struct fmd_manifest_options *options = context->options;
+    return options->dash_audio_count == 0 ?
+        add_selection(context, FMD_AUDIO, options->dash_audio_id,
+                      options->select_audio || options->dash_audio_id != NULL, error) :
+        add_explicit_selections(context, FMD_AUDIO, options->dash_audio_ids, options->dash_audio_count, error);
+}
+
+// Match fmd_manifest_job.run, which also handles mutable playlist fetches.
+// cppcheck-suppress constParameterCallback
+static enum fmd_status plan_audio(void *opaque, const struct fmd_manifest_options *options, struct fmd_error *error)
+{
+    FMD_SCOPE("manifest.dash_audio");
+    struct dash_selection_context context = *(const struct dash_selection_context *)opaque;
+    context.options = options;
+    return add_audio(&context, error);
+}
+
+/* Only one audio representation can be in flight here. Transfer its
+ * segments after the video so completion order never affects track indices. */
+static enum fmd_status finish_audio(struct fmd_manifest *manifest, struct dash_audio *audio,
+                                    enum fmd_status primary, struct fmd_error *error)
+{
+    enum fmd_status status = fmd_finish_manifest_job(&audio->job, primary, error);
+    if (status == FMD_OK && audio->manifest.input_count != 0) {
+        struct fmd_input *source = audio->manifest.inputs;
+        size_t index;
+        status = fmd_manifest_add_input(manifest, (struct fmd_segment *)source->segments,
+                                        source->segment_count, source->format, &index, error);
+        if (status == FMD_OK) {
+            manifest->inputs[index] = *source;
+            audio->manifest.input_count = 0;
+            status = fmd_manifest_add_track(manifest, index, FMD_AUDIO, error);
+        }
+    }
+    fmd_manifest_free(&audio->manifest);
+    return status;
 }
 
 enum fmd_status fmd_dash_build(struct fmd_manifest *manifest, const char *url,
@@ -597,18 +648,24 @@ enum fmd_status fmd_dash_build(struct fmd_manifest *manifest, const char *url,
         .max_references = max_segments,
         .max_declarations = max_segments
     };
-    const struct dash_selection_context context = {
+    struct dash_selection_context context = {
         .manifest = manifest, .snapshot = &snapshot, .plan = &plan_options, .options = options, .periods = periods
     };
+    struct dash_selection_context sibling = context;
+    struct dash_audio audio = {.job = {.run = plan_audio, .context = &sibling, .options = options}};
+    if (periods == 1 && !options->select_video && !options->select_audio &&
+        options->dash_audio_count <= 1 && options->parallelism != 1 && options->runtime_settings == NULL) {
+        sibling.manifest = &audio.manifest;
+        context.audio = &audio;
+    }
     if (status == FMD_OK && (options->select_video || !options->select_audio)) {
         status = add_selection(&context, FMD_VIDEO, options->dash_video_id,
                                options->select_video || options->dash_video_id != NULL, error);
     }
-    if (status == FMD_OK && (options->select_audio || !options->select_video)) {
-        status = options->dash_audio_count == 0 ?
-            add_selection(&context, FMD_AUDIO, options->dash_audio_id,
-                          options->select_audio || options->dash_audio_id != NULL, error) :
-            add_explicit_selections(&context, FMD_AUDIO, options->dash_audio_ids, options->dash_audio_count, error);
+    if (audio.started) {
+        status = finish_audio(manifest, &audio, status, error);
+    } else if (status == FMD_OK && (options->select_audio || !options->select_video)) {
+        status = add_audio(&context, error);
     }
     if (status == FMD_OK && options->dash_subtitle_count != 0) {
         status = add_explicit_selections(&context, FMD_SUBTITLE, options->dash_subtitle_ids,

@@ -131,7 +131,8 @@ def http_run(args, runner, base, out, kind, env):
 
 
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
-                 "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB")
+                 "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
+                 "planning ms", "manifest to packet ms", "manifest to publish ms")
 
 
 def startup_times(path, kind, http=False):
@@ -149,6 +150,9 @@ def startup_times(path, kind, http=False):
             name = event["operation"]
             if name == "io.copy" and (event["input"] != "1" or event["segment"] != first_media):
                 continue
+            if name in ("manifest.dash", "manifest.hls"):
+                times["manifest"] = int(event["start_ns"])
+                times["planning"] = int(event["wall_ns"])
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
                 stamp = int(event["start_ns"])
                 times[name] = min(stamp, times.get(name, stamp))
@@ -183,7 +187,9 @@ def startup_times(path, kind, http=False):
     metrics = ((times["io.copy"] - origin) / 1e6, (times["ffmpeg.write"] - origin) / 1e6,
                publication_ns / 1e6, (publication_ns - transfer_ns) / 1e6,
                payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
-               busy / transfer_ns, peak, high / 1048576)
+               busy / transfer_ns, peak, high / 1048576, times["planning"] / 1e6,
+               (times["ffmpeg.write"] - times["manifest"]) / 1e6,
+               (times["output.publish"] - times["manifest"]) / 1e6)
     if http:
         metrics += (sum(connections) if connections and min(connections) >= 0 else -1,)
     return metrics
@@ -419,7 +425,7 @@ def main():
                 writer = csv.writer(stream)
                 labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
                 writer.writerow(("kind", "container", "workers", "source MB/s", "request ms", "connection ms",
-                                 "manifest ms", "chunk us", "pair", "build", *labels))
+                                 "manifest delay ms", "chunk us", "pair", "build", *labels))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base, stock)
                 if stream:
