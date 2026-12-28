@@ -253,6 +253,17 @@ def trace_labels(args):
     return TRACE_METRICS + (("new connections",) if args.http else ())
 
 
+def run_order(pair):
+    return (1, 0) if pair % 2 else (0, 1)
+
+
+def paired_timing(samples, index):
+    """Return median change, median absolute deviation and count of shorter runs."""
+    changes = [after[index] - before[index] for before, after in zip(*samples, strict=True)]
+    change = median(changes)
+    return change, median(abs(value - change) for value in changes), sum(value < 0 for value in changes)
+
+
 def video_info(ffprobe, path):
     return run(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,extradata_hash,has_b_frames",
@@ -356,7 +367,7 @@ def benchmark(args, root, source, kind, base, stock):
     runners = [args.reference or args.cli, args.cli]
     samples = [[], []]
     for cycle in range(args.runs + 1):
-        for i in ((0, 1) if cycle % 2 == 0 else (1, 0)):
+        for i in run_order(cycle):
             out = outputs[i]
             out.unlink(missing_ok=True)
             flags = [] if args.reference or i == 1 else ["--full"]
@@ -461,6 +472,12 @@ def benchmark(args, root, source, kind, base, stock):
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
+    if args.runs > 1:
+        labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
+        timings = ("manifest to packet ms", "first media write ms", "manifest to publish ms") if args.startup else labels
+        for label in timings:
+            change, deviation, shorter = paired_timing(samples, labels.index(label))
+            print(f"  Paired {label:22} {change:+9.3f}  MAD {deviation:8.3f}  shorter in {shorter}/{args.runs}")
     if args.runs and (args.candidate_mux_option or args.reference_mux_option):
         previous_size, current_size = [median(row[-1] for row in sample) for sample in samples]
         print(f"  Output bytes {previous_size:.0f} -> {current_size:.0f} ({current_size - previous_size:+.0f})")
@@ -560,17 +577,18 @@ def main():
                 labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
                 writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps", "hls interleave",
                                  "source MB/s", "request ms", "connection ms",
-                                 "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "response", "mux option",
+                                 "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
                                  *labels, "output bytes"))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base, stock)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
-                        for label, metrics in zip(("reference", "candidate"), values):
+                        for index, (label, metrics) in enumerate(zip(("reference", "candidate"), values)):
                             writer.writerow((kind, args.container, args.workers,
                                              None if args.fixtures else args.segment_ms, args.stereo_kbps, args.hls_interleave,
                                              *network, args.source_chunk_kib, args.delay_us,
-                                             pair, label, args.response if label == "candidate" else args.reference_response,
+                                             pair, label, run_order(pair).index(index) + 1,
+                                             args.response if label == "candidate" else args.reference_response,
                                              args.candidate_mux_option if label == "candidate" else args.reference_mux_option,
                                              *metrics))
 

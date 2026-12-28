@@ -11,6 +11,20 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import events, manifest_activity, pipeline_activity
+from manifest_bench import paired_timing, run_order
+
+
+def check_pairs():
+    if [run_order(i) for i in range(3)] != [(0, 1), (1, 0), (0, 1)]:
+        raise AssertionError("incorrect warm-up or pair order")
+    # Independent medians rise from 100 to 101, even though two of the
+    # three runs get faster. The median paired change is -1.
+    before = [(10, 100), (20, 200), (30, 50)]
+    after = [(10, 99), (20, 150), (30, 101)]
+    if paired_timing([before, after], 1) != (-1, 49, 2):
+        raise AssertionError("incorrect paired timing or median absolute deviation")
+    if paired_timing([before, after], 0) != (0, 0, 0):
+        raise AssertionError("ties counted as wins")
 
 
 def check_manifest():
@@ -90,6 +104,7 @@ def check_export(trace):
 
 
 def main():
+    check_pairs()
     check_manifest()
     check_concurrency()
     with tempfile.TemporaryDirectory() as folder:

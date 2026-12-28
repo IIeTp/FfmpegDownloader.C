@@ -35,6 +35,10 @@ python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference
 
 Set `FMD_TEST_FFMPEG_DIR` to the runtime library directory. The script alternates build order
 and compares packet hashes, PTS, DTS and durations after warm-up and at the end.
+For two or more pairs it also reports the median of candidate minus reference times,
+the median absolute deviation (MAD) of those differences, and the number of pairs where
+the candidate took less time. Negative differences mean shorter times. The CSV `order`
+column gives each build's position within its pair, starting at one.
 Without a reference it compares whole responses to validated ranges. Timings include output I/O.
 The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
 counts the client process only. The server shares `--source-MBps` across connections (decimal MB/s,
