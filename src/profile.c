@@ -46,7 +46,7 @@ static atomic_bool incomplete;
 static thread_local struct page *page;
 static thread_local struct fmd_event *current;
 static const char *path;
-static size_t limit;
+static size_t page_limit;
 static uint64_t origin;
 static bool cpu, packets;
 
@@ -98,7 +98,7 @@ static void export_usage(FILE *file)
             b->ru_minflt - a->ru_minflt, b->ru_majflt - a->ru_majflt,
             b->ru_nvcsw - a->ru_nvcsw, b->ru_nivcsw - a->ru_nivcsw,
             b->ru_inblock - a->ru_inblock, b->ru_oublock - a->ru_oublock,
-            before.peak, after.peak, atomic_load(&reserved) * sizeof(struct page), limit * sizeof(struct page));
+            before.peak, after.peak, atomic_load(&reserved) * sizeof(struct page), page_limit * sizeof(struct page));
 }
 
 static uint64_t now(clockid_t id)
@@ -193,7 +193,7 @@ void fmd_profile_start(void)
         fputs("FMD_PROFILE: invalid limit or setup failure\n", stderr);
         return;
     }
-    limit = mib * 1048576 / sizeof(struct page);
+    page_limit = mib * 1048576 / sizeof(struct page);
     cpu = enabled("FMD_PROFILE_CPU");
     packets = enabled("FMD_PROFILE_PACKETS");
     path = output;
@@ -205,7 +205,7 @@ static struct page *new_page(void)
 {
     if (atomic_load(&incomplete))
         return NULL;
-    struct page *p = atomic_fetch_add(&reserved, 1) < limit ? calloc(1, sizeof(*p)) : NULL;
+    struct page *p = atomic_fetch_add(&reserved, 1) < page_limit ? calloc(1, sizeof(*p)) : NULL;
     if (p == NULL) {
         atomic_fetch_sub(&reserved, 1);
         atomic_store(&incomplete, true);
