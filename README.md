@@ -214,6 +214,13 @@ that input and the number of distinct segments they touch. Copies already
 in progress and bytes already inside FFmpeg are excluded. The profile report
 shows each input separately with `--by-concurrency`.
 
+In the same report, the breakdown after the last download shows how long
+each input spent in `av_read_frame`, including time copying input bytes and
+waiting for segments. Packet submission time includes output callbacks
+triggered by the muxer during those calls. Trailer writes are counted
+separately. Reads on different threads can overlap each other and the muxer,
+so adding the rows can exceed the elapsed time until publication.
+
 `staging write calls`, `mean write KiB` and `staging write ms` cover nonempty
 output callbacks on the mux thread from the first packet submission onward.
 They include trailer writes and header rewrites, and exclude the initial header.

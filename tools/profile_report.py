@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -335,6 +336,37 @@ def tail_reads(copies, last_download):
     if not total:
         return -1, -1, -1
     return pending, 100 * pending / total, len(segments)
+
+
+class PacketTail:
+    """Keep compact intervals until all download threads have reported their end times."""
+    def __init__(self):
+        self.reads = defaultdict(lambda: defaultdict(lambda: array("Q")))
+        self.writes = defaultdict(lambda: array("Q"))
+
+    def observe(self, name, operation, index, start, end):
+        if operation == "ffmpeg.read" and index >= 0 and name in ("ffmpeg.read", "io.copy", "wait.segment"):
+            spans = self.reads[index][name]
+        elif operation == "ffmpeg.write" and name in ("ffmpeg.write", "io.write"):
+            # Interleaving can flush packets from a different input.
+            spans = self.writes[name]
+        else:
+            return
+        spans.append(start)
+        spans.append(end)
+
+    def describe(self, start, end):
+        def elapsed(group, key):
+            stamps = iter(group.get(key, ()))
+            return sum(max(0, min(b, end) - max(a, start)) for a, b in zip(stamps, stamps)) / 1e6
+
+        if self.writes:
+            print(f"  Packet submissions: {elapsed(self.writes, 'ffmpeg.write'):.3f} ms, "
+                  f"including {elapsed(self.writes, 'io.write'):.3f} ms in output callbacks")
+        for index, spans in sorted(self.reads.items()):
+            print(f"  Input {index} packet reads: {elapsed(spans, 'ffmpeg.read'):.3f} ms, "
+                  f"including {elapsed(spans, 'io.copy'):.3f} ms copying and "
+                  f"{elapsed(spans, 'wait.segment'):.3f} ms waiting for segments")
 
 
 def tail_activity(start, end, intervals):
@@ -700,6 +732,7 @@ def report(args, trace):
     setup_time = Counter()
     input_reads = defaultdict(Counter)
     copies = defaultdict(list)
+    packet_tail = PacketTail() if args.by_concurrency else None
     input_waits = defaultdict(Counter)
     destinations = defaultdict(Counter)
     http = defaultdict(list)
@@ -727,6 +760,8 @@ def report(args, trace):
         name, role = e["operation"], e["role"]
         owner = e["input"] - 1, e["segment"] - 1
         start, end = e["start_ns"], e["end"]
+        if packet_tail is not None:
+            packet_tail.observe(name, e["ffmpeg"], owner[0], start, end)
         if not e["parent"]:
             roots[role] += e["cpu_ns"]
             if e.get("trace_bytes"):
@@ -935,6 +970,8 @@ def report(args, trace):
             tail = moments["output.publish"] - moments["last download"]
             print(f"After last download to publication start: {tail / 1e6:.3f} ms")
             tail_activity(moments["last download"], moments["output.publish"], intervals)
+            if packet_tail is not None:
+                packet_tail.describe(moments["last download"], moments["output.publish"])
     if responses:
         print("Segment HTTP responses:", ", ".join(f"{key} x {n}" for key, n in sorted(responses.items())))
     if failures or retry_waits or resumed:

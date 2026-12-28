@@ -13,7 +13,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay, pipeline_activity,
-                            QueueStats, read_ahead, ReaderBatches, receive_rates, split_waits, StagingWrites,
+                            PacketTail, QueueStats, read_ahead, ReaderBatches, receive_rates, split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery)
 from manifest_bench import (check_source_activity, http_progress, http_usage, paired_timing, run_order, sample_labels,
                             SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
@@ -306,6 +306,32 @@ def check_tail():
                    "download shutdown 1.000 ms", "close 2.000 ms"):
         if metric not in out.getvalue():
             raise AssertionError(out.getvalue())
+
+
+def check_packet_tail():
+    stats = PacketTail()
+    ms = 1000000
+    # Mux and reader threads export independently. A read and a write
+    # straddle the last download. Probing and the trailer have their own I/O.
+    for operation, parent, index, start, end in (
+            ("ffmpeg.write", "ffmpeg.write", 1, 8, 15),
+            ("io.write", "ffmpeg.write", -1, 9, 12),
+            ("io.write", "ffmpeg.trailer", -1, 16, 18),
+            ("ffmpeg.read", "ffmpeg.read", 1, 7, 14),
+            ("wait.segment", "ffmpeg.read", 1, 8, 11),
+            ("io.copy", "ffmpeg.read", 1, 11, 12),
+            ("io.copy", "ffmpeg.probe", 0, 10, 12),
+            ("ffmpeg.read", "ffmpeg.read", 0, 13, 30),
+            ("io.copy", "ffmpeg.read", 0, 15, 17)):
+        stats.observe(operation, parent, index, start * ms, end * ms)
+    output = StringIO()
+    with redirect_stdout(output):
+        stats.describe(10 * ms, 16 * ms)
+    for line in ("Packet submissions: 5.000 ms, including 2.000 ms in output callbacks",
+                 "Input 0 packet reads: 3.000 ms, including 1.000 ms copying and 0.000 ms waiting",
+                 "Input 1 packet reads: 4.000 ms, including 1.000 ms copying and 1.000 ms waiting"):
+        if line not in output.getvalue():
+            raise AssertionError(output.getvalue())
 
 
 def check_packet_delay():
@@ -756,6 +782,7 @@ def main():
     check_usage()
     check_reservations()
     check_tail()
+    check_packet_tail()
     check_packet_delay()
     check_queue()
     check_waits()
