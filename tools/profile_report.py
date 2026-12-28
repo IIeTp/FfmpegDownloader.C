@@ -17,17 +17,20 @@ def events(path):
     last = defaultdict(int)
     finish = defaultdict(int)
     with path.open(newline="") as stream:
-        reader = csv.DictReader(stream)
+        reader = csv.reader(stream)
+        fields = next(reader, [])
+        if "thread" not in fields or len(set(fields)) != len(fields):
+            raise ValueError("invalid trace header")
         for row in reader:
-            if row["thread"] == "# complete":
+            if row == ["# complete"]:
                 if next(reader, None) is not None or not last:
                     raise ValueError("unexpected footer")
                 return
-            if row["thread"].startswith("#"):
+            if len(row) == 1 and row[0].startswith("#"):
                 break
-            if None in row or None in row.values():
+            if len(row) != len(fields):
                 raise ValueError(f"invalid row {reader.line_num}")
-            e = {k: v if k in ("operation", "function") or not v else int(v) for k, v in row.items()}
+            e = {k: v if not v or k in ("operation", "function") else int(v) for k, v in zip(fields, row)}
             tid = e["thread"]
             stack = stacks[tid]
             start = e["start_ns"]
@@ -321,8 +324,9 @@ def report(args, trace):
         if trace:
             trace.write(separator)
             separator = ",\n"
-            json.dump(dict(ph="X", pid=1, tid=e["thread"], ts=start / 1000, dur=e["wall_ns"] / 1000,
-                           name=name, cat=role, args={k: v for k, v in e.items() if v != ""}), trace)
+            event = dict(ph="X", pid=1, tid=e["thread"], ts=start / 1000, dur=e["wall_ns"] / 1000,
+                         name=name, cat=role, args={k: v for k, v in e.items() if v != ""})
+            trace.write(json.dumps(event))
     if trace:
         trace.write("]\n")
     for e in sorted(selected, key=lambda event: event["start_ns"]):
