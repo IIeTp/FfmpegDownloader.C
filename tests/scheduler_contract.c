@@ -831,17 +831,19 @@ static bool prices_pending_video(void)
     input->segments[2].body_length = 4000;
     input->segments[3].body_length = 12000;
     input->segments[4].body_length = 4000;
-    /* The final request has not published a length yet. */
-    fmd_segment_consumed(session, 0, 0);
-    bool smaller = input->largest_video_fragment == 4000;
-    fmd_segment_consumed(session, 0, 1);
-    fmd_segment_consumed(session, 0, 2);
-    bool duplicate = input->largest_video_fragment == 4000;
-    fmd_segment_consumed(session, 0, 3);
-    fmd_segment_consumed(session, 0, 4);
-    bool unknown = input->largest_video_fragment == 0;
+    /* Keep the duplicate maximum until the second 4000-byte fragment
+     * leaves. The final request has not published a length yet. */
+    const uint64_t expected[] = {4000, 4000, 4000, 4000, 0};
+    bool valid = true;
+    for (size_t i = 0; i < sizeof(expected) / sizeof(*expected); ++i) {
+        fmd_segment_consumed(session, 0, i);
+        if (input->largest_video_fragment != expected[i]) {
+            valid = false;
+            break;
+        }
+    }
     fmd_sync_destroy(&session->mutex, &session->changed);
-    return smaller && duplicate && unknown;
+    return valid;
 }
 
 static bool reprices_after_backlog(void)
