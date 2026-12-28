@@ -112,6 +112,13 @@ later in the fragment, the reader leaves frame rate detection to FFmpeg.
 FFmpeg still checks stream parameters in both cases.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
 HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
+To stall one response after its first chunk, add
+`--kinds hls --pause-segment playlist0.ts 500` for a 500 ms pause. For generated
+DASH and HLS/fMP4 fixtures the first video segment is `chunk-stream0-00001.m4s`.
+Use a file larger than one server chunk that all selected manifests request.
+The server pauses outside the shared link lock, leaving other responses free to
+advance. The same pause applies to both runners, including warm-ups. Each run
+checks that the pause occurred. Sample CSVs include the filename and delay.
 With `--source-MBps` above zero, each measured run records how many response
 body bytes and chunks the server scheduled, including playlists and initialization.
 `source busy ms` is the sum of those reservations at the selected rate.

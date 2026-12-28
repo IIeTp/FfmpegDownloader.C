@@ -402,7 +402,8 @@ if(BUILD_TESTING)
             add_test(NAME manifest-parallelism COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                 --reference-workers 1 --workers 20 --runs 1 --startup --prefer-avc --kinds hls
-                --seconds 12 --segment-ms 500 --size 160x90 --request-ms 5 --source-MBps 60)
+                --seconds 12 --segment-ms 500 --size 160x90 --request-ms 5 --source-MBps 60
+                --source-chunk-kib 4 --pause-segment playlist0.ts 50)
             list(APPEND curl_tests manifest-http manifest-parallelism)
         endif()
         if(FMD_MPD_INCLUDE)

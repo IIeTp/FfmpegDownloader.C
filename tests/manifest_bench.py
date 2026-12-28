@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import resource
 import shutil
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 import os
 import sys
@@ -120,9 +120,26 @@ def loopback_tls(root):
     return context
 
 
+class SegmentPause:
+    """Pause only the specified response, after delivering its first chunk."""
+    def __init__(self, filename, milliseconds):
+        self.filename = filename
+        self.milliseconds = milliseconds
+        self.seen = Event()
+
+    def apply(self):
+        time.sleep(self.milliseconds / 1000)
+        self.seen.set()
+
+    def check(self):
+        if not self.seen.is_set():
+            raise AssertionError(f"no multi-chunk response for {self.filename}")
+        self.seen.clear()
+
+
 @contextmanager
 def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0, chunk_kib=16,
-          *, activity=None, tls=None):
+          *, activity=None, tls=None, pause=None):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
     line = activity.lock if activity else Lock()
@@ -189,7 +206,10 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
             if not untagged:
                 self.send_header("ETag", '"fixture"')
             self.end_headers()
+            paused = pause is not None and path == "/" + pause.filename
             for offset in range(0, len(body), chunk_bytes):
+                if paused and offset == chunk_bytes:
+                    pause.apply()
                 if delay_us:
                     time.sleep(delay_us / 1e6)
                 chunk = body[offset:offset + chunk_bytes]
@@ -779,7 +799,7 @@ def check_http_response(rows, kind, response):
     return int(request["new_connections"]), int(request["first_byte_us"]) / 1000
 
 
-def benchmark(args, root, source, kind, base, stock, activity=None):
+def benchmark(args, root, source, kind, base, stock, activity=None, pause=None):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
     outputs = [root / f"{kind}-{i}.{extension}" for i in range(2)]
@@ -814,6 +834,8 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                 response = args.response if i else args.reference_response
                 timing = http_run(args, runners[i], base, out, kind, env, option, response, workers,
                                   timeout=args.runner_timeout, activity=None if args.startup else activity)
+                if pause:
+                    pause.check()
             else:
                 if option:
                     flags.append(f"--mux-option={option}")
@@ -1088,6 +1110,8 @@ def main():
                         help="HTTP media response mode for both builds (default: range)")
     parser.add_argument("--reference-response", choices=["range", "whole", "untagged"],
                         help="override HTTP media responses for the reference run")
+    parser.add_argument("--pause-segment", nargs=2, metavar=("FILE", "MS"),
+                        help="pause one HTTP segment after its first server chunk in each run")
     parser.add_argument("--fixtures", type=Path, help="reuse generated test files")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--runs", type=int, default=5, help="paired runs following one warm-up pair")
@@ -1179,6 +1203,18 @@ def main():
             parser.error("mux options require --reference and NAME=VALUE")
     if args.reference_ffmpeg and (not args.reference_runtime or args.container != "matroska"):
         parser.error("--reference-ffmpeg requires --reference-runtime and Matroska output")
+    pause = None
+    if args.pause_segment:
+        filename, delay = args.pause_segment
+        if not args.http or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(ts|m4s)", filename):
+            parser.error("--pause-segment requires HTTP and a local .ts or .m4s filename")
+        try:
+            milliseconds = int(delay)
+        except ValueError:
+            parser.error("--pause-segment needs an integer delay in milliseconds")
+        if not 0 < milliseconds < args.runner_timeout * 1000:
+            parser.error("pause in milliseconds must be positive and shorter than --runner-timeout")
+        pause = SegmentPause(filename, milliseconds)
     network = (args.source_mbps, args.request_ms, args.connection_ms, args.manifest_delay_ms)
     if min(network) < 0 or (any(network) and not args.http):
         parser.error("HTTP source speed and latency options require --http and nonnegative values")
@@ -1200,6 +1236,12 @@ def main():
             generate(encoder, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps,
                      args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds, b_frames=args.b_frames,
                      fps=args.fps, audio_hz=args.audio_hz)
+        if pause:
+            target = source / pause.filename
+            if not target.is_file() or target.stat().st_size <= args.source_chunk_kib * 1024:
+                parser.error("--pause-segment needs an existing segment larger than one server chunk")
+            if any(target not in files_for(source, kind) for kind in args.kinds):
+                parser.error("--pause-segment must be available for every selected manifest kind")
         stock_ts = stock_mp4 = None
         if args.reference_ffmpeg:
             if "hls" in args.kinds:
@@ -1209,7 +1251,7 @@ def main():
         activity = SourceActivity() if args.source_mbps else None
         tls = loopback_tls(root) if args.https else None
         server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms,
-                       args.connection_ms, args.source_chunk_kib, activity=activity, tls=tls)
+                       args.connection_ms, args.source_chunk_kib, activity=activity, tls=tls, pause=pause)
         with (server if args.http else nullcontext()) as base, \
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
@@ -1217,10 +1259,12 @@ def main():
                 labels = sample_labels(args)
                 writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave", "b-frames",
                                  "fps", "audio Hz", "source MB/s", "request ms", "connection ms",
-                                 "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
+                                 "manifest delay ms", "chunk KiB", "chunk us", "paused file", "pause ms",
+                                 "pair", "build", "order", "response", "mux option",
                                  "transport", *labels, "output bytes"))
             for kind in args.kinds:
-                samples = benchmark(args, root, source, kind, base, stock_ts if kind == "hls" else stock_mp4, activity)
+                samples = benchmark(args, root, source, kind, base, stock_ts if kind == "hls" else stock_mp4,
+                                    activity, pause)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for index, (label, metrics) in enumerate(zip(("reference", "candidate"), values)):
@@ -1229,6 +1273,7 @@ def main():
                                              args.stereo_kbps, args.hls_interleave, args.b_frames,
                                              None if args.fixtures else args.fps, None if args.fixtures else args.audio_hz,
                                              *network, args.source_chunk_kib, args.delay_us,
+                                             pause.filename if pause else "", pause.milliseconds if pause else 0,
                                              pair, label, run_order(pair).index(index) + 1,
                                              args.response if label == "candidate" else args.reference_response,
                                              args.candidate_mux_option if label == "candidate" else args.reference_mux_option,
