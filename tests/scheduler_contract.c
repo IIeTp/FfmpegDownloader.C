@@ -619,6 +619,64 @@ static bool overlaps_leading_request(void)
     return finish(&fixture, status, &error);
 }
 
+struct blocked_reader {
+    struct fmd_session *session;
+    size_t input;
+    bool cancelled;
+};
+
+static void wait_for_cancel(void *opaque)
+{
+    struct blocked_reader *reader = opaque;
+    struct fmd_block *block = NULL;
+    reader->cancelled = fmd_take_segment(reader->session, reader->input, 0, true, &block) == -1;
+    fmd_release_blocks(block);
+}
+
+static bool cancels_blocked_readers(void)
+{
+    /* Both downloads wait for a marker that will never be scheduled. */
+    const struct fmd_segment segment = {.request = {.url = "http://fixture/L"}, .duration_us = 100000};
+    const struct fmd_input inputs[] = {
+        {.segments = &segment, .segment_count = 1}, {.segments = &segment, .segment_count = 1}
+    };
+    struct scheduler_fixture fixture = {.hold_long_request = true};
+    if (!initialize(&fixture, inputs, 2)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    struct blocked_reader readers[] = {{session, 0, false}, {session, 1, false}};
+    struct fmd_thread_call calls[2];
+    fmd_thread threads[2];
+    size_t started = 0;
+    if (fmd_start_downloads(session, &error) == FMD_OK) {
+        while (started < 2) {
+            calls[started] = (struct fmd_thread_call){wait_for_cancel, &readers[started]};
+            if (!fmd_thread_start(&threads[started], &calls[started])) {
+                break;
+            }
+            ++started;
+        }
+    }
+    fmd_lock(&session->mutex);
+    uint64_t start = fmd_clock_us();
+    while (started == 2 && (fixture.inputs[0].demand != 0 || fixture.inputs[1].demand != 0) &&
+           !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
+        fmd_poll_wait(&session->changed, &session->mutex);
+    }
+    bool waiting = fixture.inputs[0].demand == 0 && fixture.inputs[1].demand == 0;
+    fmd_stop_session_locked(session);
+    fmd_unlock(&session->mutex);
+    for (size_t i = 0; i < started; ++i) {
+        fmd_thread_join(threads[i]);
+    }
+    enum fmd_status status = fmd_finish_downloads(session, FMD_CANCELLED, &error);
+    fmd_sync_destroy(&session->mutex, &session->changed);
+    return status == FMD_CANCELLED && waiting && readers[0].cancelled && readers[1].cancelled &&
+        session->payload_conditions == 0;
+}
+
 enum lookahead_layout { one_pair, two_audio, two_video };
 
 static bool check_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes,
@@ -919,7 +977,7 @@ int main(void)
     bool balance = balance_counts_assigned_media(false);
     bool overlap = balance_counts_assigned_media(true);
     bool fallback = fallback_counts_completions();
-    bool concurrent_demands = tie_breaks_demand_by_playlist_order();
+    bool concurrent_demands = tie_breaks_demand_by_playlist_order() && cancels_blocked_readers();
     bool live = uses_runtime_overrides(false);
     bool explicit_slots = uses_runtime_overrides(true);
     bool timeline = uses_absolute_timeline();

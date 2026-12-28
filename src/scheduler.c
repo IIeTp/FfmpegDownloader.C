@@ -476,6 +476,9 @@ void fmd_stop_session_locked(struct fmd_session *session)
     if (session->work_ready_initialized) {
         fmd_signal(&session->work_ready);
     }
+    for (size_t i = 0; i < session->payload_conditions; ++i) {
+        fmd_notify_one(&session->inputs[i].payload_ready);
+    }
     if (session->mux_result_ready != NULL) {
         fmd_notify_one(session->mux_result_ready);
     }
@@ -503,6 +506,12 @@ enum fmd_status fmd_start_downloads(struct fmd_session *session, struct fmd_erro
         return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize download notification");
     }
     session->work_ready_initialized = true;
+    for (size_t i = 0; i < session->plan->input_count; ++i) {
+        if (!fmd_condition_init(&session->inputs[i].payload_ready)) {
+            return fmd_fail(error, FMD_SYSTEM_ERROR, "Could not initialize segment notification");
+        }
+        ++session->payload_conditions;
+    }
     if (session->plan->watch_runtime != NULL) {
         enum fmd_status status = session->plan->watch_runtime(session->plan->runtime_context, notify_runtime, session);
         if (status != FMD_OK) {
@@ -559,6 +568,9 @@ enum fmd_status fmd_finish_downloads(struct fmd_session *session, enum fmd_statu
         fmd_thread_join(session->workers[i]);
     }
     fmd_release_spares(session);
+    while (session->payload_conditions != 0) {
+        fmd_condition_destroy(&session->inputs[--session->payload_conditions].payload_ready);
+    }
     if (session->failure.code != FMD_OK) {
         if (error != NULL) {
             *error = session->failure;

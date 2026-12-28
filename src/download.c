@@ -375,12 +375,12 @@ static enum fmd_status append_body(void *opaque, const void *data, size_t length
         length -= chunk;
         if (sink->streaming && tail->length == tail->capacity && sink->received < sink->body_length) {
             fmd_lock(&sink->session->mutex);
-            const struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+            struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
             bool requested = input->demand != SIZE_MAX && &input->segments[input->demand] == sink->segment;
             bool empty = sink->segment->published.head == NULL;
             publish(sink, buffer);
             if (requested && empty) {
-                fmd_signal(&sink->session->changed);
+                fmd_notify_one(&input->payload_ready);
             }
             fmd_unlock(&sink->session->mutex);
         }
@@ -489,6 +489,7 @@ void fmd_download_worker(void *opaque)
                 session->has_mux_media |= has_input_media(state);
                 ++session->completed;
                 session->finished_work[session->finished_count++] = work;
+                fmd_notify_one(&state->payload_ready);
                 fmd_signal(&session->changed);
             } else {
                 session->failure = error;
@@ -547,14 +548,14 @@ static int take(struct fmd_session *session, size_t input_index, size_t ordinal,
                   .segment = ordinal + 1);
         /* The sole AVIO reader runs on the caller, which must continue polling cancellation. */
         if (allow_partial && session->plan->input_count == 1 && session->plan->is_cancelled != NULL) {
-            fmd_poll_wait(&session->changed, &session->mutex);
+            fmd_poll_wait(&input->payload_ready, &session->mutex);
             fmd_unlock(&session->mutex);
             if (fmd_cancelled(session->plan)) {
                 return -1;
             }
             fmd_lock(&session->mutex);
         } else {
-            fmd_wait(&session->changed, &session->mutex);
+            fmd_wait(&input->payload_ready, &session->mutex);
         }
     }
     fmd_unlock(&session->mutex);

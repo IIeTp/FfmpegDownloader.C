@@ -1203,7 +1203,7 @@ static int read_pending(struct mux_input *input)
                 return AVERROR_EXIT;
             }
             fmd_lock(&session->mutex);
-            fmd_poll_wait(&session->changed, &session->mutex);
+            fmd_poll_wait(&session->inputs[input->input_index].payload_ready, &session->mutex);
             fmd_unlock(&session->mutex);
             if (session->plan->input_count == 1 && fmd_cancelled(session->plan)) {
                 return AVERROR_EXIT;

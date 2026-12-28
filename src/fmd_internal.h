@@ -58,6 +58,7 @@ enum { FMD_AUDIO_LOOKAHEAD_BYTES = 320 * 1024 };
 
 struct fmd_input_data {
     struct fmd_ready_segment *segments;
+    fmd_condition payload_ready; /* One reader per physical input, under the session mutex. */
     size_t assigned;
     size_t assigned_requests;
     size_t initialization_aliases;
@@ -114,6 +115,7 @@ struct fmd_session {
     fmd_condition changed;
     fmd_condition work_ready;
     bool work_ready_initialized;
+    size_t payload_conditions;
     fmd_condition *mux_result_ready; /* Registered by the muxer under the session mutex. */
     fmd_thread *workers;
     struct fmd_thread_call download_call;
