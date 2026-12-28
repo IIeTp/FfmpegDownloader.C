@@ -127,6 +127,12 @@ request for the first video media segment. Zero means no new connection was open
 `first video TTFB ms` measures time to the first response byte for that request.
 A value of -1 indicates unavailable data. The separate `new connections` count
 covers the entire run, including manifest requests.
+For each HTTP build, the startup summary also groups runs by whether the first
+video request reused a connection or opened at least one. Each group shows
+the number of runs, median TTFB and median time from manifest to first packet.
+Missing connection counts remain in the denominator only. The TTFB median
+uses the available times in the group. These groups can differ in size and
+their medians are independent of the paired comparisons.
 
 The report also shows segment throughput through the last
 download and up to publication, the remaining time after downloads, concurrent segment

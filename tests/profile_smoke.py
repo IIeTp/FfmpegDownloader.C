@@ -14,10 +14,23 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (events, manifest_activity, mean_capacity, pipeline_activity, QueueStats, read_ahead,
                             ReaderBatches, receive_rates, split_waits, StagingWrites, tail_activity, unread_payloads)
-from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times
+from manifest_bench import http_usage, paired_timing, run_order, sample_labels, startup_times, video_connections
 
 
 def check_pairs():
+    # A missing connection count must not look like a reused connection.
+    # One request may open more than one connection.
+    groups = StringIO()
+    with redirect_stdout(groups):
+        video_connections(("manifest to packet ms", "first video connections", "first video TTFB ms"),
+                          [[(80, 0, 20), (100, 0, -1), (200, 1, 50), (9, -1, 0)],
+                           [(100, 1, -1), (120, 2, -1)]])
+    if groups.getvalue().splitlines() != [
+            "  First video reference reused 2/4, median TTFB 20.000 ms, manifest to packet 90.000 ms",
+            "  First video reference new 1/4, median TTFB 50.000 ms, manifest to packet 200.000 ms",
+            "  First video candidate new 2/2, median TTFB unavailable, manifest to packet 110.000 ms"]:
+        raise AssertionError(groups.getvalue())
+
     if [run_order(i) for i in range(3)] != [(0, 1), (1, 0), (0, 1)]:
         raise AssertionError("incorrect warm-up or pair order")
     # Independent medians rise from 100 to 101, even though two of the

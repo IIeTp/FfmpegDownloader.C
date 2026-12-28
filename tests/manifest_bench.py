@@ -359,6 +359,25 @@ def paired_timing(samples, index):
     return change, median(abs(value - change) for value in changes), sum(value < 0 for value in changes)
 
 
+def video_connections(labels, samples):
+    """Split the first media request by connection setup, omitting unavailable timings."""
+    opened = labels.index("first video connections")
+    ttfb = labels.index("first video TTFB ms")
+    first = labels.index("manifest to packet ms")
+    for build, rows in zip(("reference", "candidate"), samples, strict=True):
+        groups = {"reused": [], "new": []}
+        for row in rows:
+            if row[opened] >= 0:
+                groups["new" if row[opened] else "reused"].append(row)
+        for label, requests in groups.items():
+            if requests:
+                times = [r[ttfb] for r in requests if r[ttfb] >= 0]
+                ready = median(r[first] for r in requests)
+                response = f"{median(times):.3f} ms" if times else "unavailable"
+                print(f"  First video {build} {label} {len(requests)}/{len(rows)}, "
+                      f"median TTFB {response}, manifest to packet {ready:.3f} ms")
+
+
 def video_info(ffprobe, path):
     return run(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,extradata_hash,has_b_frames",
@@ -635,6 +654,8 @@ def benchmark(args, root, source, kind, base, stock):
         for k, label in enumerate(labels):
             before, after = [median(row[k] for row in sample) for sample in samples]
             print(f"  {label:22} {before:9.3f} -> {after:9.3f}")
+        if args.http:
+            video_connections(labels, samples)
     elif args.runs:
         wall, cpu = (
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
