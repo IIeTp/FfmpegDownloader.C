@@ -449,6 +449,13 @@ def benchmark(args, root, source, kind, base, stock):
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             if args.fixtures is None:
                 check_packet_sources(rows, kind)
+                if kind == "hls" and args.workers > 1:
+                    work = [row["operation"] for row in rows
+                            if row["operation"] in ("scheduler.grow", "scheduler.dispatch")]
+                    if work.count("scheduler.dispatch") > 1 and work[:3] != [
+                        "scheduler.grow", "scheduler.dispatch", "scheduler.grow"
+                    ]:
+                        raise AssertionError("first media request did not overlap worker startup")
                 if base:
                     opens, ttfb = check_http_response(rows, kind, args.response)
                     if opens not in (0, 1) or ttfb < 0 or metrics[-3:-1] != (opens, ttfb):

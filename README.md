@@ -61,6 +61,11 @@ precedes the end of that span. FFmpeg still checks stream parameters.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
 HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
 The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
+With a single input starting directly with media, such as a transport stream playlist,
+the scheduler can dispatch the first segment while it starts the remaining workers.
+That segment can reuse the playlist connection. Other requests can start before its
+response arrives. Live runtime settings keep the original worker startup sequence.
+
 The curl test client keeps up to 32 idle handles to reuse connections between bursts. The
 application controls connection pooling in its own transport. The plan's parallelism limits
 active segment fetches independently of this cache.

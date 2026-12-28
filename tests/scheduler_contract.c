@@ -125,7 +125,7 @@ static bool initialize_inputs(struct scheduler_fixture *fixture, const struct fm
     atomic_init(&session->bandwidth, 0);
     atomic_init(&fixture->runtime_parallelism, 1);
 
-    for (size_t input = 0; input < fixture->plan.input_count; ++input) {
+    for (size_t input = 0; input < count; ++input) {
         fixture->inputs[input].segments = fixture->ready[input];
         fixture->inputs[input].demand = SIZE_MAX;
         fixture->inputs[input].av = true;
@@ -592,6 +592,33 @@ static void wait_for_completions(struct fmd_session *session, size_t target)
     }
 }
 
+static bool overlaps_leading_request(void)
+{
+    const struct fmd_segment media[] = {
+        {.request = {.url = "http://fixture/L"}, .duration_us = 100000},
+        {.request = {.url = "http://fixture/M"}, .duration_us = 100000}
+    };
+    const struct fmd_input input = {.segments = media, .segment_count = 2, .format = FMD_INPUT_MPEGTS};
+    /* The first fetch cannot return until a worker has picked up the second. */
+    struct scheduler_fixture fixture = {.hold_long_request = true};
+    if (!initialize_inputs(&fixture, &input, 1, 2)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    struct fmd_error error = {0};
+    enum fmd_status status = fmd_start_downloads(session, &error);
+    if (status == FMD_OK) {
+        fmd_lock(&session->mutex);
+        wait_for_completions(session, 2);
+        bool complete = session->completed == 2 && fixture.long_started && fixture.projected_choice == 'M';
+        fmd_unlock(&session->mutex);
+        if (!complete || !consume_marker(session, 0, 0, 'L') || !consume_marker(session, 0, 1, 'M')) {
+            status = fmd_fail(&error, FMD_MEDIA_ERROR, "Leading media request blocked the second worker");
+        }
+    }
+    return finish(&fixture, status, &error);
+}
+
 enum lookahead_layout { one_pair, two_audio, two_video };
 
 static bool check_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes,
@@ -896,7 +923,7 @@ int main(void)
     bool live = uses_runtime_overrides(false);
     bool explicit_slots = uses_runtime_overrides(true);
     bool timeline = uses_absolute_timeline();
-    bool startup = waits_for_first_media_headers();
+    bool startup = waits_for_first_media_headers() && overlaps_leading_request();
     bool progress = reports_progress_before_transfer_completes();
     bool lookahead = bounds_lookahead(4, 6, 1, 0) && bounds_lookahead(20, 30, 32 * 1024, 0) &&
         bounds_lookahead(24, 34, 1, 0) && bounds_lookahead(20, 24, 80 * 1024, 0) &&

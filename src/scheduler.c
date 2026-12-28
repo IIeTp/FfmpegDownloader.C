@@ -337,6 +337,10 @@ static bool ensure_workers(struct fmd_session *session, size_t slots)
     if (slots > requests) {
         slots = requests;
     }
+    if (slots <= session->worker_count) {
+        return true;
+    }
+    FMD_SCOPE("scheduler.grow");
     if (slots > session->worker_capacity) {
         if (slots > SIZE_MAX / sizeof(*session->workers)) {
             return false;
@@ -367,6 +371,15 @@ static void schedule(void *opaque)
         uint64_t event = session->runtime_event;
         fmd_unlock(&session->mutex);
         size_t slots = update_parallelism(session);
+        /* Dispatch the first media request while starting the other workers.
+         * It can reuse the playlist connection. Do not wait for a response or
+         * sample a live runtime callback an extra time during startup. */
+        bool start_first = session->worker_count == 0 && slots > 1 && session->plan->runtime_settings == NULL &&
+            session->plan->input_count == 1 && session->work_count > 1 &&
+            !session->plan->inputs[0].segments[0].initialization;
+        if (start_first) {
+            slots = 1;
+        }
         bool workers = slots != 0 && ensure_workers(session, slots);
         fmd_lock(&session->mutex);
         if (fmd_session_cancelled(session)) {
@@ -425,7 +438,7 @@ static void schedule(void *opaque)
         if (fmd_session_cancelled(session) || downloaded) {
             break;
         }
-        if (session->finished_read == session->finished_count && session->runtime_event == event &&
+        if (!start_first && session->finished_read == session->finished_count && session->runtime_event == event &&
             !session->progress_pending) {
             FMD_SCOPE(session->active_count < slots && session->remaining_to_assign ? "wait.window" : "wait.scheduler");
             if (session->plan->runtime_settings == NULL || session->runtime_watched) {
