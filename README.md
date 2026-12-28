@@ -26,12 +26,15 @@ For DASH, configure MPDParser.C as described below. Use `--kinds hls hls-fmp4` f
 ```sh
 python3 tests/manifest_bench.py --cli build/manifest-memory --reference baseline/manifest-memory --runs 7
 python3 tests/manifest_bench.py --cli build/manifest-memory --avc --workers 4 --delay-us 250 --progress
+python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference baseline/ffmpeg-downloader
 ```
 
 Set `FMD_TEST_FFMPEG_DIR` to the runtime library directory. The script alternates build order
 and compares packet hashes, PTS, DTS and durations after warm-up and at the end.
 Without a reference it compares whole responses to validated ranges. Timings include output I/O.
-Use the same filesystem and a Release build with tracing disabled for comparisons.
+The HTTP mode uses a loopback server and includes CLI startup and runtime loading. Its CPU metric
+counts the client process only. Use the same filesystem and a Release build with tracing disabled
+for comparisons.
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.

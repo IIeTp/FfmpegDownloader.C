@@ -1,6 +1,12 @@
 """Benchmark manifest resolution, memory transport, demux, remux and publication."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import re
+import resource
+from threading import Thread
+import time
 import os
 import sys
 from pathlib import Path
@@ -28,7 +34,72 @@ def files_for(folder, kind):
     return sorted(item for pattern in patterns for item in folder.glob(pattern))
 
 
-def benchmark(args, root, source, kind):
+@contextmanager
+def serve(source, delay_us):
+    """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
+    data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
+
+    class Origin(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
+        def do_GET(self):
+            body = data.get(self.path)
+            if body is None:
+                self.send_error(404)
+                return
+            header = self.headers.get("Range")
+            if header:
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
+                if not match:
+                    self.send_error(416)
+                    return
+                start = int(match[1])
+                end = int(match[2]) if match[2] else len(body) - 1
+                if not 0 <= start <= end < len(body):
+                    self.send_error(416)
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+                body = body[start:end + 1]
+            else:
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", '"fixture"')
+            self.end_headers()
+            for offset in range(0, len(body), 16384):
+                if delay_us:
+                    time.sleep(delay_us / 1e6)
+                self.wfile.write(body[offset:offset + 16384])
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def http_run(args, runner, base, out, kind, env):
+    url = {"dash": "stream.mpd", "hls-fmp4": "master.m3u8", "hls": "playlist.m3u8"}[kind]
+    selection = ["--video-id", "0", "--audio-id", "1"] if kind == "dash" else []
+    env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.perf_counter()
+    run(runner, out, "--dash" if kind == "dash" else "--hls", f"{base}/{url}", *selection,
+        "--parallel", str(args.workers), "--container", args.container, env=env)
+    wall = time.perf_counter() - start
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+    return wall * 1000, cpu * 1000
+
+
+def benchmark(args, root, source, kind, base):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
     outputs = [root / f"{kind}-{i}.{extension}" for i in range(2)]
@@ -48,9 +119,13 @@ def benchmark(args, root, source, kind):
             if args.profile and not cycle and i:
                 env["FMD_PROFILE"] = str(root / f"{kind}.csv")
                 env["FMD_PROFILE_PACKETS"] = "1"
-            time = run(runners[i], out, kind, str(args.workers), args.container, *flags, *files, env=env)
+            if base:
+                timing = http_run(args, runners[i], base, out, kind, env)
+            else:
+                raw = run(runners[i], out, kind, str(args.workers), args.container, *flags, *files, env=env)
+                timing = tuple(map(float, raw.split()))
             if cycle:
-                samples[i].append(tuple(map(float, time.split())))
+                samples[i].append(timing)
         if not cycle or cycle == args.runs:
             compare_remux(args.ffprobe, outputs[1], outputs[0])
         if not cycle and args.profile:
@@ -76,6 +151,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--reference", type=Path, help="another manifest-memory build, default: full response mode")
+    parser.add_argument("--http", action="store_true", help="compare two curl CLI builds on loopback")
     parser.add_argument("--fixtures", type=Path, help="reuse generated test files")
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--runs", type=int, default=5, help="paired runs following one warm-up pair")
@@ -91,12 +167,16 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
+    if args.http and (not args.reference or args.progress):
+        parser.error("--http requires a reference CLI and does not support --progress")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
         root = Path(directory)
         if args.fixtures is None:
             generate(args.ffmpeg, root, args.seconds, args.size, args.avc)
-        for kind in args.kinds:
-            benchmark(args, root, args.fixtures or root, kind)
+        source = args.fixtures or root
+        with (serve(source, args.delay_us) if args.http else nullcontext()) as base:
+            for kind in args.kinds:
+                benchmark(args, root, source, kind, base)
 
 
 if __name__ == "__main__":
