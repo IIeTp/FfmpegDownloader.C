@@ -508,6 +508,8 @@ static int open_demux(struct mux_input *input, const AVInputFormat *format, cons
     return result;
 }
 
+enum { probe_intervals = 20 };
+
 /* A fragmented MOV header can expose an average rate and the entire first
  * sample index before any packets have been read. Only supply the missing
  * rate when the indexed DTS intervals prove it over the normal probe span. */
@@ -523,7 +525,7 @@ static bool indexed_frame_rate(AVStream *stream)
     bool standard = (rate.den == 1 && (rate.num == 24 || rate.num == 25 || rate.num == 30 ||
                                       rate.num == 50 || rate.num == 60)) ||
                     (rate.den == 1001 && (rate.num == 24000 || rate.num == 30000 || rate.num == 60000));
-    if (!standard || avformat_index_get_entries_count(stream) < 21) {
+    if (!standard || avformat_index_get_entries_count(stream) <= probe_intervals) {
         return false;
     }
     int64_t numerator = (int64_t)base.den * rate.den;
@@ -533,7 +535,7 @@ static bool indexed_frame_rate(AVStream *stream)
     }
     int64_t step = numerator / denominator;
     int64_t expected = 0;
-    for (int i = 0; i <= 20; ++i) {
+    for (int i = 0; i <= probe_intervals; ++i) {
         const AVIndexEntry *entry = avformat_index_get_entry(stream, i);
         if (entry == NULL || entry->timestamp == AV_NOPTS_VALUE ||
             (i && (ckd_add(&expected, expected, step) || expected != entry->timestamp))) {
@@ -542,6 +544,30 @@ static bool indexed_frame_rate(AVStream *stream)
         expected = entry->timestamp;
     }
     return true;
+}
+
+static AVStream *indexed_video(const AVFormatContext *format)
+{
+    if (format->nb_streams == 1) {
+        AVStream *stream = format->streams[0];
+        return indexed_frame_rate(stream) ? stream : NULL;
+    }
+    if (format->nb_streams != 2) {
+        return NULL;
+    }
+    unsigned int index = format->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? 0u : 1u;
+    AVStream *video = format->streams[index];
+    AVStream *audio = format->streams[1u - index];
+    if (audio->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || audio->codecpar->codec_id != AV_CODEC_ID_AAC ||
+        !indexed_frame_rate(video)) {
+        return NULL;
+    }
+    /* If the first AAC packet follows the probe span, FFmpeg must read that
+     * far anyway and may use more video samples when estimating the rate. */
+    const AVIndexEntry *first_audio = avformat_index_get_entry(audio, 0);
+    const AVIndexEntry *last_video = avformat_index_get_entry(video, probe_intervals);
+    return first_audio != NULL && last_video != NULL && first_audio->pos >= 0 &&
+        first_audio->pos < last_video->pos ? video : NULL;
 }
 
 static int open_epoch(struct mux_input *input)
@@ -656,11 +682,12 @@ static int open_epoch(struct mux_input *input)
     if (result < 0) {
         return result;
     }
-    if (type == FMD_INPUT_FMP4 && state->cenc.key == NULL && input->format->nb_streams == 1 &&
-        indexed_frame_rate(input->format->streams[0])) {
-        FMD_SCOPE("ffmpeg.index_rate");
-        AVStream *stream = input->format->streams[0];
-        stream->r_frame_rate = stream->avg_frame_rate;
+    if (type == FMD_INPUT_FMP4 && state->cenc.key == NULL) {
+        AVStream *stream = indexed_video(input->format);
+        if (stream != NULL) {
+            FMD_SCOPE("ffmpeg.index_rate");
+            stream->r_frame_rate = stream->avg_frame_rate;
+        }
     }
     FMD_RESULT("ffmpeg.probe", result, avformat_find_stream_info(input->format, NULL));
     if (input->read_error < 0 || result < 0) {

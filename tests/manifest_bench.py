@@ -19,7 +19,7 @@ import tempfile
 from smoke import compare_remux, probe, run
 
 
-def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None):
+def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None):
     duration = f"{segment_ms / 1000:g}"
     source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30",
               "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
@@ -28,6 +28,12 @@ def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=No
         source.extend(["-ac:a", "2", "-b:a", f"{stereo_kbps}k"])
     video = (["-c:v", "libx264", "-preset", "ultrafast", "-sc_threshold", "0", "-crf", "24"]
              if avc else ["-c:v", "mpeg4", "-q:v", "5"])
+    if hls_interleave is not None:
+        run(*source, *video, "-f", "hls", "-hls_time", duration, "-hls_playlist_type", "vod",
+            "-hls_segment_type", "fmp4", "-hls_segment_options", f"frag_interleave={hls_interleave}",
+            "-hls_fmp4_init_filename", "combined-init.m4s", "-hls_segment_filename", "combined-%05d.m4s",
+            "master.m3u8", cwd=folder)
+        return
     run(*source, *video, "-f", "dash", "-seg_duration", duration, "-use_timeline", "1", "-use_template", "1",
         "-adaptation_sets", "id=0,streams=v id=1,streams=a", "-hls_playlist", "1",
         "-hls_master_name", "master.m3u8", "stream.mpd", cwd=folder)
@@ -256,9 +262,13 @@ def video_info(ffprobe, path):
 def stock_remuxes(args, root, source):
     """Make independent timing references for the generated two-track fMP4 corpus."""
     inputs = []
-    for index in (0, 1):
+    combined = (source / "combined-init.m4s").is_file()
+    for index in range(1 if combined else 2):
         complete = root / f"stream{index}.mp4"
-        parts = [source / f"init-stream{index}.m4s", *sorted(source.glob(f"chunk-stream{index}-*.m4s"))]
+        if combined:
+            parts = [source / "combined-init.m4s", *sorted(source.glob("combined-[0-9]*.m4s"))]
+        else:
+            parts = [source / f"init-stream{index}.m4s", *sorted(source.glob(f"chunk-stream{index}-*.m4s"))]
         with complete.open("xb") as target:
             for part in parts:
                 with part.open("rb") as stream:
@@ -267,7 +277,8 @@ def stock_remuxes(args, root, source):
     outputs = []
     for index, executable in enumerate((args.reference_ffmpeg, args.ffmpeg)):
         output = root / f"stock-{index}.mkv"
-        run(executable, "-nostdin", "-v", "error", "-copyts", *inputs, "-map", "0:v:0", "-map", "1:a:0",
+        run(executable, "-nostdin", "-v", "error", "-copyts", *inputs, "-map", "0:v:0",
+            "-map", "0:a:0" if combined else "1:a:0",
             "-c", "copy", "-avoid_negative_ts", "make_zero", "-flush_packets", "1",
             "-max_interleave_delta", "10000000", output)
         outputs.append(output)
@@ -365,7 +376,7 @@ def benchmark(args, root, source, kind, base, stock):
                 env["FMD_PROFILE"] = str(trace)
                 env["FMD_PROFILE_PACKETS"] = "1"
                 env["FMD_PROFILE_CPU"] = "1"
-            option = args.candidate_mux_option if i else None
+            option = args.candidate_mux_option if i else args.reference_mux_option
             if base:
                 response = args.response if i else args.reference_response
                 timing = http_run(args, runners[i], base, out, kind, env, option, response)
@@ -411,7 +422,8 @@ def benchmark(args, root, source, kind, base, stock):
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")
             if args.avc and args.fixtures is None and kind != "hls" and args.seconds >= 2 and args.segment_ms >= 1000:
-                if "ffmpeg.index_rate" not in summary:
+                early_audio = args.hls_interleave is None or 0 < args.hls_interleave < 20
+                if early_audio and "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             if args.fixtures is None:
@@ -449,7 +461,7 @@ def benchmark(args, root, source, kind, base, stock):
             [median(row[k] for row in sample) for sample in samples] for k in (0, 1))
         print(f"{kind:9} wall {wall[0]:.3f} -> {wall[1]:.3f} ms  {wall[0] / wall[1]:.2f}x  "
               f"CPU {cpu[0]:.3f} -> {cpu[1]:.3f} ms  n={args.runs}", flush=True)
-    if args.runs and args.candidate_mux_option:
+    if args.runs and (args.candidate_mux_option or args.reference_mux_option):
         previous_size, current_size = [median(row[-1] for row in sample) for sample in samples]
         print(f"  Output bytes {previous_size:.0f} -> {current_size:.0f} ({current_size - previous_size:+.0f})")
     return samples
@@ -476,6 +488,8 @@ def main():
     parser.add_argument("--segment-ms", type=int, default=2000,
                         help="generated segment length in milliseconds, aligned to 30 fps")
     parser.add_argument("--stereo-kbps", type=int, help="generate stereo AAC at this bitrate in kbit/s")
+    parser.add_argument("--hls-interleave", type=int, metavar="N",
+                        help="generate one HLS fMP4 input with video and audio, using FFmpeg frag_interleave=N")
     parser.add_argument("--size", default="640x360")
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
     parser.add_argument("--prefer-avc", action="store_true", help="use libx264 if the local FFmpeg provides it")
@@ -490,6 +504,8 @@ def main():
     parser.add_argument("--source-chunk-kib", type=int, help="HTTP server write size in KiB (default 16)")
     parser.add_argument("--delay-us", type=int, default=0, help="delay before each source chunk (default size 16 KiB)")
     parser.add_argument("--container", choices=["matroska", "mp4"], default="matroska")
+    parser.add_argument("--reference-mux-option", metavar="NAME=VALUE",
+                        help="set one FFmpeg output option on the reference build")
     parser.add_argument("--candidate-mux-option", metavar="NAME=VALUE",
                         help="set one FFmpeg output option only on the candidate build")
     parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"], default=["hls", "hls-fmp4", "dash"])
@@ -500,6 +516,8 @@ def main():
         parser.error("use a positive segment duration aligned to 30 fps and a positive audio bitrate")
     if args.fixtures and (args.segment_ms != 2000 or args.stereo_kbps is not None):
         parser.error("segment duration and audio bitrate apply only when generating fixtures")
+    if args.hls_interleave is not None and (args.fixtures or args.hls_interleave < 0 or args.kinds != ["hls-fmp4"]):
+        parser.error("--hls-interleave requires --kinds hls-fmp4, a nonnegative value and generated media")
     if args.runs < 0 or args.workers < 1 or args.delay_us < 0 or args.manifest_delay_ms < 0:
         parser.error("invalid run count, worker count or delay")
     if args.http and args.progress:
@@ -513,9 +531,9 @@ def main():
     args.reference_response = args.reference_response or (args.response if args.reference else "whole")
     if args.reference_runtime and not args.reference:
         parser.error("--reference-runtime requires --reference")
-    if args.candidate_mux_option is not None and (
-            not args.reference or not re.fullmatch(r"[^=]+=.*", args.candidate_mux_option)):
-        parser.error("--candidate-mux-option requires --reference and NAME=VALUE")
+    for option in (args.reference_mux_option, args.candidate_mux_option):
+        if option is not None and (not args.reference or not re.fullmatch(r"[^=]+=.*", option)):
+            parser.error("mux options require --reference and NAME=VALUE")
     if args.reference_ffmpeg and (not args.reference_runtime or args.container != "matroska"):
         parser.error("--reference-ffmpeg requires --reference-runtime and Matroska output")
     network = (args.source_mbps, args.request_ms, args.connection_ms, args.manifest_delay_ms)
@@ -528,7 +546,8 @@ def main():
             source.mkdir()
             if args.prefer_avc:
                 args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
-            generate(args.ffmpeg, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps)
+            generate(args.ffmpeg, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps,
+                     args.hls_interleave)
         stock = None
         if args.reference_ffmpeg and any(k != "hls" for k in args.kinds):
             stock = stock_remuxes(args, root, source)
@@ -539,7 +558,7 @@ def main():
             if stream:
                 writer = csv.writer(stream)
                 labels = trace_labels(args) if args.startup else ("wall ms", "cpu ms")
-                writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps",
+                writer.writerow(("kind", "container", "workers", "segment ms", "stereo kbps", "hls interleave",
                                  "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "response", "mux option",
                                  *labels, "output bytes"))
@@ -549,10 +568,10 @@ def main():
                     for pair, values in enumerate(zip(*samples), 1):
                         for label, metrics in zip(("reference", "candidate"), values):
                             writer.writerow((kind, args.container, args.workers,
-                                             None if args.fixtures else args.segment_ms, args.stereo_kbps,
+                                             None if args.fixtures else args.segment_ms, args.stereo_kbps, args.hls_interleave,
                                              *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, args.response if label == "candidate" else args.reference_response,
-                                             args.candidate_mux_option if label == "candidate" else None,
+                                             args.candidate_mux_option if label == "candidate" else args.reference_mux_option,
                                              *metrics))
 
 

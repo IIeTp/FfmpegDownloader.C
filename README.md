@@ -48,6 +48,12 @@ With two builds, both use the same mode unless `--reference-response` overrides 
 For generated inputs, `--segment-ms 4000 --stereo-kbps 160` exercises four-second fragments
 and stereo AAC at 160 kbit/s. The default uses two-second segments and mono AAC. The
 30 fps generator accepts durations that correspond to a whole number of video frames.
+Use `--kinds hls-fmp4 --hls-interleave 4 --avc` to generate one fMP4 playlist with
+interleaved H.264 and AAC samples. A value of zero groups each track's samples.
+For clear H.264 with a common constant rate confirmed by 20 indexed DTS intervals,
+the reader can supply the missing rate before FFmpeg analyzes the streams. This applies
+to a single video stream or to video with one AAC stream whose first indexed packet
+precedes the end of that span. FFmpeg still checks stream parameters.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
 HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
 The transport may deliver one server write in several callbacks. The memory runner always uses 16 KiB.
@@ -93,6 +99,8 @@ python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference
     --candidate-mux-option cluster_size_limit=131072 --runs 7
 ```
 
+To compare two builds with the same cluster size, also pass
+`--reference-mux-option cluster_size_limit=131072` to the benchmark.
 Pass `--mux-option cluster_size_limit=131072` to the curl CLI to use that setting for one download.
 
 The trace report measures HLS and DASH planning from the first manifest operation.
