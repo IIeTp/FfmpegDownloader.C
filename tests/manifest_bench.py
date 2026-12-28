@@ -158,6 +158,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
                  "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms",
                  "peak storage MiB", "block reuses", "written by download %")
+HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
 def memory_peak(events):
@@ -181,6 +182,7 @@ def startup_times(path, kind, http=False):
     storage = []
     media_writes = []
     connections = []
+    first_request = None
     first_media = "1" if kind == "hls" else "2"  # skip the MP4 initialization resource
     with path.open(newline="") as stream:
         for event in csv.DictReader(stream):
@@ -205,6 +207,10 @@ def startup_times(path, kind, http=False):
                     last = max(last, stamp + int(event["wall_ns"]))
             elif name == "http.perform" and event.get("new_connections", "") != "":
                 connections.append(int(event["new_connections"]))
+                if event["input"] == "1" and event["segment"] == first_media:
+                    start = int(event["start_ns"])
+                    if first_request is None or start < first_request[0]:
+                        first_request = start, connections[-1], int(event["first_byte_us"] or -1)
             elif name == "transport.fetch" and int(event["segment"]):
                 start = int(event["start_ns"])
                 duration = int(event["wall_ns"])
@@ -245,12 +251,14 @@ def startup_times(path, kind, http=False):
                (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6,
                reserved / 1048576, reuses, 100 * early / written)
     if http:
-        metrics += (sum(connections) if connections and min(connections) >= 0 else -1,)
+        opens, ttfb = first_request[1:] if first_request else (-1, -1)
+        metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
+                    sum(connections) if connections and min(connections) >= 0 else -1)
     return metrics
 
 
 def trace_labels(args):
-    return TRACE_METRICS + (("new connections",) if args.http else ())
+    return TRACE_METRICS + (HTTP_METRICS if args.http else ())
 
 
 def run_order(pair):
@@ -358,6 +366,8 @@ def check_http_response(rows, kind, response):
         raise AssertionError(f"unexpected HTTP response for {response}: {codes}")
     if not published or set(published) != {"1" if response == "range" else "0"}:
         raise AssertionError(f"incorrect segment streaming mode for {response}")
+    request, = (row for row in events if row["operation"] == "http.perform")
+    return int(request["new_connections"]), int(request["first_byte_us"]) / 1000
 
 
 def benchmark(args, root, source, kind, base, stock):
@@ -440,7 +450,9 @@ def benchmark(args, root, source, kind, base, stock):
             if args.fixtures is None:
                 check_packet_sources(rows, kind)
                 if base:
-                    check_http_response(rows, kind, args.response)
+                    opens, ttfb = check_http_response(rows, kind, args.response)
+                    if opens not in (0, 1) or ttfb < 0 or metrics[-3:-1] != (opens, ttfb):
+                        raise AssertionError("incorrect first video request timing")
             if base:
                 calls = sum(e["operation"] == "http.perform" for e in rows)
                 if calls > args.workers and metrics[-1] >= calls:

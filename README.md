@@ -88,6 +88,12 @@ including trailer writes and rewrites. A callback spanning the end of the downlo
 as a later write. This measures output activity and can differ from the final file size.
 These times exclude CSV export. Separate metrics cover planning and the times from the
 manifest request to the first submitted packet and to the start of file publication.
+With HTTP, `first video connections` counts new connections opened by the first
+request for the first video media segment. Zero means no new connection was opened.
+`first video TTFB ms` measures time to the first response byte for that request.
+A value of -1 indicates unavailable data. The separate `new connections` count
+covers the entire run, including manifest requests.
+
 The report also shows segment throughput through the last
 download and up to publication, the remaining time after downloads, concurrent segment
 fetches and peak segment buffer allocation. Generated fMP4 fixtures place initialization before media.
