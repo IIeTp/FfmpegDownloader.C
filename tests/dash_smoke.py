@@ -1,6 +1,7 @@
 """Verify generated, unencrypted DASH over localhost against an FFmpeg remux."""
 
 import argparse
+import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -290,7 +291,18 @@ def check_dash(options, folder):
             compare_remux(options.ffprobe, offset, reference)
 
             periods = folder / "periods.mkv"
-            run(options.cli, periods, "--dash", f"{base_url}/periods.mpd", "--video-only", "--video-id", "templated", env=env)
+            trace = folder / "periods.csv"
+            run(options.cli, periods, "--dash", f"{base_url}/periods.mpd", "--video-only", "--video-id", "templated",
+                env=dict(env, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1") if options.profile else env)
+            if options.profile:
+                # Each demuxer starts at byte zero. The same initialization bytes
+                # and fragments appear twice, but the plan ordinals keep advancing.
+                with trace.open(newline="") as stream:
+                    writes = [e for e in csv.DictReader(stream) if e["operation"] == "ffmpeg.write"]
+                expected = [n for n in (2, 3, 4, 6, 7, 8) for _ in range(4)]
+                positions = [int(e["demux_position"]) for e in writes]
+                if [int(e["segment"]) for e in writes] != expected or positions[:12] != positions[12:]:
+                    raise AssertionError("incorrect packet source across DASH periods")
 
             def packets(path):
                 return json.loads(run(options.ffprobe, "-v", "error", "-select_streams", "v:0",
@@ -318,6 +330,7 @@ def check_dash(options, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True, help="Path to ffmpeg-downloader")
+    parser.add_argument("--profile", action="store_true")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     options = parser.parse_args()

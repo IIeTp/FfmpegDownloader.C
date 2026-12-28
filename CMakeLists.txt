@@ -342,7 +342,8 @@ if(BUILD_TESTING)
         endif()
         if(FMD_MPD_INCLUDE)
             add_test(NAME dash-smoke COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/dash_smoke.py"
-                --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}")
+                --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                ${profile_test_option})
             list(APPEND curl_tests dash-smoke)
         endif()
         list(APPEND media_tests ${curl_tests})

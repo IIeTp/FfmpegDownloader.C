@@ -32,6 +32,9 @@ struct fmd_buffer {
 
 struct fmd_ready_segment {
     struct fmd_buffer published;
+#ifdef FMD_PROFILE
+    uint64_t io_start; /* Logical AVIO offset, set and used only by the input reader. */
+#endif
     uint64_t body_length;
     int64_t end_ticks;
     size_t order;

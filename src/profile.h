@@ -21,8 +21,9 @@ struct fmd_scope fmd_profile_enter(const char *name, const char *function, struc
 void fmd_profile_leave(struct fmd_scope *scope);
 void fmd_profile_values(struct fmd_scope scope, uint64_t bytes, int status);
 void fmd_profile_attempt(struct fmd_scope scope, uint64_t offset, unsigned int response);
+void fmd_profile_source(struct fmd_scope scope, size_t segment, size_t track);
 void fmd_profile_packet(struct fmd_scope scope, size_t track, int64_t pts, int64_t dts, int64_t duration,
-                        int num, int den);
+                        int num, int den, int64_t position);
 
 static inline size_t fmd_profile_index(const size_t *indices, size_t index)
 {
@@ -34,8 +35,9 @@ static inline size_t fmd_profile_index(const size_t *indices, size_t index)
         fmd_profile_enter((label), __func__, (struct fmd_owner){__VA_ARGS__})
 #define FMD_VALUES(bytes, status) fmd_profile_values(fmd_scope_, (bytes), (status))
 #define FMD_ATTEMPT(offset, response) fmd_profile_attempt(fmd_scope_, (offset), (response))
-#define FMD_PACKET(track, packet, base) \
-    fmd_profile_packet(fmd_scope_, (track), (packet)->pts, (packet)->dts, (packet)->duration, (base).num, (base).den)
+#define FMD_PACKET(track, packet, base, position) \
+    fmd_profile_packet(fmd_scope_, (track), (packet)->pts, (packet)->dts, (packet)->duration, \
+                       (base).num, (base).den, (position))
 #else
 #define fmd_profile_start() ((void)0)
 #define FMD_SCOPE(...) ((void)0)

@@ -18,7 +18,7 @@ struct fmd_event {
     int status;
     enum { BASIC, PACKET, HTTP, ATTEMPT } detail;
     union {
-        struct { int64_t pts, dts, duration; int num, den; } packet;
+        struct { int64_t pts, dts, duration; int num, den; int64_t position; } packet;
         struct { uint64_t offset; unsigned int response; } attempt;
         int64_t http[6];
     };
@@ -117,7 +117,7 @@ static void export_profile(void)
               "pts,dts,duration,time_base_num,time_base_den,lookup_us,connect_us,tls_us,first_byte_us,total_us,new_connections,"
               "user_us,system_us,minor_faults,major_faults,voluntary_switches,involuntary_switches,"
               "input_blocks,output_blocks,peak_rss_start_bytes,peak_rss_end_bytes,trace_bytes,trace_limit_bytes,"
-              "accepted_offset,http_status\n", file);
+              "accepted_offset,http_status,demux_position\n", file);
     for (struct page *p = first, *next; p != NULL; p = next) {
         next = p->previous;
         for (size_t i = 0; file != NULL && i < p->count; ++i) {
@@ -145,6 +145,9 @@ static void export_profile(void)
                 fprintf(file, ",%" PRIu64 ",%u", e->attempt.offset, e->attempt.response);
             else
                 fputs(",,", file);
+            fputc(',', file);
+            if (e->detail == PACKET && e->packet.position >= 0)
+                fprintf(file, "%" PRId64, e->packet.position);
             fputc('\n', file);
         }
         free(p);
@@ -263,8 +266,16 @@ void fmd_profile_attempt(struct fmd_scope scope, uint64_t offset, unsigned int r
     }
 }
 
+void fmd_profile_source(struct fmd_scope scope, size_t segment, size_t track)
+{
+    if (scope.event != NULL) {
+        scope.event->owner.segment = segment;
+        scope.event->owner.track = track;
+    }
+}
+
 void fmd_profile_packet(struct fmd_scope scope, size_t track, int64_t pts, int64_t dts, int64_t duration,
-                        int num, int den)
+                        int num, int den, int64_t position)
 {
     struct fmd_event *e = scope.event;
     if (e == NULL)
@@ -272,7 +283,7 @@ void fmd_profile_packet(struct fmd_scope scope, size_t track, int64_t pts, int64
     e->owner.track = track;
     if (packets) {
         e->detail = PACKET;
-        e->packet = (typeof(e->packet)){pts, dts, duration, num, den};
+        e->packet = (typeof(e->packet)){pts, dts, duration, num, den, position};
     }
 }
 

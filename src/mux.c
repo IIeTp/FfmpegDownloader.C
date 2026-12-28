@@ -68,6 +68,10 @@ struct cue_list {
 
 struct mux_packet {
     AVPacket *packet;
+#ifdef FMD_PROFILE
+    size_t segment;
+    int64_t demux_position;
+#endif
     AVRational time_base;
     int64_t queue_time;
     int64_t clock_us;
@@ -90,6 +94,9 @@ struct mux_input {
     size_t first_track_index;
     size_t av_track_count;
     size_t next_segment;
+#ifdef FMD_PROFILE
+    size_t epoch_first;
+#endif
     size_t epoch_end;
     uint64_t position;
     int64_t epoch_start_us;
@@ -228,6 +235,9 @@ static int acquire_payload(struct mux_input *input, bool wait)
         return 0;
     }
     input->segment_started = true;
+#ifdef FMD_PROFILE
+    input->session->inputs[input->input_index].segments[input->next_segment].io_start = input->position;
+#endif
     input->transform_segment = false;
     if (input->block == NULL) {
         return 0;
@@ -568,6 +578,9 @@ static int open_epoch(struct mux_input *input)
         ++end;
     }
     input->first_epoch = first == 0;
+#ifdef FMD_PROFILE
+    input->epoch_first = first;
+#endif
     input->epoch_end = end;
     input->position = 0;
     input->relocate_offsets = type == FMD_INPUT_FMP4;
@@ -1025,7 +1038,8 @@ static int unique_cue(struct mux_input *input, int track)
 static int prepare_packet(struct mux_input *input, int track_index, AVRational source_base)
 {
     AVPacket *packet = input->pending.packet;
-    FMD_SCOPE("packet.prepare", .track = fmd_profile_index(input->session->track_indices, track_index));
+    FMD_SCOPE("packet.prepare", .track = fmd_profile_index(input->session->track_indices, track_index),
+              .segment = input->pending.segment);
     FMD_VALUES(packet->size, 0);
     struct mux_track *track = &input->tracks[track_index];
     int64_t timestamp = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
@@ -1108,6 +1122,31 @@ static int prepare_packet(struct mux_input *input, int track_index, AVRational s
     return 0;
 }
 
+#ifdef FMD_PROFILE
+/* AVPacket.pos names a source position, not necessarily every byte of a
+ * packet. FFmpeg buffers and reorders packets, so use the logical AVIO
+ * boundaries of this demux context rather than the most recent read. */
+static size_t packet_segment(const struct mux_input *input, int64_t position)
+{
+    if (position < 0 || (uint64_t)position >= input->position ||
+        (!input->relocate_offsets && input->epoch_format != FMD_INPUT_MPEGTS)) {
+        return 0;
+    }
+    const struct fmd_ready_segment *segments = input->session->inputs[input->input_index].segments;
+    size_t first = input->epoch_first;
+    size_t end = input->next_segment + (input->segment_started ? 1u : 0u);
+    while (first < end) {
+        size_t mid = first + (end - first) / 2;
+        if (segments[mid].io_start <= (uint64_t)position) {
+            first = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    return first > input->epoch_first ? first : 0; /* one-based */
+}
+#endif
+
 static int read_pending(struct mux_input *input)
 {
     struct fmd_session *session = input->session;
@@ -1117,6 +1156,17 @@ static int read_pending(struct mux_input *input)
             FMD_SCOPE("ffmpeg.read");
             result = av_read_frame(input->format, input->pending.packet);
             FMD_VALUES(result < 0 ? 0 : input->pending.packet->size, result);
+#ifdef FMD_PROFILE
+            if (result >= 0 && fmd_scope_.event != NULL) {
+                int stream = input->pending.packet->stream_index;
+                int track = stream >= 0 && (unsigned int)stream < input->stream_map_count ?
+                    input->stream_map[stream] : -1;
+                input->pending.demux_position = input->pending.packet->pos;
+                input->pending.segment = packet_segment(input, input->pending.demux_position);
+                fmd_profile_source(fmd_scope_, input->pending.segment,
+                                   track >= 0 ? fmd_profile_index(session->track_indices, (size_t)track) : 0);
+            }
+#endif
         }
         if (input->read_error < 0) {
             return input->read_error;
@@ -1525,8 +1575,9 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
         int result;
         {
             FMD_SCOPE("ffmpeg.write", .input = fmd_profile_index(session->input_indices,
-                                                                 plan->tracks[track_index].input_index));
-            FMD_PACKET(fmd_profile_index(session->track_indices, track_index), packet, time_base);
+                                                                 plan->tracks[track_index].input_index),
+                      .segment = next->segment);
+            FMD_PACKET(fmd_profile_index(session->track_indices, track_index), packet, time_base, next->demux_position);
 #ifdef FMD_PROFILE
             int submitted = packet->size; /* FFmpeg takes ownership even on failure. */
 #endif

@@ -71,8 +71,10 @@ python3 tools/profile_report.py run.csv --segment 0 1 --trace timeline.json
 ```
 
 The report uses zero-based input, segment ordinal and track indices. CSV indices start at one
-and zero means unknown. A packet can span reads, so segment attribution is limited to known
-byte transfers. Thread times overlap. Self time excludes nested events on the same thread.
+and zero means unknown. For MPEG-TS and MP4, a packet is linked to the segment containing
+FFmpeg's reported source position within that demux context. This locates the start of the
+packet or PES, even if the reader has advanced. Packets may span segments. Missing positions
+stay unassigned. Thread times overlap. Self time excludes nested events on the same thread.
 For each segment, `transport.fetch` reports the HTTP status when supplied, bytes accepted during
 that call and the previously accepted offset relative to the segment. `transfer.attempt` includes
 response validation. `wait.retry` measures actual backoff, summed across workers in the report.

@@ -99,6 +99,7 @@ def pipeline_activity(intervals):
 @dataclass
 class Track:
     count: int = 0
+    located: int = 0
     size: int = 0
     end: int = 0
     longest_gap: int = 0
@@ -115,6 +116,7 @@ class Track:
             self.gap_start = self.end
         self.end = event["end"]
         self.count += 1
+        self.located += event["segment"] > 0
         self.size += event["bytes"]
         self.failures += event["status"] < 0
         if event["dts"] not in ("", -(1 << 63)) and event["time_base_den"]:
@@ -128,6 +130,7 @@ class Track:
     def describe(self, index):
         print(f"Track {index}: {self.count} packets, {self.size} bytes, {self.failures} write errors, "
               f"max submission gap {self.longest_gap / 1e6:.3f} ms at {self.gap_start / 1e6:.3f} ms")
+        print(f"  Source segment known for {self.located}/{self.count} packets")
         if self.first_dts is not None:
             print(f"  DTS {self.first_dts:.6f} -> {self.last_dts:.6f} s, {self.regressions} backwards")
 
@@ -177,6 +180,10 @@ def report(args, trace):
             moments["first packet I/O"] = min(moments.get("first packet I/O", start), start)
         if name == "ffmpeg.write":
             tracks[e["track"] - 1].submit(e)
+            if owner[1] >= 0:
+                s = segments[owner]
+                s["first_submit"] = min(s.get("first_submit", start), start)
+                s["last_submit"] = max(s.get("last_submit", start), start)
         if name == "transfer.attempt" and e["status"]:
             failures += 1
         if name == "wait.retry":
@@ -226,6 +233,12 @@ def report(args, trace):
     for e in sorted(selected, key=lambda event: event["start_ns"]):
         detail = (f"  HTTP={e['http_status']} accepted_offset={e['accepted_offset']}"
                   if e.get("accepted_offset", "") != "" else "")
+        if e["track"]:
+            detail += f"  track={e['track'] - 1}"
+        if e.get("demux_position", "") != "":
+            detail += f"  pos={e['demux_position']}"
+        if e["time_base_den"]:
+            detail += f"  pts={e['pts']} dts={e['dts']} time_base={e['time_base_num']}/{e['time_base_den']}"
         print(f"{e['start_ns'] / 1e6:10.3f} ms  {e['thread']:3}  {e['operation']:24} {e['wall_ns'] / 1e3:10.2f} us"
               f"  bytes={e['bytes']} status={e['status']}{detail}")
     milestones = sorted(moments.items(), key=lambda item: item[1])
@@ -292,6 +305,12 @@ def report(args, trace):
             if early:
                 print(f"  {len(early)} segments read before fetch returned, "
                       f"median overlap {median(early) / 1e6:.3f} ms")
+            submitted = [s for s in rows if "first_submit" in s and "fetch_end" in s]
+            if submitted:
+                ahead = sum(s["first_submit"] < s["fetch_end"] for s in submitted)
+                last = [(s["last_submit"] - s["fetch_end"]) / 1e6 for s in submitted]
+                print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
+                      f"median last submission minus fetch end {median(last):.3f} ms")
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
         if "wait" in s:
             print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms")

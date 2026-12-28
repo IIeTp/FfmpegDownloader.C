@@ -1,6 +1,7 @@
 """Benchmark manifest resolution, memory transport, demux, remux and publication."""
 
 import argparse
+from collections import Counter, defaultdict
 import csv
 from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -224,6 +225,42 @@ def stock_remuxes(args, root, source):
     return outputs
 
 
+def check_packet_sources(rows, kind):
+    """Reconstruct AVIO boundaries independently for the continuous generated fixtures."""
+    sizes = defaultdict(dict)
+    for event in rows:
+        if event["operation"] == "download.segment":
+            sizes[event["input"]][int(event["segment"])] = int(event["bytes"])
+    intervals = {}
+    for index, parts in sizes.items():
+        offset = 0
+        for segment, size in sorted(parts.items()):
+            intervals[index, segment] = offset, offset + size
+            offset += size
+    counts = defaultdict(Counter)
+    for e in rows:
+        operation = e["operation"]
+        if operation not in ("ffmpeg.read", "packet.prepare", "ffmpeg.write") or int(e["status"]) < 0:
+            continue
+        segment = int(e["segment"])
+        counts[operation][e["input"], e["track"], segment] += 1
+        if operation != "ffmpeg.write":
+            continue
+        if not int(e["track"]):
+            raise AssertionError("packet not mapped to its output track")
+        if kind == "hls" and not e["demux_position"]:
+            if segment:
+                raise AssertionError("attributed a packet without a known TS position")
+            continue
+        if not segment or not e["demux_position"]:
+            raise AssertionError("missing packet source")
+        start, end = intervals[e["input"], segment]
+        if not start <= int(e["demux_position"]) < end:
+            raise AssertionError("packet attributed to the wrong segment")
+    if not counts["ffmpeg.write"] or not counts["ffmpeg.read"] == counts["packet.prepare"] == counts["ffmpeg.write"]:
+        raise AssertionError("packet sources changed across the demux-to-mux handoff")
+
+
 def benchmark(args, root, source, kind, base, stock):
     files = files_for(source, kind)
     extension = "mkv" if args.container == "matroska" else "mp4"
@@ -288,6 +325,8 @@ def benchmark(args, root, source, kind, base, stock):
                 if "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate AVC fixture did not use the fragment index")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
+            if args.fixtures is None:
+                check_packet_sources(rows, kind)
             if base:
                 calls = sum(e["operation"] == "http.perform" for e in rows)
                 if calls > args.workers and metrics[-1] >= calls:
@@ -300,7 +339,8 @@ def benchmark(args, root, source, kind, base, stock):
             for key in ("download.segment", "io.copy", "ffmpeg.write", "Track 0:", "Track 1:", " 0 bytes outstanding",
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
-                        "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:"):
+                        "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
+                        "Source segment known for"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"
