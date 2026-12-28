@@ -21,13 +21,15 @@ from smoke import compare_remux, probe, run
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
-             *, codec=None, transport_stream=True):
+             *, codec=None, transport_stream=True, b_frames=None):
     duration = f"{segment_ms / 1000:g}"
     source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30",
               "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
               "-threads:v", "2", "-g", str(segment_ms * 30 // 1000), "-c:a", "aac"]
     if codec != "av1":
-        source.extend(["-bf", "3" if codec == "hevc" else "0"])
+        if b_frames is None:
+            b_frames = 3 if codec == "hevc" else 0
+        source.extend(["-bf", str(b_frames)])
     if stereo_kbps:
         source.extend(["-ac:a", "2", "-b:a", f"{stereo_kbps}k"])
     if codec == "av1":
@@ -406,8 +408,7 @@ def video_info(ffprobe, path):
                "-show_data_hash", "sha256", "-of", "csv=p=0", path).strip()
 
 
-def stock_remuxes(args, root, source):
-    """Make independent timing references for the generated two-track fMP4 corpus."""
+def stock_fmp4_inputs(root, source):
     inputs = []
     combined = (source / "combined-init.m4s").is_file()
     for index in range(1 if combined else 2):
@@ -421,13 +422,39 @@ def stock_remuxes(args, root, source):
                 with part.open("rb") as stream:
                     shutil.copyfileobj(stream, target)
         inputs.extend(["-i", complete])
+    return inputs, "0:a:0" if combined else "1:a:0"
+
+
+def stock_ts_input(root, source):
+    """Keep playlist order even for unpadded names such as playlist10.ts."""
+    segments = {path.name: path for path in source.glob("*.ts")}
+    entries = [line.strip() for line in (source / "playlist.m3u8").read_text(encoding="utf-8").splitlines()
+               if line.strip() and not line.startswith("#")]
+    if not entries or any(name not in segments for name in entries):
+        raise ValueError("the stock TS check requires a generated playlist of local .ts files")
+    complete = root / "stream.ts"
+    with complete.open("xb") as target:
+        for name in entries:
+            with segments[name].open("rb") as stream:
+                shutil.copyfileobj(stream, target)
+    return complete
+
+
+def stock_remuxes(args, root, source, transport_stream=False):
+    """Make independent timing references for the generated two-track corpus."""
+    # Match the downloader's nonseekable MPEG-TS demuxer. Prepare once, outside timing.
+    transport = stock_ts_input(root, source) if transport_stream else None
+    if transport:
+        inputs, audio = ["-f", "mpegts", "-i", "pipe:0"], "0:a:0"
+    else:
+        inputs, audio = stock_fmp4_inputs(root, source)
     outputs = []
     for index, executable in enumerate((args.reference_ffmpeg, args.ffmpeg)):
-        output = root / f"stock-{index}.mkv"
-        run(executable, "-nostdin", "-v", "error", "-copyts", *inputs, "-map", "0:v:0",
-            "-map", "0:a:0" if combined else "1:a:0",
-            "-c", "copy", "-avoid_negative_ts", "make_zero", "-flush_packets", "1",
-            "-max_interleave_delta", "10000000", output)
+        output = root / f"stock-{'ts' if transport_stream else 'mp4'}-{index}.mkv"
+        with (transport.open("rb") if transport else nullcontext()) as stdin:
+            run(executable, "-nostdin", "-v", "error", "-copyts", *inputs, "-map", "0:v:0", "-map", audio,
+                "-c", "copy", "-avoid_negative_ts", "make_zero", "-flush_packets", "1",
+                "-max_interleave_delta", "10000000", output, stdin=stdin)
         outputs.append(output)
     # AAC encoder delay can shift timestamps and change the last packet duration
     # between FFmpeg releases. Still require byte-identical samples in the same order.
@@ -550,7 +577,7 @@ def benchmark(args, root, source, kind, base, stock):
                     raise AssertionError(f"segment concurrency exceeded {workers} workers")
                 samples[i].append((*metrics, out.stat().st_size))
         if not cycle or cycle == args.runs:
-            if stock and kind != "hls":
+            if stock:
                 for actual, expected in zip(outputs, stock):
                     compare_remux(args.ffprobe, actual, expected)
             else:
@@ -562,6 +589,14 @@ def benchmark(args, root, source, kind, base, stock):
                                 "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", outputs[1]).strip()
                     if rates != "30/1,30/1":
                         raise AssertionError(f"generated 30 fps video changed rate to {rates}")
+                # FFmpeg releases can write distinct HEVC configuration records.
+                # Require each to match the corresponding stock muxer exactly.
+                if stock:
+                    for actual, expected in zip((previous, current), stock):
+                        original = video_info(args.ffprobe, expected)
+                        if actual != original:
+                            raise AssertionError(f"video metadata differs from {expected.name}: {actual!r} != {original!r}")
+                    previous, current = (value.partition(",SHA256:")[0] for value in (previous, current))
                 if previous != current:
                     raise AssertionError(f"video metadata changed: {previous!r} -> {current!r}")
         if not cycle and args.profile:
@@ -717,7 +752,7 @@ def main():
     parser.add_argument("--reference", type=Path, help="another manifest-memory build, default: full response mode")
     parser.add_argument("--reference-runtime", type=Path, help="FFmpeg shared library directory for --reference")
     parser.add_argument("--reference-ffmpeg", type=Path,
-                        help="check generated fMP4 to MKV timestamps against each version's stock CLI")
+                        help="check generated fMP4 and TS to MKV timestamps against each version's stock CLI")
     parser.add_argument("--samples", type=Path, help="save raw paired measurements in a new CSV file")
     parser.add_argument("--http", action="store_true", help="use the curl CLI and a loopback origin")
     parser.add_argument("--response", choices=["range", "whole", "untagged"],
@@ -736,6 +771,7 @@ def main():
     parser.add_argument("--segment-ms", type=int, default=2000,
                         help="generated segment length in milliseconds, aligned to 30 fps")
     parser.add_argument("--stereo-kbps", type=int, help="generate stereo AAC at this bitrate in kbit/s")
+    parser.add_argument("--b-frames", type=int, help="maximum consecutive B-frames in generated video except AV1")
     parser.add_argument("--hls-interleave", type=int, metavar="N",
                         help="generate one HLS fMP4 input with video and audio, using FFmpeg frag_interleave=N")
     parser.add_argument("--size", default="640x360")
@@ -771,6 +807,8 @@ def main():
         args.kinds = ["hls-fmp4", "dash"] if args.codec == "av1" else ["hls", "hls-fmp4", "dash"]
     if args.codec == "av1" and "hls" in args.kinds:
         parser.error("--av1 generates only fMP4, use --kinds hls-fmp4 dash")
+    if args.b_frames is not None and (args.b_frames < 0 or args.fixtures or args.codec == "av1"):
+        parser.error("--b-frames requires a nonnegative value and generated video other than AV1")
     if args.runner_timeout <= 0:
         parser.error("--runner-timeout must be a positive number of seconds")
     if args.segment_ms <= 0 or args.segment_ms * 30 % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
@@ -819,10 +857,13 @@ def main():
                     print(f"{args.codec} fixtures need FFmpeg with {required} ({variable})", file=sys.stderr)
                     sys.exit(77)
             generate(encoder, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps,
-                     args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds)
-        stock = None
-        if args.reference_ffmpeg and any(k != "hls" for k in args.kinds):
-            stock = stock_remuxes(args, root, source)
+                     args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds, b_frames=args.b_frames)
+        stock_ts = stock_mp4 = None
+        if args.reference_ffmpeg:
+            if "hls" in args.kinds:
+                stock_ts = stock_remuxes(args, root, source, transport_stream=True)
+            if any(kind != "hls" for kind in args.kinds):
+                stock_mp4 = stock_remuxes(args, root, source)
         server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms,
                        args.connection_ms, args.source_chunk_kib)
         with (server if args.http else nullcontext()) as base, \
@@ -830,18 +871,18 @@ def main():
             if stream:
                 writer = csv.writer(stream)
                 labels = sample_labels(args)
-                writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave",
+                writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave", "b-frames",
                                  "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
                                  *labels, "output bytes"))
             for kind in args.kinds:
-                samples = benchmark(args, root, source, kind, base, stock)
+                samples = benchmark(args, root, source, kind, base, stock_ts if kind == "hls" else stock_mp4)
                 if stream:
                     for pair, values in enumerate(zip(*samples), 1):
                         for index, (label, metrics) in enumerate(zip(("reference", "candidate"), values)):
                             writer.writerow((kind, args.container, args.workers if index else args.reference_workers,
                                              int(args.progress), None if args.fixtures else args.segment_ms,
-                                             args.stereo_kbps, args.hls_interleave,
+                                             args.stereo_kbps, args.hls_interleave, args.b_frames,
                                              *network, args.source_chunk_kib, args.delay_us,
                                              pair, label, run_order(pair).index(index) + 1,
                                              args.response if label == "candidate" else args.reference_response,

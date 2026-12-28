@@ -11,9 +11,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def run(*args, cwd=None, env=None, expect_success=True, expected_status=None, timeout=60):
+def run(*args, cwd=None, env=None, expect_success=True, expected_status=None, timeout=60, stdin=None):
     result = subprocess.run(
-        args, cwd=cwd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout
+        args, cwd=cwd, env=env, stdin=stdin, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout
     )
     if (result.returncode == 0) != expect_success:
         raise AssertionError(

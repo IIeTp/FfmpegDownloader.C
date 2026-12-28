@@ -106,11 +106,18 @@ directory. A single executable built for both ABIs can be used as both runners. 
 `ffprobe` checks both outputs. Use the same filesystem and Release builds with tracing disabled
 for wall and CPU comparisons. `--samples` writes all measured pairs to a new CSV.
 
-FFmpeg releases can handle AAC priming differently. For the generated fMP4 fixtures
+FFmpeg releases can handle AAC priming differently. For generated fMP4 and MPEG-TS fixtures
 remuxed to Matroska, supply `--reference-ffmpeg /path/to/old/ffmpeg` along with
 `--reference-runtime` and `--ffmpeg /path/to/current/ffmpeg` to validate each output
 against its own stock FFmpeg remux. This checks exact timestamps and durations within
-each version and packet hashes across versions. The default compares outputs directly.
+each version and packet hashes across versions. Video metadata, including the codec
+configuration hash, must match each release's stock remux. The configuration hash
+can differ between releases, as with HEVC from MPEG-TS. For MPEG-TS the benchmark joins the
+local segments in playlist order outside the timed runs and uses FFmpeg's nonseekable
+pipe input. The default compares outputs directly.
+The `manifest-ts-timing` test checks one and 20 workers against the local FFmpeg
+with `--kinds hls --prefer-avc --b-frames 3 --stereo-kbps 192`. The `--b-frames`
+option sets the maximum number of consecutive B-frames in generated video except AV1.
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.

@@ -322,6 +322,12 @@ if(BUILD_TESTING)
                 --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                 --runs 0 --seconds 6 --size 320x180 --progress --prefer-avc --kinds ${bench_kinds} ${profile_test_option})
             list(APPEND media_tests manifest-memory)
+            add_test(NAME manifest-ts-timing COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
+                --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}"
+                --reference-workers 1 --workers 20 --runs 0 --prefer-avc --kinds hls
+                --seconds 8 --size 480x270 --b-frames 3 --stereo-kbps 192)
+            list(APPEND media_tests manifest-ts-timing)
             if(FMD_PROFILE)
                 add_test(NAME manifest-interleaved COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                     --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
