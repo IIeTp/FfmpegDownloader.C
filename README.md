@@ -147,6 +147,12 @@ The `written by download %` column counts the share of staging bytes written by 
 of the last segment download. It counts writes from the first packet submission onward,
 including trailer writes and rewrites. A callback spanning the end of the download counts
 as a later write. This measures output activity and can differ from the final file size.
+`written at half %` gives the same share at the first receive callback that brings
+the total to at least half the incoming segment bytes. This includes initialization
+data, retries and all inputs. Callbacks count at entry. The `midpoint lag ms` column
+shows how much later the write callbacks reach half their total bytes. A negative
+value means that the output reached its midpoint first. If receipt times are missing,
+both columns show -1. The trace report also shows this comparison with `--by-concurrency`.
 These times exclude CSV export. Separate metrics cover planning and the times from the
 manifest request to the first submitted packet and to the start of file publication.
 With HTTP, `first video connections` counts new connections opened by the first

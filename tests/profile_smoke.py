@@ -12,9 +12,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (events, manifest_activity, mean_capacity, packet_delay, pipeline_activity, QueueStats, read_ahead,
-                            ReaderBatches, receive_rates, split_waits, StagingWrites, startup_delivery, tail_activity,
-                            unread_payloads, wait_delivery)
+from profile_report import (delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay, pipeline_activity,
+                            QueueStats, read_ahead, ReaderBatches, receive_rates, split_waits, StagingWrites,
+                            startup_delivery, tail_activity, unread_payloads, wait_delivery)
 from manifest_bench import (check_source_activity, http_usage, paired_timing, run_order, sample_labels, SourceActivity,
                             SOURCE_METRICS, startup_times, video_connections)
 
@@ -104,7 +104,8 @@ def check_startup(path):
                 "window wait ms": 0.5, "mean free slots": -1, "peak pending media": -1, "new connections": -1,
                 "before own fetch %": 100, "after last fetch %": 0, "max write gap ms": -1,
                 "pre-packet bytes": -1, "unread at packet %": -1,
-                "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0}
+                "tail packet wait ms": 0, "tail trailer ms": 0, "tail shutdown ms": 0,
+                "written at half %": -1, "midpoint lag ms": -1}
     for key, value in expected.items():
         if result[key] != value:
             raise AssertionError(f"wrong legacy startup metric {key} {result[key]}")
@@ -163,6 +164,10 @@ def check_startup(path):
     received = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     if received["pre-packet bytes"] != 1500 or received["unread at packet %"] != 50:
         raise AssertionError("incorrect delivery before first packet")
+    # Half of 4500 bytes arrives at 1.6 ms, including input 2. The only
+    # staging write starts at 2.5 ms and completes at 4.5 ms.
+    if received["written at half %"] != 0 or received["midpoint lag ms"] != 2.9:
+        raise AssertionError("incorrect staging activity at half of the incoming bytes")
     path.write_text(sample.replace("2,buffer.alloc", early + "2,buffer.alloc") + footer)
     if dict(zip(labels, startup_times(path, "hls", True), strict=True)) != received:
         raise AssertionError("startup delivery depends on thread order")
@@ -354,6 +359,20 @@ def check_rates():
     if lines[1:] != ["  1 active for 4.000 ms, 3000 bytes, 0.750 MB/s",
                      "  2 active for 4.000 ms, 12000 bytes, 3.000 MB/s"]:
         raise AssertionError(lines)
+
+
+def check_midpoint():
+    # Half of nine bytes is reached by the fifth. The arrival order in
+    # the file is arbitrary. Include completed writes exactly at that time.
+    arrival = [(50, 2), (10, 4), (30, 3)]
+    if delivery_midpoint(arrival, [(20, 1), (30, 2), (40, 7)]) != (30, 10):
+        raise AssertionError("incorrect write share at halfway")
+    if delivery_midpoint(arrival, [(20, 5), (30, 2), (40, 3)]) != (70, -10):
+        raise AssertionError("an early output midpoint should give a negative lag")
+    if delivery_midpoint([(10, 2), (50, 2)], [(10, 1), (20, 1)]) != (50, 0):
+        raise AssertionError("exact midpoint should count immediately")
+    if delivery_midpoint([], [(10, 1)]) is not None or delivery_midpoint(arrival, [(10, 0)]) is not None:
+        raise AssertionError("missing input or output should have no midpoint")
 
 
 def check_wait_delivery():
@@ -585,6 +604,7 @@ def main():
     check_read_ahead()
     check_manifest()
     check_rates()
+    check_midpoint()
     check_wait_delivery()
     check_startup_delivery()
     check_concurrency()

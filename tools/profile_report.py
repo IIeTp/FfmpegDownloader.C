@@ -206,6 +206,26 @@ def receive_rates(transfers, receipts):
         print(f"  {amounts[0]} bytes outside timed fetch intervals")
 
 
+def delivery_midpoint(receipts, writes):
+    """Return write share (%) at half the incoming bytes and signed midpoint lag (ns)."""
+    def halfway(events, size):
+        remaining = (size + 1) // 2
+        for stamp, count in events:
+            remaining -= count
+            if remaining <= 0:
+                return stamp
+
+    incoming = sorted(receipts)
+    received = sum(size for _, size in incoming)
+    written = sum(size for _, size in writes)
+    if not received or not written:
+        return None
+    # Workers export in thread order. Writes all come from the mux thread.
+    cutoff = halfway(incoming, received)
+    early = sum(size for end, size in writes if end <= cutoff)
+    return 100 * early / written, halfway(writes, written) - cutoff
+
+
 def wait_delivery(receipts, waits):
     """Split bytes received on a blocked input by the ordinal its reader needs."""
     timelines = {}
@@ -799,6 +819,11 @@ def report(args, trace):
     pipeline_activity(intervals, transfers, last_dispatch)
     receive_rates(transfers, receipts)
     startup_delivery(receipts, segments, moments.get("ffmpeg.write"))
+    if args.by_concurrency:
+        midpoint = delivery_midpoint(chain.from_iterable(receipts.values()), media_writes)
+        if midpoint is not None:
+            share, lag = midpoint
+            print(f"Staging at half of received bytes: {share:.2f}% written, midpoint lag {lag / 1e6:.3f} ms")
     queue_stats.describe()
     for index, counts in sorted(batches.items()):
         counts.describe(index)

@@ -19,6 +19,9 @@ from types import SimpleNamespace
 
 from smoke import compare_remux, probe, run
 
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from profile_report import delivery_midpoint
+
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
              *, codec=None, transport_stream=True, b_frames=None):
@@ -228,7 +231,8 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "peak storage MiB", "block reuses", "written by download %", "video wait ms",
                  "window wait ms", "mean free slots", "peak pending media", "tail output I/O ms",
                  "before own fetch %", "after last fetch %", "max write gap ms",
-                 "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms")
+                 "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms",
+                 "written at half %", "midpoint lag ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -302,12 +306,14 @@ def startup_times(path, kind, http=False):
                 peak_pending = max(peak_pending, int(event[col.pending_media]))
             if name in ("io.copy", "download.receive"):
                 segment = event[col.segment]
-                if event[col.input] != "1" or segment == "0":
+                if segment == "0":
                     continue
                 stamp = int(event[col.start_ns])
                 if name == "download.receive":
-                    if "ffmpeg.write" not in times or stamp < times["ffmpeg.write"]:
-                        receipts.append((stamp, segment, int(event[col.bytes])))
+                    video_segment = segment if event[col.input] == "1" else None
+                    receipts.append((stamp, video_segment, int(event[col.bytes])))
+                    continue
+                if event[col.input] != "1":
                     continue
                 if segment not in first_copies or first_copies[segment] > stamp:
                     first_copies[segment] = stamp
@@ -389,10 +395,12 @@ def startup_times(path, kind, http=False):
     first_packet = times["ffmpeg.write"]
     delivered = unread = 0
     for stamp, segment, size in receipts:
-        if stamp < first_packet:
+        if segment is not None and stamp < first_packet:
             delivered += size
             if first_copies.get(segment, first_packet) >= first_packet:
                 unread += size
+    midpoint = delivery_midpoint(((stamp, size) for stamp, _, size in receipts),
+                                 [(end, size) for _, end, size in writes if size])
     located = before = after = 0
     for segment, stamp, size in packets:
         if segment in fetch_ends:
@@ -412,6 +420,7 @@ def startup_times(path, kind, http=False):
                100 * before / located if located else -1, 100 * after / located if located else -1, longest_gap,
                delivered or -1, 100 * unread / delivered if delivered else -1,
                tail_ms(tail_spans["wait.packet"]), tail_ms(tail_spans["ffmpeg.trailer"]), tail_ms(tail_spans["download.finish"]))
+    metrics += (midpoint[0], midpoint[1] / 1e6) if midpoint else (-1, -1)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -685,6 +694,10 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             share = metrics[TRACE_METRICS.index("written by download %")]
             if "Staging writes by last download:" not in summary or f"({share:.2f}%)" not in summary:
                 raise AssertionError("staging write overlap differs from profile report")
+            halfway = metrics[TRACE_METRICS.index("written at half %")]
+            lag = metrics[TRACE_METRICS.index("midpoint lag ms")]
+            if not 0 <= halfway <= 100 or f"{halfway:.2f}% written, midpoint lag {lag:.3f} ms" not in summary:
+                raise AssertionError("staging midpoint differs from profile report")
             gap = metrics[TRACE_METRICS.index("max write gap ms")]
             if gap >= 0 and f"Longest gap between staging writes: {gap:.3f} ms" not in summary:
                 raise AssertionError("maximum write gap differs from profile report")
