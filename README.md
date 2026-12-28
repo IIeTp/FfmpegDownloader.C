@@ -424,9 +424,18 @@ List additional test runtimes in `FMD_FFMPEG_TEST_RUNTIME_DIRS`, using `bin` dir
 On Windows, [build-lean-curl.ps1](tools/build-lean-curl.ps1) builds the optional HTTP/1.1 test SDK with Schannel and the OS certificate store. It accepts unpacked [curl 8.24.0 source](https://github.com/curl/curl/releases/tag/curl-8_24_0) and paths to the MinGW Clang, Make and windres executables. Use its install directory as `FMD_CURL_ROOT`.
 
 ```sh
-ffmpeg-downloader output.mkv --hls https://example.com/master.m3u8 --mux-option reserve_index_space=65536
-ffmpeg-downloader output.mkv --dash https://example.com/stream.mpd --video-id v1 --audio-id a1
+ffmpeg-downloader hls.mkv --hls https://example.com/master.m3u8 \
+    --parallel 20 --container matroska --mux-option cluster_size_limit=131072
+ffmpeg-downloader dash.mkv --dash https://example.com/stream.mpd --video-id v1 --audio-id a1 \
+    --parallel 20 --container matroska --mux-option cluster_size_limit=131072
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
+
+Replace the example URLs and DASH representation IDs with values from the source.
+These commands allow up to 20 concurrent segment requests with no bandwidth cap.
+The downloader reads segments from memory while writing a temporary MKV. The
+128 KiB cluster setting can bring the first media write forward. Omit the
+`--mux-option` pair to keep FFmpeg's automatic cluster size. The final path
+appears after the file closes successfully.
 
 The curl runner accepts prepared inputs through `--input`, `--segment`, `--video`, and `--audio`. The loopback tests compare packet hashes and timestamps with the FFmpeg CLI. [Native CI](.github/workflows/native-ci.yml) runs media and multi-ABI runtime tests on Linux and macOS and checks the core and analyzers on Linux x64. [Windows CI](.github/workflows/windows-ci.yml) checks x64, ARM64 and x86 DLLs with multiple stock FFmpeg runtimes. [Android CI](.github/workflows/android-ci.yml) runs packaged Android apps with separately supplied FFmpeg libraries. [iOS CI](.github/workflows/ios-ci.yml) builds and links the device slice and runs the simulator slice with app-supplied FFmpeg frameworks.
