@@ -152,14 +152,13 @@ static bool window_full(const struct fmd_session *session, size_t slots)
     if (session->outstanding_media < window) {
         return false;
     }
-    enum { max_extra = 20 };
     size_t extra = session->outstanding_media - window;
     if (slots < 2 || !session->has_timeline || session->plan->input_count < 2 ||
-        extra >= slots || extra >= max_extra || extra >= session->buffered_audio) {
+        extra >= slots || extra >= FMD_MAX_EXTRA_MEDIA || extra >= session->buffered_audio) {
         return true;
     }
     /* Charge every extra position at least one mean audio fragment.
-     * Price video at the largest fragment observed so far. */
+     * Price video at the largest known fragment still pending. */
     size_t positions = extra + 1;
     size_t allowance = extra < slots / 2 && extra < 10 ? FMD_AUDIO_LOOKAHEAD_BYTES : 0;
     size_t index = single_video(session);

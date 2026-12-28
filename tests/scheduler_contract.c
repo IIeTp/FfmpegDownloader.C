@@ -802,6 +802,77 @@ static bool aligned_lookahead(size_t count, size_t video_bytes, size_t limit)
     return finish(&fixture, status, &error) && session->outstanding_media == 0;
 }
 
+static bool prices_pending_video(void)
+{
+    /* A large opening fragment leaves the queue. A subsequent map and
+     * a TS segment are not estimates of the next fMP4 media size. */
+    const struct fmd_segment video[] = {
+        {.duration_us = 100000}, {.sequence = 1, .initialization = true},
+        {.sequence = 1, .duration_us = 100000},
+        {.sequence = 2, .duration_us = 100000, .has_group_format = true, .group_format = FMD_INPUT_MPEGTS},
+        {.sequence = 3, .duration_us = 100000}, {.sequence = 3, .duration_us = 100000}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = video, .segment_count = 6, .format = FMD_INPUT_FMP4},
+        {.segments = video, .segment_count = 1, .format = FMD_INPUT_FMP4}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, 4)) {
+        return false;
+    }
+    struct fmd_session *session = &fixture.session;
+    struct fmd_input_data *input = session->inputs;
+    input->video = true;
+    input->assigned = 6;
+    session->outstanding_media = 5;
+    input->largest_video_fragment = 8000;
+    input->segments[0].body_length = 8000;
+    input->segments[1].body_length = 16000;
+    input->segments[2].body_length = 4000;
+    input->segments[3].body_length = 12000;
+    input->segments[4].body_length = 4000;
+    /* The final request has not published a length yet. */
+    fmd_segment_consumed(session, 0, 0);
+    bool smaller = input->largest_video_fragment == 4000;
+    fmd_segment_consumed(session, 0, 1);
+    fmd_segment_consumed(session, 0, 2);
+    bool duplicate = input->largest_video_fragment == 4000;
+    fmd_segment_consumed(session, 0, 3);
+    fmd_segment_consumed(session, 0, 4);
+    bool unknown = input->largest_video_fragment == 0;
+    fmd_sync_destroy(&session->mutex, &session->changed);
+    return smaller && duplicate && unknown;
+}
+
+static bool reprices_after_backlog(void)
+{
+    enum { count = 2 * FMD_MAX_EXTRA_MEDIA + 2 };
+    static_assert(count <= max_test_segments);
+    const struct fmd_segment video[count] = {
+        {.duration_us = 100000}, {.initialization = true}, {.duration_us = 100000}
+    };
+    const struct fmd_input inputs[] = {
+        {.segments = video, .segment_count = count, .format = FMD_INPUT_FMP4},
+        {.segments = video, .segment_count = 1, .format = FMD_INPUT_FMP4}
+    };
+    struct scheduler_fixture fixture = {0};
+    if (!initialize(&fixture, inputs, count)) {
+        return false;
+    }
+    struct fmd_input_data *input = fixture.inputs;
+    input->video = true;
+    input->assigned = count;
+    fixture.session.outstanding_media = count - 1;
+    input->largest_video_fragment = 8000;
+    input->segments[0].body_length = 8000;
+    input->segments[2].body_length = 4000;
+    fmd_segment_consumed(&fixture.session, 0, 0);
+    bool deferred = input->largest_video_fragment == 8000;
+    fmd_segment_consumed(&fixture.session, 0, 1);
+    fmd_sync_destroy(&fixture.session.mutex, &fixture.session.changed);
+    return deferred && input->largest_video_fragment == 4000;
+}
+
 static bool reuses_consumed_video_block(bool audio_first)
 {
     const struct fmd_segment video[] = {
@@ -1009,7 +1080,7 @@ int main(void)
         /* With two full windows of video, two video charges and three
          * 128 KiB audio charges fit exactly in the extended allowance. */
         aligned_lookahead(7, 16192 * 1024, 6) && aligned_lookahead(8, 16192 * 1024, 7) &&
-        aligned_lookahead(8, 16192 * 1024 + 1, 6);
+        aligned_lookahead(8, 16192 * 1024 + 1, 6) && prices_pending_video() && reprices_after_backlog();
     bool reuse = reuses_consumed_video_block(false) && reuses_consumed_video_block(true);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();

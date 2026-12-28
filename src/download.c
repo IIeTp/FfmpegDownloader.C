@@ -161,7 +161,8 @@ static void publish(struct transfer_sink *sink, struct fmd_buffer *buffer)
     }
     destination->tail = buffer->tail;
     sink->segment->body_length = sink->body_length;
-    if (!sink->published && sink->can_stream && sink->segment->input_format == FMD_INPUT_FMP4) {
+    if (!sink->published && sink->can_stream && sink->segment->input_format == FMD_INPUT_FMP4 &&
+        sink->session->plan->input_count > 1) {
         struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
         if (input->video && sink->body_length > input->largest_video_fragment) {
             input->largest_video_fragment = sink->body_length;
@@ -575,6 +576,28 @@ int fmd_read_segment_blocks(struct fmd_session *session, size_t input, size_t or
     return take(session, input, ordinal, wait, true, blocks, complete, total_length);
 }
 
+static void retire_video_size(struct fmd_input_data *input, const struct fmd_input *descriptor, size_t index)
+{
+    /* A long opening fragment can overestimate later video sizes.
+     * Recompute when the maximum leaves the window, or when the
+     * backlog shrinks enough to scan it under the session mutex. */
+    enum { scan_limit = 2 * FMD_MAX_EXTRA_MEDIA };
+    size_t pending = input->assigned - input->consumed_prefix;
+    if (input->largest_video_fragment == 0 || pending > scan_limit ||
+        (pending != scan_limit && input->segments[index].body_length != input->largest_video_fragment)) {
+        return;
+    }
+    uint64_t largest = 0;
+    for (size_t i = input->consumed_prefix; i < input->assigned; ++i) {
+        const struct fmd_ready_segment *segment = &input->segments[i];
+        if (!descriptor->segments[i].initialization && segment->input_format == FMD_INPUT_FMP4 &&
+            segment->body_length > largest) {
+            largest = segment->body_length;
+        }
+    }
+    input->largest_video_fragment = largest;
+}
+
 void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_t ordinal)
 {
     FMD_SCOPE("reader.consumed", .input = fmd_profile_index(session->input_indices, input_index),
@@ -585,6 +608,7 @@ void fmd_segment_consumed(struct fmd_session *session, size_t input_index, size_
     input->segments[ordinal].consumed = true;
     while (input->consumed_prefix < descriptor->segment_count && input->segments[input->consumed_prefix].consumed) {
         size_t index = input->consumed_prefix++;
+        retire_video_size(input, descriptor, index);
         if (!descriptor->segments[index].initialization) {
             if (small_audio(input, &input->segments[index])) {
                 --session->buffered_audio;

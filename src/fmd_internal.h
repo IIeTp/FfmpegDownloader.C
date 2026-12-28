@@ -54,7 +54,7 @@ struct fmd_cenc {
     char *keys; /* FFmpeg's dictionary option, allocated only for differing keys. */
 };
 
-enum { FMD_AUDIO_LOOKAHEAD_BYTES = 320 * 1024 };
+enum { FMD_AUDIO_LOOKAHEAD_BYTES = 320 * 1024, FMD_MAX_EXTRA_MEDIA = 20 };
 
 struct fmd_input_data {
     struct fmd_ready_segment *segments;
