@@ -66,6 +66,7 @@ struct fmd_input_data {
     size_t completed;
     size_t ready_prefix;
     size_t ready_media;
+    uint64_t largest_video_fragment;
     int64_t start_ticks;
     int64_t timescale;
     int64_t observed_ticks;

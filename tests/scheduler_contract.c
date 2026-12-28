@@ -3,13 +3,15 @@
 
 #include <string.h>
 
+enum { max_test_segments = 44 };
+
 struct scheduler_fixture {
     struct fmd_session session;
     struct fmd_input_data inputs[2];
-    struct fmd_ready_segment ready[2][36];
+    struct fmd_ready_segment ready[2][max_test_segments];
     struct fmd_plan plan;
     struct fmd_transport transport;
-    char requests[40];
+    char requests[max_test_segments + 4];
     size_t count;
     bool hold_long_request;
     bool long_started;
@@ -574,14 +576,17 @@ static void record_progress(void *opaque, const struct fmd_progress *progress)
     *(struct fmd_progress *)opaque = *progress;
 }
 
-static bool bounds_audio_lookahead(size_t slots, size_t limit, size_t bytes)
+static bool bounds_lookahead(size_t slots, size_t limit, size_t bytes, size_t video_bytes)
 {
+    size_t videos = video_bytes == 0 ? 1 : 2;
     const struct fmd_segment video[] = {
-        {.request = {.url = "http://fixture/V"}, .duration_us = (int64_t)limit * 100000}
+        {.request = {.url = "http://fixture/V", .expected_length = video_bytes}, .duration_us = (int64_t)limit * 100000},
+        {.request = {.url = "http://fixture/W"}, .duration_us = 100000}
     };
-    struct fmd_segment audio[36] = {0};
-    char urls[36][sizeof("http://fixture/a")];
-    const char *markers = "abcdefghijklmnopqrstuvwxyz0123456789";
+    struct fmd_segment audio[max_test_segments] = {0};
+    char urls[max_test_segments][sizeof("http://fixture/a")];
+    static const char markers[] = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+    static_assert(sizeof(markers) > max_test_segments);
     if (limit > sizeof(audio) / sizeof(*audio)) {
         return false;
     }
@@ -590,7 +595,7 @@ static bool bounds_audio_lookahead(size_t slots, size_t limit, size_t bytes)
         audio[i] = (struct fmd_segment){.request = {.url = urls[i], .expected_length = bytes}, .duration_us = 100000};
     }
     const struct fmd_input inputs[] = {
-        {.segments = video, .segment_count = 1, .format = FMD_INPUT_FMP4},
+        {.segments = video, .segment_count = videos, .format = FMD_INPUT_FMP4},
         {.segments = audio, .segment_count = limit, .format = FMD_INPUT_FMP4}
     };
     struct scheduler_fixture fixture = {0};
@@ -611,7 +616,7 @@ static bool bounds_audio_lookahead(size_t slots, size_t limit, size_t bytes)
         }
         size_t eligible = bytes > 128 * 1024 ? 0 : limit - 1;
         bool bounded = session->outstanding_media == limit && session->buffered_audio == eligible &&
-            session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == 1;
+            session->buffered_audio_bytes == eligible * bytes && session->remaining_to_assign == videos;
         fmd_unlock(&session->mutex);
         if (!bounded || !consume_marker(session, 0, 0, 'V')) {
             status = fmd_fail(&error, FMD_MEDIA_ERROR, "Small audio lookahead exceeded its limit or stalled");
@@ -621,6 +626,9 @@ static bool bounds_audio_lookahead(size_t slots, size_t limit, size_t bytes)
         if (!consume_marker(session, 1, i, markers[i])) {
             status = FMD_MEDIA_ERROR;
         }
+    }
+    if (status == FMD_OK && videos == 2 && !consume_marker(session, 0, 1, 'W')) {
+        status = FMD_MEDIA_ERROR;
     }
     return finish(&fixture, status, &error) && session->buffered_audio == 0 &&
         session->buffered_audio_bytes == 0 && session->outstanding_media == 0;
@@ -815,10 +823,13 @@ int main(void)
     bool timeline = uses_absolute_timeline();
     bool startup = waits_for_first_media_headers();
     bool progress = reports_progress_before_transfer_completes();
-    bool lookahead = bounds_audio_lookahead(4, 6, 1) && bounds_audio_lookahead(20, 30, 32 * 1024) &&
-        bounds_audio_lookahead(24, 34, 1) && bounds_audio_lookahead(20, 24, 80 * 1024) &&
-        bounds_audio_lookahead(20, 23, 80 * 1024 + 1) && bounds_audio_lookahead(20, 22, 128 * 1024) &&
-        bounds_audio_lookahead(20, 20, 128 * 1024 + 1);
+    bool lookahead = bounds_lookahead(4, 6, 1, 0) && bounds_lookahead(20, 30, 32 * 1024, 0) &&
+        bounds_lookahead(24, 34, 1, 0) && bounds_lookahead(20, 24, 80 * 1024, 0) &&
+        bounds_lookahead(20, 23, 80 * 1024 + 1, 0) && bounds_lookahead(20, 22, 128 * 1024, 0) &&
+        bounds_lookahead(20, 20, 128 * 1024 + 1, 0) && bounds_lookahead(4, 8, 1, 1024) &&
+        bounds_lookahead(24, 44, 1, 1024) && bounds_lookahead(20, 36, 80 * 1024, 1024 * 1024) &&
+        bounds_lookahead(20, 35, 80 * 1024, 1024 * 1024 + 1) &&
+        bounds_lookahead(20, 30, 1, 2 * 1024 * 1024) && bounds_lookahead(20, 20, 128 * 1024 + 1, 1024);
     bool reuse = reuses_consumed_video_block(false) && reuses_consumed_video_block(true);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();

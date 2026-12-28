@@ -161,6 +161,12 @@ static void publish(struct transfer_sink *sink, struct fmd_buffer *buffer)
     }
     destination->tail = buffer->tail;
     sink->segment->body_length = sink->body_length;
+    if (!sink->published && sink->can_stream && sink->segment->input_format == FMD_INPUT_FMP4) {
+        struct fmd_input_data *input = &sink->session->inputs[sink->input_index];
+        if (input->video && sink->body_length > input->largest_video_fragment) {
+            input->largest_video_fragment = sink->body_length;
+        }
+    }
     *buffer = (struct fmd_buffer){0};
     sink->published = true;
 }
