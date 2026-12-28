@@ -15,6 +15,7 @@ enum { IDLE_HANDLES = 32, MAX_REDIRECTS = 8 };
 
 struct curl_adapter {
     _Atomic(CURL *) idle[IDLE_HANDLES];
+    const char *test_ca_file;
 };
 
 struct curl_fetch {
@@ -529,6 +530,15 @@ static enum fmd_status fetch_url(void *context, const struct fmd_request *reques
     if (easy == NULL) {
         return curl_error(error, FMD_OUT_OF_MEMORY, "Could not allocate an HTTP request");
     }
+    /* A benchmark child can trust its temporary loopback certificate.
+     * curl_easy_reset clears this option between requests. */
+    if (adapter->test_ca_file != NULL && *adapter->test_ca_file != '\0') {
+        CURLcode trust = curl_easy_setopt(easy, CURLOPT_CAINFO, adapter->test_ca_file);
+        if (trust != CURLE_OK) {
+            curl_easy_cleanup(easy);
+            return curl_error(error, classify_curl(trust), "Could not configure the test certificate");
+        }
+    }
     CURLcode cookie_engine = curl_easy_setopt(easy, CURLOPT_COOKIEFILE, "");
     if (cookie_engine != CURLE_OK) {
         curl_easy_cleanup(easy);
@@ -588,6 +598,7 @@ enum fmd_status fmd_curl_open(struct fmd_transport *transport, struct fmd_error 
         enum fmd_status status = initialized == CURLE_OUT_OF_MEMORY ? FMD_OUT_OF_MEMORY : FMD_HTTP_ERROR;
         return curl_error(error, status, "Could not initialize libcurl");
     }
+    adapter->test_ca_file = getenv("FMD_TEST_HTTPS_CA_FILE");
     for (size_t i = 0; i < IDLE_HANDLES; ++i) {
         atomic_init(&adapter->idle[i], NULL);
     }

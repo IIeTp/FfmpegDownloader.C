@@ -171,6 +171,20 @@ def check_startup(path):
     path.write_text(sample.replace("2,buffer.alloc", early + "2,buffer.alloc") + footer)
     if dict(zip(labels, startup_times(path, "hls", True), strict=True)) != received:
         raise AssertionError("startup delivery depends on thread order")
+    # Curl reports cumulative times. The connection that was reused
+    # must not add another zero to the handshake distribution.
+    timed = "".join(line + (",tls_us,connect_us,new_connections,first_byte_us" if i == 0 else ",,,,") + "\n"
+                    for i, line in enumerate(sample.splitlines()))
+    timed += """2,http.perform,1,1,200000,1100000,0,0,100,20,1,150
+2,http.perform,2,1,200000,1500000,0,0,0,0,0,185
+3,http.perform,1,2,200000,1600000,0,0,75,15,1,110
+"""
+    path.write_text(timed + footer)
+    secure_labels = sample_labels(SimpleNamespace(http=True, https=True, startup=True))
+    secure = dict(zip(secure_labels, startup_times(path, "hls", True, https=True), strict=True))
+    if [secure[key] for key in ("median TLS ms", "max TLS ms", "first video TTFB ms", "new connections")] != [
+            0.07, 0.08, 0.15, 2]:
+        raise AssertionError("incorrect TLS setup times")
     for invalid in (sample, sample + footer * 2, sample + "2,wait.segment\n" + footer):
         path.write_text(invalid)
         try:
@@ -551,6 +565,7 @@ def check_http_details(trace):
             or "new_connections=0" not in lines[1] or "tls_us" in lines[1]):
         raise AssertionError(f"wrong HTTP milestones for the selected segment: {lines}")
     for detail in ("max TTFB 0.003 ms (1 new connection)", "800 bytes in 0.008 ms (100.000 MB/s)",
+                   "TLS setup: median 0.001 ms, max 0.001 ms (1 request)",
                    "Blocked before first block 0.006 ms, after first block 0.002 ms",
                    "Reader waits by operation: ffmpeg.open 0.001 ms, ffmpeg.probe 0.003 ms, ffmpeg.read 0.004 ms"):
         if detail not in text:

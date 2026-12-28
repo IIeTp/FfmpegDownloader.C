@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import delivery_midpoint
+from profile_report import delivery_midpoint, tls_handshake_us
 
 
 def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
@@ -91,9 +91,27 @@ class SourceActivity:
             return sample
 
 
+def loopback_tls(root):
+    """Make a temporary HTTPS origin, without changing the machine trust store."""
+    import ssl
+
+    openssl = os.environ.get("FMD_TEST_OPENSSL") or shutil.which("openssl")
+    if not openssl:
+        raise SystemExit("--https needs the openssl executable to create a temporary certificate")
+    cert, key = root / "loopback.pem", root / "loopback.key"
+    config = root / "loopback.cnf"
+    config.write_text("[req]\nprompt=no\ndistinguished_name=subject\nx509_extensions=ext\n"
+                      "[subject]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\n", encoding="ascii")
+    run(openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-config", config, "-out", cert, "-keyout", key)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return context
+
+
 @contextmanager
 def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, connection_ms=0, chunk_kib=16,
-          *, activity=None):
+          *, activity=None, tls=None):
     """Serve the same immutable corpus via HTTP/1.1 with range and ETag support."""
     data = {"/" + f.name: memoryview(f.read_bytes()) for f in source.iterdir() if f.is_file()}
     line = activity.lock if activity else Lock()
@@ -176,10 +194,13 @@ def serve(source, delay_us, manifest_delay_ms, source_mbps=0, request_ms=0, conn
         request_queue_size = 128
 
     with Server(("127.0.0.1", 0), Origin) as server:
+        if tls:
+            # Handshake on first I/O in the request thread, never in the accept loop.
+            server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}"
+            yield f"{'https' if tls else 'http'}://127.0.0.1:{server.server_port}"
         finally:
             server.shutdown()
             thread.join()
@@ -233,6 +254,7 @@ TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication star
                  "before own fetch %", "after last fetch %", "max write gap ms",
                  "pre-packet bytes", "unread at packet %", "tail packet wait ms", "tail trailer ms", "tail shutdown ms",
                  "written at half %", "midpoint lag ms")
+TLS_METRICS = ("median TLS ms", "max TLS ms")
 HTTP_METRICS = ("first video connections", "first video TTFB ms", "new connections")
 
 
@@ -260,7 +282,7 @@ def check_source_activity(rows, sample, chunk_kib, rate):
         raise AssertionError(f"server reservations differ from client requests: {sample!r}")
 
 
-def startup_times(path, kind, http=False):
+def startup_times(path, kind, http=False, *, https=False):
     """Use timestamps inside the runner, excluding post-run trace export."""
     times = {}
     payload = last = busy = 0
@@ -274,6 +296,7 @@ def startup_times(path, kind, http=False):
     receipts = []
     first_copies = {}
     connections = []
+    handshakes = []
     video_wait = window_wait = free_slot_time = 0
     peak_pending = -1
     first_request = None
@@ -344,6 +367,11 @@ def startup_times(path, kind, http=False):
                         packets.append((event[col.segment], stamp, int(event[col.bytes])))
             elif name == "http.perform" and "new_connections" in columns and event[col.new_connections]:
                 connections.append(int(event[col.new_connections]))
+                if https:
+                    handshake = tls_handshake_us(connections[-1], int(event[col.connect_us] or -1),
+                                                 int(event[col.tls_us] or -1))
+                    if handshake is not None:
+                        handshakes.append(handshake)
                 if event[col.input] == "1" and event[col.segment] == first_media:
                     start = int(event[col.start_ns])
                     if first_request is None or start < first_request[0]:
@@ -421,6 +449,10 @@ def startup_times(path, kind, http=False):
                delivered or -1, 100 * unread / delivered if delivered else -1,
                tail_ms(tail_spans["wait.packet"]), tail_ms(tail_spans["ffmpeg.trailer"]), tail_ms(tail_spans["download.finish"]))
     metrics += (midpoint[0], midpoint[1] / 1e6) if midpoint else (-1, -1)
+    if https:
+        if not handshakes:
+            raise AssertionError("no TLS handshake recorded on the HTTPS origin")
+        metrics += (median(handshakes) / 1000, max(handshakes) / 1000)
     if http:
         opens, ttfb = first_request[1:] if first_request else (-1, -1)
         metrics += (opens, ttfb / 1000 if ttfb >= 0 else -1,
@@ -430,7 +462,8 @@ def startup_times(path, kind, http=False):
 
 def sample_labels(args):
     if args.startup:
-        labels = TRACE_METRICS + (HTTP_METRICS if args.http else ())
+        tls = TLS_METRICS if getattr(args, "https", False) else ()
+        labels = TRACE_METRICS + tls + (HTTP_METRICS if args.http else ())
     else:
         labels = TIMING_METRICS + (USAGE_METRICS if args.http else ())
     return labels + (SOURCE_METRICS if getattr(args, "source_mbps", 0) else ())
@@ -612,6 +645,8 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             if args.delay_us:
                 flags.append(f"--delay-us={args.delay_us}")
             env = os.environ.copy()
+            if args.https:
+                env["FMD_TEST_HTTPS_CA_FILE"] = str((root / "loopback.pem").resolve())
             if not i and args.reference_runtime:
                 env["FMD_TEST_FFMPEG_DIR"] = str(args.reference_runtime.resolve())
             env.pop("FMD_PROFILE", None)
@@ -638,7 +673,7 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
             # Also reset the link counters after each warm-up.
             origin = activity.take() if activity else ()
             if cycle:
-                metrics = startup_times(trace, kind, args.http) if args.startup else timing
+                metrics = startup_times(trace, kind, args.http, https=args.https) if args.startup else timing
                 if args.startup and metrics[TRACE_METRICS.index("peak active fetches")] > workers:
                     raise AssertionError(f"segment concurrency exceeded {workers} workers")
                 samples[i].append((*metrics, *origin, out.stat().st_size))
@@ -667,7 +702,7 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                     raise AssertionError(f"video metadata changed: {previous!r} -> {current!r}")
         if not cycle and args.profile:
             path = root / f"{kind}.csv"
-            metrics = startup_times(path, kind, args.http)
+            metrics = startup_times(path, kind, args.http, https=args.https)
             if args.http and metrics[-1] < 1:
                 raise AssertionError("missing HTTP connection counts")
             if metrics[TRACE_METRICS.index("peak active fetches")] > args.workers:
@@ -677,6 +712,10 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                 raise AssertionError("invalid or unredacted profile")
             summary = run(sys.executable, "-B", Path(__file__).parents[1] / "tools/profile_report.py",
                           path, "--by-concurrency")
+            if args.https:
+                middle, maximum = metrics[len(TRACE_METRICS):len(TRACE_METRICS) + 2]
+                if f"TLS setup: median {middle:.3f} ms, max {maximum:.3f} ms" not in summary:
+                    raise AssertionError("TLS setup times differ from profile report")
             planning = metrics[TRACE_METRICS.index("planning ms")]
             publication = metrics[TRACE_METRICS.index("manifest to publish ms")]
             if f"planning took {planning:.3f} ms" not in summary or f"publication start {publication:.3f} ms" not in summary:
@@ -832,6 +871,7 @@ def main():
                         help="check generated fMP4 and TS to MKV timestamps against each version's stock CLI")
     parser.add_argument("--samples", type=Path, help="save raw paired measurements in a new CSV file")
     parser.add_argument("--http", action="store_true", help="use the curl CLI and a loopback origin")
+    parser.add_argument("--https", action="store_true", help="serve the loopback benchmark over HTTPS (needs openssl)")
     parser.add_argument("--response", choices=["range", "whole", "untagged"],
                         help="HTTP media response mode for both builds (default: range)")
     parser.add_argument("--reference-response", choices=["range", "whole", "untagged"],
@@ -878,6 +918,7 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
+    args.http = args.http or args.https
     if args.codec and (args.avc or args.prefer_avc or args.fixtures):
         parser.error(f"--{args.codec} generates fixtures and cannot be combined with --avc, --prefer-avc or --fixtures")
     if not args.kinds:
@@ -942,8 +983,9 @@ def main():
             if any(kind != "hls" for kind in args.kinds):
                 stock_mp4 = stock_remuxes(args, root, source)
         activity = SourceActivity() if args.source_mbps else None
+        tls = loopback_tls(root) if args.https else None
         server = serve(source, args.delay_us, args.manifest_delay_ms, args.source_mbps, args.request_ms,
-                       args.connection_ms, args.source_chunk_kib, activity=activity)
+                       args.connection_ms, args.source_chunk_kib, activity=activity, tls=tls)
         with (server if args.http else nullcontext()) as base, \
                 (args.samples.open("x", newline="") if args.samples else nullcontext()) as stream:
             if stream:
@@ -952,7 +994,7 @@ def main():
                 writer.writerow(("kind", "container", "workers", "progress", "segment ms", "stereo kbps", "hls interleave", "b-frames",
                                  "source MB/s", "request ms", "connection ms",
                                  "manifest delay ms", "chunk KiB", "chunk us", "pair", "build", "order", "response", "mux option",
-                                 *labels, "output bytes"))
+                                 "transport", *labels, "output bytes"))
             for kind in args.kinds:
                 samples = benchmark(args, root, source, kind, base, stock_ts if kind == "hls" else stock_mp4, activity)
                 if stream:
@@ -965,7 +1007,7 @@ def main():
                                              pair, label, run_order(pair).index(index) + 1,
                                              args.response if label == "candidate" else args.reference_response,
                                              args.candidate_mux_option if label == "candidate" else args.reference_mux_option,
-                                             *metrics))
+                                             "https" if args.https else "http" if args.http else "memory", *metrics))
 
 
 if __name__ == "__main__":

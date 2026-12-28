@@ -24,6 +24,13 @@ def http_metrics(event):
             if event.get(key, "") != "" and event[key] >= 0}
 
 
+def tls_handshake_us(connections, connected, secured):
+    """Curl milestones include earlier phases. Only a fresh connection pays for TLS."""
+    if connections > 0 and secured >= connected >= 0 and secured > 0:
+        return secured - connected
+    return None
+
+
 def events(path):
     """Validate per-thread preorder and intervals while streaming the trace."""
     stacks = defaultdict(list)
@@ -643,6 +650,7 @@ def report(args, trace):
     destinations = defaultdict(Counter)
     http = defaultdict(list)
     connections = []
+    handshakes = []
     allocations = []
     reader_waits = defaultdict(list)
     storage = []
@@ -753,6 +761,10 @@ def report(args, trace):
             storage.append((start, -e["bytes"]))
         if name == "http.perform":
             metrics = http_metrics(e)
+            handshake = tls_handshake_us(metrics.get("new_connections", 0), metrics.get("connect_us", -1),
+                                         metrics.get("tls_us", -1))
+            if handshake is not None:
+                handshakes.append(handshake)
             if "new_connections" in metrics:
                 connections.append(metrics["new_connections"])
             for key in HTTP_TIMES:
@@ -867,6 +879,9 @@ def report(args, trace):
     if connections:
         print(f"HTTP connections: {sum(connections)} new across {len(connections)} requests, "
               f"{connections.count(0)} requests without a new connection")
+    if handshakes:
+        print(f"TLS setup: median {median(handshakes) / 1000:.3f} ms, max {max(handshakes) / 1000:.3f} ms "
+              f"({len(handshakes)} request{'s' if len(handshakes) != 1 else ''})")
     for key, times in http.items():
         print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
     downloads = defaultdict(list)

@@ -360,6 +360,15 @@ if(BUILD_TESTING)
             --cli "$<TARGET_FILE:ffmpeg-downloader>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" ${profile_test_option})
         set(curl_tests media-smoke hls-smoke mux-smoke retry-smoke)
         if(FMD_PROFILE AND TARGET manifest-memory)
+            find_program(FMD_TEST_OPENSSL openssl)
+            if(FMD_TEST_OPENSSL)
+                add_test(NAME manifest-https COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    --https --cli "$<TARGET_FILE:ffmpeg-downloader>" --reference-workers 1 --workers 20
+                    --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --profile
+                    --prefer-avc --kinds hls-fmp4 --seconds 12 --segment-ms 500 --size 160x90 --source-MBps 60)
+                set_property(TEST manifest-https APPEND PROPERTY ENVIRONMENT "FMD_TEST_OPENSSL=${FMD_TEST_OPENSSL}")
+                list(APPEND curl_tests manifest-https)
+            endif()
             add_test(NAME manifest-http COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                 --http --cli "$<TARGET_FILE:ffmpeg-downloader>" --reference "$<TARGET_FILE:ffmpeg-downloader>"
                 --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}" --runs 0 --workers 20

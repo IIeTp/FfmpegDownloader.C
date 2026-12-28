@@ -61,6 +61,15 @@ The HTTP mode uses a loopback server and includes CLI startup and runtime loadin
 counts the client process only. Without `--startup`, HTTP runs also report system CPU
 time, minor page faults and voluntary and involuntary context switches for the client.
 System CPU time is included in total CPU time. These counters require no tracing build.
+Use `--https` for the same loopback benchmark with TLS. This needs the `openssl`
+executable and curl test clients with `FMD_TEST_HTTPS_CA_FILE` support. Before warm-up,
+the benchmark creates a temporary certificate for 127.0.0.1. Only the child clients
+receive the certificate path. Hostname and peer verification stay enabled and the
+system trust store is unchanged. The temporary directory is removed after the runs.
+The CSV `transport` column records `memory`, `http` or `https`.
+With `--https --startup`, each sample reports the median and maximum time
+from TCP connection to TLS setup, using curl's connection timestamps. Reusing an
+existing connection contributes no handshake sample.
 The server shares `--source-MBps` across connections (decimal MB/s,
 default unlimited). Use 10, 30 and 60 for a speed sweep. The client has no bandwidth cap.
 `--request-ms` adds latency per HTTP response, `--connection-ms` adds a delay on the first
