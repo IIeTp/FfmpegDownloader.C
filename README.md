@@ -110,7 +110,8 @@ kept for reuse. Traces distinguish assignment and release (`buffer.alloc`, `buff
 from system allocation and disposal (`buffer.reserve`, `buffer.discard`).
 The report separates outstanding payload allocations from the overall process high-water mark
 (Linux or macOS), which includes preloaded resources and the trace itself. Traces are held in memory until exit
-(default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). The report rejects incomplete traces.
+(default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). Packet timestamps and HTTP
+details use space in the same budget only when recorded. The report rejects incomplete traces.
 
 ## Supply the transport
 

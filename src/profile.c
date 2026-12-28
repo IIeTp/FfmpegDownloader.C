@@ -8,8 +8,12 @@
 #include <time.h>
 #include <sys/resource.h>
 
-/* A page belongs exclusively to its producer until all workers have joined.
- * Only page allocation touches shared counters. Export happens after the run. */
+union event_detail {
+    struct { int64_t pts, dts, duration; int num, den; int64_t position; } packet;
+    struct { uint64_t offset; unsigned int response; } attempt;
+    int64_t http[6];
+};
+
 struct fmd_event {
     const char *name, *function;
     struct fmd_owner owner;
@@ -17,17 +21,21 @@ struct fmd_event {
     size_t parent;
     int status;
     enum { BASIC, PACKET, HTTP, ATTEMPT } detail;
-    union {
-        struct { int64_t pts, dts, duration; int num, den; int64_t position; } packet;
-        struct { uint64_t offset; unsigned int response; } attempt;
-        int64_t http[6];
-    };
+    union event_detail *extra;
 };
 
+/* A producer fills events from the front and only reserves space for packet
+ * or transport details when needed, from the back. A detail can be added
+ * after nested calls have moved to another page. Export visits pages in
+ * allocation order, so the detail always outlives the event that uses it. */
+enum { page_size = 512, details_per_slot = sizeof(struct fmd_event) / sizeof(union event_detail) };
 struct page {
     struct page *previous;
-    size_t thread, first, count;
-    struct fmd_event events[512];
+    size_t thread, first, count, details;
+    union {
+        struct fmd_event event;
+        union event_detail extra[details_per_slot];
+    } slots[page_size];
 };
 
 static _Atomic(struct page *) pages;
@@ -121,20 +129,20 @@ static void export_profile(void)
     for (struct page *p = first, *next; p != NULL; p = next) {
         next = p->previous;
         for (size_t i = 0; file != NULL && i < p->count; ++i) {
-            const struct fmd_event *e = &p->events[i];
+            const struct fmd_event *e = &p->slots[i].event;
             if (e->wall == UINT64_MAX)
                 atomic_store(&incomplete, true);
             fprintf(file, "%zu,%zu,%zu,%s,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%zu,%zu,%zu,%" PRIu64 ",%d",
                     p->thread, p->first + i, e->parent, e->name, e->function, e->start - origin, e->wall, e->cpu,
                     e->owner.input, e->owner.segment, e->owner.track, e->bytes, e->status);
             if (e->detail == PACKET)
-                fprintf(file, ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%d,%d", e->packet.pts,
-                        e->packet.dts, e->packet.duration, e->packet.num, e->packet.den);
+                fprintf(file, ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%d,%d", e->extra->packet.pts,
+                        e->extra->packet.dts, e->extra->packet.duration, e->extra->packet.num, e->extra->packet.den);
             else
                 fputs(",,,,,", file);
             if (e->detail == HTTP)
                 for (size_t j = 0; j < 6; ++j)
-                    fprintf(file, ",%" PRId64, e->http[j]);
+                    fprintf(file, ",%" PRId64, e->extra->http[j]);
             else
                 fputs(",,,,,,", file);
             if (p->thread == 1 && p->first + i == 1)
@@ -142,12 +150,12 @@ static void export_profile(void)
             else
                 fputs(",,,,,,,,,,,,", file);
             if (e->detail == ATTEMPT)
-                fprintf(file, ",%" PRIu64 ",%u", e->attempt.offset, e->attempt.response);
+                fprintf(file, ",%" PRIu64 ",%u", e->extra->attempt.offset, e->extra->attempt.response);
             else
                 fputs(",,", file);
             fputc(',', file);
-            if (e->detail == PACKET && e->packet.position >= 0)
-                fprintf(file, "%" PRId64, e->packet.position);
+            if (e->detail == PACKET && e->extra->packet.position >= 0)
+                fprintf(file, "%" PRId64, e->extra->packet.position);
             fputc('\n', file);
         }
         free(p);
@@ -205,22 +213,40 @@ static struct page *new_page(void)
 
 static thread_local size_t current_id;
 
+static bool ensure_space(size_t units)
+{
+    if (page != NULL && (page_size - page->count) * details_per_slot >= page->details + units)
+        return true;
+    struct page *next = new_page();
+    if (next == NULL)
+        return false;
+    page = next;
+    return true;
+}
+
+static bool add_detail(struct fmd_event *e)
+{
+    if (e == NULL)
+        return false;
+    if (e->extra == NULL) {
+        if (!ensure_space(1))
+            return false;
+        size_t index = page->details++;
+        e->extra = &page->slots[page_size - 1 - index / details_per_slot].extra[index % details_per_slot];
+    }
+    return true;
+}
+
 struct fmd_scope fmd_profile_enter(const char *name, const char *function, struct fmd_owner owner)
 {
-    if (path == NULL)
+    if (path == NULL || !ensure_space(details_per_slot))
         return (struct fmd_scope){};
-    if (page == NULL || page->count == sizeof(page->events) / sizeof(*page->events)) {
-        struct page *next = new_page();
-        if (next == NULL)
-            return (struct fmd_scope){};
-        page = next;
-    }
     if (current != NULL) {
         if (!owner.input) owner.input = current->owner.input;
         if (!owner.segment && owner.input == current->owner.input) owner.segment = current->owner.segment;
         if (!owner.track && owner.input == current->owner.input) owner.track = current->owner.track;
     }
-    struct fmd_event *e = &page->events[page->count];
+    struct fmd_event *e = &page->slots[page->count].event;
     e->name = name;
     e->function = function;
     e->owner = owner;
@@ -259,10 +285,10 @@ void fmd_profile_values(struct fmd_scope scope, uint64_t bytes, int status)
 
 void fmd_profile_attempt(struct fmd_scope scope, uint64_t offset, unsigned int response)
 {
-    if (scope.event != NULL) {
+    if (add_detail(scope.event)) {
         scope.event->detail = ATTEMPT;
-        scope.event->attempt.offset = offset;
-        scope.event->attempt.response = response;
+        scope.event->extra->attempt.offset = offset;
+        scope.event->extra->attempt.response = response;
     }
 }
 
@@ -281,16 +307,16 @@ void fmd_profile_packet(struct fmd_scope scope, size_t track, int64_t pts, int64
     if (e == NULL)
         return;
     e->owner.track = track;
-    if (packets) {
+    if (packets && add_detail(e)) {
         e->detail = PACKET;
-        e->packet = (typeof(e->packet)){pts, dts, duration, num, den, position};
+        e->extra->packet = (typeof(e->extra->packet)){pts, dts, duration, num, den, position};
     }
 }
 
 void fmd_profile_http(struct fmd_scope scope, const int64_t times[6])
 {
-    if (scope.event != NULL) {
+    if (add_detail(scope.event)) {
         scope.event->detail = HTTP;
-        memcpy(scope.event->http, times, sizeof(scope.event->http));
+        memcpy(scope.event->extra->http, times, sizeof(scope.event->extra->http));
     }
 }

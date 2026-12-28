@@ -1,0 +1,58 @@
+"""Verify late annotations across page boundaries and exhaustion of the trace budget."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from profile_report import events
+
+
+def check_pages(trace):
+    count = 0
+    for row in events(trace):
+        count += 1
+        if count == 1:
+            if not 0 < row["trace_bytes"] <= row["trace_limit_bytes"] <= 16 * 1048576:
+                raise AssertionError("incorrect trace memory accounting")
+            continue
+        index, offset = divmod(count - 2, 5)
+        if row["segment"] != index + 1 or row["input"] != 1:
+            raise AssertionError("incorrect source across pages")
+        if offset == 0:
+            if index % 2:
+                valid = row["accepted_offset"] == index and row["http_status"] == 206
+            else:
+                valid = row["pts"] == row["dts"] == index and row["demux_position"] == 2 * index
+        elif offset == 1:
+            valid = row["lookup_us"] == index and row["new_connections"] == 5
+        else:
+            valid = row["bytes"] == offset - 2
+        if not valid:
+            raise AssertionError(f"incorrect data at event {count}")
+    if count != 50001:
+        raise AssertionError(f"unexpected event count {count}")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as folder:
+        full = Path(folder) / "complete.csv"
+        short = Path(folder) / "truncated.csv"
+        for trace, limit in ((full, 16), (short, 1)):
+            env = dict(os.environ, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1", FMD_PROFILE_LIMIT_MIB=str(limit))
+            subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)
+        check_pages(full)
+        try:
+            for _ in events(short):
+                pass
+        except ValueError as exc:
+            if "incomplete trace" not in str(exc):
+                raise
+        else:
+            raise AssertionError("a trace over budget was accepted")
+
+
+if __name__ == "__main__":
+    main()

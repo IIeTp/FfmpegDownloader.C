@@ -107,6 +107,8 @@ def main():
     curl_tests = cmake_option(cache, "FMD_BUILD_CURL_TESTS")
     manifest_adapter = cmake_option(cache, "FMD_BUILD_MANIFEST_ADAPTER") or curl_tests
     if testing:
+        if cmake_option(cache, "FMD_PROFILE"):
+            expected.add(root / "tests" / "profile_contract.c")
         expected.update(root / "tests" / name for name in (
             "core_contract.c", "scheduler_contract.c", "retry_contract.c", "naming_contract.c", "preset_contract.c",
         ))
