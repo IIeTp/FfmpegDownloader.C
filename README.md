@@ -427,6 +427,20 @@ on any input. `waiting for first media ms` measures this session-wide wait.
 `video gap during startup ms` is its overlap with the longest gap on input zero.
 An overlap indicates concurrent events. Another input can be the one that
 allows the mux to start. Missing wait or gap information gives -1.
+
+The longest pause on one input can coincide with data arriving on another.
+With `--by-concurrency`, the report also finds the longest gap **across all
+inputs** between nonempty segment receive callbacks. Overlapping callbacks
+form a single interval. The first of equally long gaps wins. The measurement
+excludes time before the first callback and after the last.
+`--startup` reports its duration in `max receive gap ms`, the time-weighted
+number of active segment fetches in `gap mean fetches` and the time without
+any active fetch in `gap without fetch ms`. The two columns `gap reader wait ms`
+and `gap window wait ms` show how long at least one segment reader waited for
+data and how long the scheduler waited for space during that gap. Each
+column counts overlapping waits once. All five values are -1 when there is
+no positive gap. Socket buffers can still be filling during a receive gap.
+
 The three `video open+probe` columns count bytes copied into FFmpeg, total
 elapsed time, and time blocked on segment data within `ffmpeg.open` and
 `ffmpeg.probe` for input zero. They include initialization, read-ahead and

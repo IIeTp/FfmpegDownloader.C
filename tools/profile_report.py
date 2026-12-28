@@ -284,6 +284,56 @@ def delivery_midpoint(receipts, writes):
     return 100 * early / written, halfway(writes, written) - cutoff
 
 
+@dataclass
+class ReceiveGap:
+    """Longest break in segment delivery across all inputs and workers."""
+    start: int
+    end: int
+    active_ns: int
+    idle_ns: int
+    reader_ns: int
+    window_ns: int
+
+    @classmethod
+    def measure(cls, callbacks, fetches, waits, windows):
+        # Traces are grouped by thread. A short nested callback must not
+        # move the end of the current busy interval backwards.
+        start = end = 0
+        latest = None
+        for a, b in sorted(callbacks):
+            if latest is not None and a - latest > end - start:
+                start, end = latest, a
+            if latest is None or b > latest:
+                latest = b
+        if end == start:
+            return None
+
+        def overlap(spans):
+            # Sum worker time and wall time separately. Limit sorting to
+            # intervals that intersect this gap.
+            covered = total = 0
+            cursor = start
+            for a, b in sorted((max(a, start), min(b, end)) for a, b in spans if a < end and b > start):
+                total += b - a
+                covered += max(0, b - max(a, cursor))
+                cursor = max(cursor, b)
+            return total, covered
+
+        active, busy = overlap(fetches)
+        return cls(start, end, active, end - start - busy, overlap(waits)[1], overlap(windows)[1])
+
+    def metrics(self):
+        duration = self.end - self.start
+        return (duration / 1e6, self.active_ns / duration, self.idle_ns / 1e6,
+                self.reader_ns / 1e6, self.window_ns / 1e6)
+
+    def describe(self):
+        duration, active, idle, waiting, window = self.metrics()
+        print(f"Longest receive gap across inputs: {duration:.3f} ms at {self.start / 1e6:.3f} ms")
+        print(f"  During receive gap: mean {active:.2f} active fetches, {idle:.3f} ms without a fetch, "
+              f"{waiting:.3f} ms with a reader waiting, {window:.3f} ms with a full window")
+
+
 class BodyGaps:
     """Longest gap between nonempty receive callbacks within one fetch, per input."""
 
@@ -914,6 +964,7 @@ def report(args, trace):
     manifest_fetches = []
     transfers = []
     receipts = defaultdict(list)
+    callbacks = []
     last_dispatch = 0
     responses = Counter()
     retry_waits = []
@@ -965,6 +1016,7 @@ def report(args, trace):
             if args.by_concurrency and owner[1] >= 0:
                 gaps[owner[0]].receive(e["thread"], owner[1], start, end, e["bytes"])
                 receipts[owner].append((start, e["bytes"]))
+                callbacks.append((start, end))
                 byte_timing[owner].receive(start, e["bytes"])
         if name == "buffer.publish":
             segments[owner].setdefault("published", end)
@@ -1125,6 +1177,10 @@ def report(args, trace):
     if startup:
         print(f"Waiting to start mux for first media: {sum(b - a for a, b in startup) / 1e6:.3f} ms")
     if args.by_concurrency:
+        gap = ReceiveGap.measure(callbacks, ((a, b) for a, b, _ in transfers),
+                                 chain(intervals["wait.segment"], intervals["wait.direct"]), intervals["wait.window"])
+        if gap is not None:
+            gap.describe()
         midpoint = delivery_midpoint(chain.from_iterable(receipts.values()), media_writes)
         if midpoint is not None:
             share, lag = midpoint

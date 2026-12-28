@@ -13,8 +13,8 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 from profile_report import (BodyGaps, ByteTiming, delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay,
-                            PacketTail, pipeline_activity, QueueStats, read_ahead, ReaderBatches, receive_rates,
-                            split_waits, StagingWrites,
+                            PacketTail, pipeline_activity, QueueStats, read_ahead, ReaderBatches, ReceiveGap,
+                            receive_rates, split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery, write_delays)
 from manifest_bench import (check_source_activity, http_progress, http_usage, memory_sample, paired_timing, run_order,
                             sample_labels, SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
@@ -154,6 +154,8 @@ def check_startup(path):
                 "staging write calls": 1, "mean write KiB": 1000 / 1024, "staging write ms": 2,
                 "video matched bytes": 0, "video receive to publish ms": -1, "video publish to AVIO ms": -1,
                 "median write ms": 2, "p95 write ms": 2, "max write ms": 2, "slow write share %": 100,
+                "max receive gap ms": -1, "gap mean fetches": -1, "gap without fetch ms": -1,
+                "gap reader wait ms": -1, "gap window wait ms": -1,
                 "to first write packets": 1, "to first write bytes": 1000, "to first write wait ms": 0}
     for key, value in expected.items():
         if result[key] != value:
@@ -171,6 +173,9 @@ def check_startup(path):
     if (delays["video matched bytes"] != 3000 or delays["video receive to publish ms"] != 0.4 or
             delays["video publish to AVIO ms"] != 0.7):
         raise AssertionError("incorrect byte-weighted delays")
+    if (delays["max receive gap ms"] != 0.299999 or delays["gap mean fetches"] != 1 or
+            delays["gap window wait ms"] != 0.2 or delays["gap without fetch ms"] or delays["gap reader wait ms"]):
+        raise AssertionError("incorrect activity in receive gap")
     path.write_text(sample + blocks + "2,download.receive,1,1,1,1100000,0,100\n" + footer)
     if dict(zip(labels, startup_times(path, "hls", True), strict=True))["video matched bytes"]:
         raise AssertionError("included a discarded prefix in mean byte delay")
@@ -601,6 +606,24 @@ def check_midpoint():
         raise AssertionError("missing input or output should have no midpoint")
 
 
+def check_receive_gap():
+    # A nested callback, a touching one and a second gap of equal length.
+    # Both active readers and both fetches overlap for part of the gap.
+    callbacks = [(22, 23), (0, 9), (3, 5), (33, 40), (9, 12)]
+    fetches = [(18, 30), (0, 16), (12, 14), (22, 40)]
+    waits = [(15, 20), (10, 17), (22, 23)]
+    gap = ReceiveGap.measure(callbacks, fetches, waits, [(13, 16), (16, 20)])
+    if gap != ReceiveGap(12, 22, 10, 2, 8, 7):
+        raise AssertionError(f"incorrect receive gap across inputs: {gap}")
+    if gap.metrics() != (1e-5, 1, 2e-6, 8e-6, 7e-6):
+        raise AssertionError("incorrect receive gap units")
+    for spans in ([], [(1, 5)], [(100, 105), (101, 105), (105, 107)]):
+        if ReceiveGap.measure(spans, [], [], []) is not None:
+            raise AssertionError("reported an initial, trailing or zero-length gap")
+    if ReceiveGap.measure([(0, 0), (10, 10)], [], [], []) != ReceiveGap(0, 10, 0, 10, 0, 0):
+        raise AssertionError("nonempty callbacks can have zero measured duration")
+
+
 def check_body_gaps():
     gaps = BodyGaps()
     gaps.receive(2, 1, 0, 5, 25)
@@ -930,6 +953,7 @@ def main():
     check_byte_timing()
     check_midpoint()
     check_wait_delivery()
+    check_receive_gap()
     check_body_gaps()
     check_startup_delivery()
     check_concurrency()
