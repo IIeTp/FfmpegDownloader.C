@@ -561,7 +561,8 @@ static AVStream *indexed_video(const AVFormatContext *format)
     if (format->nb_streams == 1) {
         AVStream *stream = format->streams[0];
         enum AVCodecID codec = stream->codecpar->codec_id;
-        return (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC) && indexed_frame_rate(stream) ? stream : NULL;
+        bool supported = codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_AV1;
+        return supported && indexed_frame_rate(stream) ? stream : NULL;
     }
     if (format->nb_streams != 2) {
         return NULL;

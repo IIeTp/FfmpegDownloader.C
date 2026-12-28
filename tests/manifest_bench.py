@@ -20,14 +20,19 @@ from types import SimpleNamespace
 from smoke import compare_remux, probe, run
 
 
-def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None, *, hevc=False):
+def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=None, hls_interleave=None,
+             *, codec=None, transport_stream=True):
     duration = f"{segment_ms / 1000:g}"
     source = [ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30",
               "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a",
-              "-threads:v", "2", "-g", str(segment_ms * 30 // 1000), "-bf", "3" if hevc else "0", "-c:a", "aac"]
+              "-threads:v", "2", "-g", str(segment_ms * 30 // 1000), "-c:a", "aac"]
+    if codec != "av1":
+        source.extend(["-bf", "3" if codec == "hevc" else "0"])
     if stereo_kbps:
         source.extend(["-ac:a", "2", "-b:a", f"{stereo_kbps}k"])
-    if hevc:
+    if codec == "av1":
+        video = ["-c:v", "libsvtav1", "-preset", "11", "-crf", "35", "-svtav1-params", "lp=2"]
+    elif codec == "hevc":
         video = ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "26",
                  "-x265-params", "pools=none:frame-threads=1:scenecut=0:open-gop=0:log-level=error"]
     elif avc:
@@ -43,8 +48,9 @@ def generate(ffmpeg, folder, seconds, size, avc, segment_ms=2000, stereo_kbps=No
     run(*source, *video, "-f", "dash", "-seg_duration", duration, "-use_timeline", "1", "-use_template", "1",
         "-adaptation_sets", "id=0,streams=v id=1,streams=a", "-hls_playlist", "1",
         "-hls_master_name", "master.m3u8", "stream.mpd", cwd=folder)
-    run(*source, *(video if avc or hevc else ["-c:v", "mpeg2video", "-q:v", "6"]),
-        "-f", "hls", "-hls_time", duration, "-hls_list_size", "0", "playlist.m3u8", cwd=folder)
+    if transport_stream:
+        run(*source, *(video if avc or codec == "hevc" else ["-c:v", "mpeg2video", "-q:v", "6"]),
+            "-f", "hls", "-hls_time", duration, "-hls_list_size", "0", "playlist.m3u8", cwd=folder)
 
 
 def files_for(folder, kind):
@@ -510,7 +516,7 @@ def benchmark(args, root, source, kind, base, stock):
                 compare_remux(args.ffprobe, outputs[1], outputs[0])
             if not cycle:
                 previous, current = [video_info(args.ffprobe, output) for output in outputs]
-                if (args.avc or args.hevc) and args.fixtures is None and kind != "hls":
+                if (args.avc or args.codec) and args.fixtures is None and kind != "hls":
                     rates = run(args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                                 "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", outputs[1]).strip()
                     if rates != "30/1,30/1":
@@ -552,12 +558,13 @@ def benchmark(args, root, source, kind, base, stock):
                 if (len(timing) < 2 or f"({before:.2f}%)" not in timing[1].split(",", 1)[0] or
                         not timing[1].endswith(f"({after:.2f}%)")):
                     raise AssertionError("packet submission timing differs from profile report")
-            if (args.avc or args.hevc) and args.fixtures is None and kind != "hls" and args.seconds >= 2 and args.segment_ms >= 1000:
+            if ((args.avc or args.codec) and args.fixtures is None and kind != "hls"
+                    and args.seconds >= 2 and args.segment_ms >= 1000):
                 early_audio = args.hls_interleave is None or (args.avc and 0 < args.hls_interleave < 20)
                 if early_audio and "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate video fixture did not use the fragment index")
-                if args.hevc and not early_audio and "ffmpeg.index_rate" in summary:
-                    raise AssertionError("combined HEVC input should use regular probing")
+                if args.codec and not early_audio and "ffmpeg.index_rate" in summary:
+                    raise AssertionError(f"combined {args.codec} input should use regular probing")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             calls = Counter(row["operation"] for row in rows)
             callbacks = calls["progress.callback"]
@@ -677,7 +684,11 @@ def main():
                         help="generate one HLS fMP4 input with video and audio, using FFmpeg frag_interleave=N")
     parser.add_argument("--size", default="640x360")
     parser.add_argument("--avc", action="store_true", help="use libx264 for both segment formats")
-    parser.add_argument("--hevc", action="store_true", help="generate HEVC with B-frames using libx265")
+    optional = parser.add_mutually_exclusive_group()
+    optional.add_argument("--hevc", dest="codec", action="store_const", const="hevc",
+                          help="generate HEVC with B-frames using libx265")
+    optional.add_argument("--av1", dest="codec", action="store_const", const="av1",
+                          help="generate fMP4 using libsvtav1")
     parser.add_argument("--prefer-avc", action="store_true", help="use libx264 if the local FFmpeg provides it")
     parser.add_argument("--progress", action="store_true", help="enable progress callbacks on both runs")
     parser.add_argument("--startup", action="store_true", help="compare startup timings with two profiling builds")
@@ -694,12 +705,16 @@ def main():
                         help="set one FFmpeg output option on the reference build")
     parser.add_argument("--candidate-mux-option", metavar="NAME=VALUE",
                         help="set one FFmpeg output option only on the candidate build")
-    parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"], default=["hls", "hls-fmp4", "dash"])
+    parser.add_argument("--kinds", nargs="+", choices=["hls", "hls-fmp4", "dash"])
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
-    if args.hevc and (args.avc or args.prefer_avc or args.fixtures):
-        parser.error("--hevc generates fixtures and cannot be combined with --avc, --prefer-avc or --fixtures")
+    if args.codec and (args.avc or args.prefer_avc or args.fixtures):
+        parser.error(f"--{args.codec} generates fixtures and cannot be combined with --avc, --prefer-avc or --fixtures")
+    if not args.kinds:
+        args.kinds = ["hls-fmp4", "dash"] if args.codec == "av1" else ["hls", "hls-fmp4", "dash"]
+    if args.codec == "av1" and "hls" in args.kinds:
+        parser.error("--av1 generates only fMP4, use --kinds hls-fmp4 dash")
     if args.runner_timeout <= 0:
         parser.error("--runner-timeout must be a positive number of seconds")
     if args.segment_ms <= 0 or args.segment_ms * 30 % 1000 or (args.stereo_kbps is not None and args.stereo_kbps <= 0):
@@ -739,12 +754,16 @@ def main():
             source.mkdir()
             if args.prefer_avc:
                 args.avc = "libx264" in run(args.ffmpeg, "-hide_banner", "-encoders").split()
-            encoder = os.environ.get("FMD_TEST_HEVC_ENCODER", args.ffmpeg) if args.hevc else args.ffmpeg
-            if args.hevc and "libx265" not in run(encoder, "-hide_banner", "-encoders").split():
-                print("HEVC fixtures need FFmpeg with libx265 (FMD_TEST_HEVC_ENCODER)", file=sys.stderr)
-                sys.exit(77)
+            encoder = args.ffmpeg
+            if args.codec:
+                variable = f"FMD_TEST_{args.codec.upper()}_ENCODER"
+                encoder = os.environ.get(variable, args.ffmpeg)
+                required = "libx265" if args.codec == "hevc" else "libsvtav1"
+                if required not in run(encoder, "-hide_banner", "-encoders").split():
+                    print(f"{args.codec} fixtures need FFmpeg with {required} ({variable})", file=sys.stderr)
+                    sys.exit(77)
             generate(encoder, source, args.seconds, args.size, args.avc, args.segment_ms, args.stereo_kbps,
-                     args.hls_interleave, hevc=args.hevc)
+                     args.hls_interleave, codec=args.codec, transport_stream="hls" in args.kinds)
         stock = None
         if args.reference_ffmpeg and any(k != "hls" for k in args.kinds):
             stock = stock_remuxes(args, root, source)

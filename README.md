@@ -74,10 +74,12 @@ and stereo AAC at 160 kbit/s. The default uses two-second segments and mono AAC.
 30 fps generator accepts durations that correspond to a whole number of video frames.
 Use `--kinds hls-fmp4 --hls-interleave 4 --avc` to generate one fMP4 playlist with
 interleaved H.264 and AAC samples. A value of zero groups each track's samples.
-Use `--hevc` to generate HEVC with B-frames. The optional profile test `manifest-hevc`
-needs libx265 in the fixture generator. Set `FMD_TEST_HEVC_ENCODER` to a separate
-FFmpeg executable if needed. This leaves the downloader's FFmpeg runtime unchanged.
-For clear fMP4 containing a single H.264 or HEVC video stream, the reader can supply
+Use `--hevc` to generate HEVC with B-frames or `--av1` for AV1 in fMP4.
+The optional profile tests `manifest-hevc` and `manifest-av1` use libx265 and
+libsvtav1, respectively. If needed, set `FMD_TEST_HEVC_ENCODER` or
+`FMD_TEST_AV1_ENCODER` to the path of a separate FFmpeg executable for fixture
+generation. This leaves the downloader's FFmpeg runtime unchanged.
+For clear fMP4 with a single H.264, HEVC or AV1 video stream, the reader can supply
 a missing common frame rate when 20 indexed DTS intervals match the declared average.
 This also applies to H.264 with one AAC stream if its first indexed packet precedes
 the end of that span. FFmpeg still checks stream parameters.
