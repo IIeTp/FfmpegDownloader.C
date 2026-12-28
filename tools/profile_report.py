@@ -53,6 +53,7 @@ def report(args, trace):
     moments = {}
     segments = defaultdict(dict)
     http = defaultdict(list)
+    allocations = []
     if trace:
         trace.write("[")
     separator = ""
@@ -82,6 +83,10 @@ def report(args, trace):
             s["first_copy"] = min(s.get("first_copy", start), start)
         if name == "wait.segment":
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
+        if name == "buffer.alloc" and not e["status"]:
+            allocations.append((end, e["bytes"]))
+        elif name == "buffer.free":
+            allocations.append((start, -e["bytes"]))
         if name == "http.perform":
             for key in ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us"):
                 if e[key] != "" and e[key] > 0:
@@ -109,6 +114,12 @@ def report(args, trace):
     print("Role         Operation                   Count    Total ms     Self ms        Bytes")
     for (role, key), (count, wall, own, size) in sorted(totals.items(), key=lambda item: -item[1][2]):
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}")
+    if allocations:
+        live = peak = 0
+        for _, change in sorted(allocations):
+            live += change
+            peak = max(peak, live)
+        print(f"Payload block allocations: {peak} bytes peak, {live} bytes outstanding")
     for track, (count, size) in sorted(tracks.items()):
         print(f"Track {track}: {count} packets, {size} bytes")
     for key, times in http.items():

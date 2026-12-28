@@ -61,12 +61,19 @@ static bool release_reference(struct fmd_block *block)
     return true;
 }
 
+static void free_block(struct fmd_block *block)
+{
+    FMD_SCOPE("buffer.free");
+    FMD_VALUES(sizeof(*block), 0);
+    free(block);
+}
+
 void fmd_release_blocks(struct fmd_block *block)
 {
     while (block != NULL) {
         struct fmd_block *next = block->next;
         if (release_reference(block)) {
-            free(block);
+            free_block(block);
         }
         block = next;
     }
@@ -79,7 +86,7 @@ void fmd_release_payload_block(struct fmd_session *session, size_t input, struct
             (void)atomic_fetch_sub_explicit(&session->inputs[input].retained_bytes, block->length,
                                             memory_order_relaxed);
         }
-        free(block);
+        free_block(block);
     }
 }
 
