@@ -145,6 +145,11 @@ including headers and unfilled space. Idle spare blocks are excluded.
 For each input, the report breaks down the first block of each segment into worker
 start to first body bytes, first bytes to publication in memory, and publication to
 first read. These medians include initialization segments and any retry delays.
+The reader stall breakdown counts just the blocked intervals for each input.
+It splits each wait at worker start, the first nonempty body callback and the
+first block publication. Later waits for more blocks count under `after first block`.
+Segments with missing milestones count under `unknown`. Waits on different
+inputs can run concurrently.
 The response mode describes eligibility for early reading. `range` has a strong ETag,
 `untagged` lacks a strong ETag, `whole` is HTTP 200 and `buffered` covers inputs that
 require buffering regardless of the response, such as initialization segments.

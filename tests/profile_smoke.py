@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import events, manifest_activity, pipeline_activity, read_ahead
+from profile_report import events, manifest_activity, pipeline_activity, read_ahead, split_waits
 from manifest_bench import paired_timing, run_order
 
 
@@ -26,6 +26,19 @@ def check_pairs():
         raise AssertionError("incorrect paired timing or median absolute deviation")
     if paired_timing([before, after], 0) != (0, 0, 0):
         raise AssertionError("ties counted as wins")
+
+
+def check_waits():
+    # A wait can straddle multiple milestones. A shared initialization
+    # segment may have no worker of its own.
+    segments = {(0, 0): {"start": 10, "received": 20, "published": 40},
+                (0, 1): {"start": 12, "received": 14, "published": 15},
+                (0, 2): {}, (1, 0): {"start": 0, "received": 0, "published": 1}}
+    waits = [(30, 43, 0), (3, 23, 0), (44, 49, 1), (50, 60, 2), (60, 60, 2)]
+    if split_waits(0, waits, segments) != (7, 10, 13, 8, 10):
+        raise AssertionError("incorrect split of reader stalls across milestones")
+    if split_waits(1, [(0, 2, 0)], segments) != (0, 0, 1, 1, 0):
+        raise AssertionError("reader stall attributed to the wrong input")
 
 
 def check_read_ahead():
@@ -150,6 +163,7 @@ def check_http_details(trace):
 
 def main():
     check_pairs()
+    check_waits()
     check_read_ahead()
     check_manifest()
     check_concurrency()

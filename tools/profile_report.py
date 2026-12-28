@@ -278,6 +278,24 @@ class Track:
             print(f"  DTS {self.first_dts:.6f} -> {self.last_dts:.6f} s, {self.regressions} backwards")
 
 
+def split_waits(index, waits, segments):
+    """Split only time spent blocked, even across a series of short waits."""
+    before = body = buffer = later = unknown = 0
+    for start, end, ordinal in waits:
+        segment = segments[index, ordinal]
+        if not all(key in segment for key in ("start", "received", "published")):
+            unknown += end - start
+            continue
+        worker = min(end, max(start, segment["start"]))
+        received = min(end, max(worker, segment["received"]))
+        published = min(end, max(received, segment["published"]))
+        before += worker - start
+        body += received - worker
+        buffer += published - received
+        later += end - published
+    return before, body, buffer, later, unknown
+
+
 def describe_readiness(rows):
     modes = Counter(s["mode"] for s in rows if "mode" in s)
     if modes:
@@ -484,35 +502,42 @@ def report(args, trace):
               f"{connections.count(0)} requests without a new connection")
     for key, times in http.items():
         print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
-    for index in sorted({i for i, _ in segments}):
-        rows = [s for (i, _), s in segments.items() if i == index and "download" in s]
-        if rows:
-            times = sorted(s["download"] / 1e6 for s in rows)
-            early = [s["fetch_end"] - s["first_copy"] for s in rows
-                     if "first_copy" in s and s["first_copy"] < s.get("fetch_end", 0)]
-            print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
-                  f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
-            describe_readiness(rows)
-            reads = input_reads[index]
-            if reads:
-                print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))
-            queue = sorted((s["start"] - s["assigned"]) / 1e6 for s in rows if "assigned" in s)
-            if queue:
-                print(f"  Dispatch to worker p50 {median(queue):.3f} ms, max {queue[-1]:.3f} ms")
-            buffered = sorted((s["first_copy"] - s["fetch_end"]) / 1e6 for s in rows
-                              if "first_copy" in s and "fetch_end" in s and s["first_copy"] >= s["fetch_end"])
-            if buffered:
-                print(f"  {len(buffered)} segments buffered before first read, "
-                      f"median {median(buffered):.3f} ms, max {buffered[-1]:.3f} ms")
-            if early:
-                print(f"  {len(early)} segments read before fetch returned, "
-                      f"median overlap {median(early) / 1e6:.3f} ms")
-            submitted = [s for s in rows if "first_submit" in s and "fetch_end" in s]
-            if submitted:
-                ahead = sum(s["first_submit"] < s["fetch_end"] for s in submitted)
-                last = [(s["last_submit"] - s["fetch_end"]) / 1e6 for s in submitted]
-                print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
-                      f"median last submission minus fetch end {median(last):.3f} ms")
+    downloads = defaultdict(list)
+    for (index, _), segment in segments.items():
+        if "download" in segment:
+            downloads[index].append(segment)
+    for index, rows in sorted(downloads.items()):
+        times = sorted(s["download"] / 1e6 for s in rows)
+        early = [s["fetch_end"] - s["first_copy"] for s in rows
+                 if "first_copy" in s and s["first_copy"] < s.get("fetch_end", 0)]
+        print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
+              f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
+        describe_readiness(rows)
+        if index in reader_waits:
+            parts = split_waits(index, reader_waits[index], segments)
+            labels = ("before worker", "worker to bytes", "bytes to publish", "after first block", "unknown")
+            print(f"  Reader blocked {sum(parts) / 1e6:.3f} ms: " + ", ".join(
+                f"{label} {duration / 1e6:.3f}" for label, duration in zip(labels, parts)))
+        reads = input_reads[index]
+        if reads:
+            print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))
+        queue = sorted((s["start"] - s["assigned"]) / 1e6 for s in rows if "assigned" in s)
+        if queue:
+            print(f"  Dispatch to worker p50 {median(queue):.3f} ms, max {queue[-1]:.3f} ms")
+        buffered = sorted((s["first_copy"] - s["fetch_end"]) / 1e6 for s in rows
+                          if "first_copy" in s and "fetch_end" in s and s["first_copy"] >= s["fetch_end"])
+        if buffered:
+            print(f"  {len(buffered)} segments buffered before first read, "
+                  f"median {median(buffered):.3f} ms, max {buffered[-1]:.3f} ms")
+        if early:
+            print(f"  {len(early)} segments read before fetch returned, "
+                  f"median overlap {median(early) / 1e6:.3f} ms")
+        submitted = [s for s in rows if "first_submit" in s and "fetch_end" in s]
+        if submitted:
+            ahead = sum(s["first_submit"] < s["fetch_end"] for s in submitted)
+            last = [(s["last_submit"] - s["fetch_end"]) / 1e6 for s in submitted]
+            print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
+                  f"median last submission minus fetch end {median(last):.3f} ms")
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
         if "wait" in s:
             detail = ""
