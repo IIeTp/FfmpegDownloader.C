@@ -655,6 +655,21 @@ class QueueStats:
                   f"pending media, {self.audio / self.blocked:.2f} buffered small audio")
 
 
+@dataclass
+class MutexStats:
+    count: int = 0
+    busy: int = 0
+    busy_ns: int = 0
+    longest_ns: int = 0
+
+    def observe(self, status, duration):
+        self.count += 1
+        if status == 1:
+            self.busy += 1
+            self.busy_ns += duration
+            self.longest_ns = max(self.longest_ns, duration)
+
+
 class SegmentWaits:
     """Track waits by thread. A repeat is attributed to the preceding wait's result."""
 
@@ -741,6 +756,8 @@ def report(args, trace):
     allocations = []
     reader_waits = defaultdict(list)
     wait_stats = defaultdict(SegmentWaits)
+    mutex_events = Counter()
+    locks = defaultdict(MutexStats)
     storage = []
     intervals = defaultdict(list)
     media_writes = []
@@ -758,6 +775,9 @@ def report(args, trace):
     separator = ""
     for e in events(args.profile):
         name, role = e["operation"], e["role"]
+        if name == "mutex.acquire":
+            mutex_events[e["thread"]] += 1
+            locks[role, e["function"]].observe(e["status"], e["wall_ns"])
         owner = e["input"] - 1, e["segment"] - 1
         start, end = e["start_ns"], e["end"]
         if packet_tail is not None:
@@ -853,7 +873,9 @@ def report(args, trace):
             if owner[0] >= 0 and owner[1] >= 0:
                 reader_waits[owner[0]].append((start, end, owner[1]))
                 input_waits[owner[0]][e["ffmpeg"] or "other"] += end - start
-                if wait_stats[owner[0]].observe(e["thread"], e["id"], e["parent"], owner, e["status"]):
+                # Ignore optional mutex probes when testing for adjacent waits.
+                sequence = e["id"] - mutex_events[e["thread"]]
+                if wait_stats[owner[0]].observe(e["thread"], sequence, e["parent"], owner, e["status"]):
                     segments[owner]["repeats"] = segments[owner].get("repeats", 0) + 1
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "buffer.alloc" and not e["status"]:
@@ -934,6 +956,11 @@ def report(args, trace):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     pipeline_activity(intervals, transfers, last_dispatch)
+    if locks:
+        print("Mutex acquisitions by role and calling function (busy time summed over threads)")
+        for (role, function), stats in sorted(locks.items(), key=lambda item: (-item[1].busy_ns, item[0])):
+            print(f"  {role} {function}: {stats.busy}/{stats.count} busy, "
+                  f"{stats.busy_ns / 1e6:.3f} ms total, {stats.longest_ns / 1e6:.3f} ms max")
     receive_rates(transfers, receipts)
     startup_delivery(receipts, segments, moments.get("ffmpeg.write"))
     if args.by_concurrency:

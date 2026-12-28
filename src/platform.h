@@ -28,7 +28,12 @@ bool fmd_sync_init(fmd_mutex *mutex, fmd_condition *condition);
 void fmd_sync_destroy(fmd_mutex *mutex, fmd_condition *condition);
 bool fmd_condition_init(fmd_condition *condition);
 void fmd_condition_destroy(fmd_condition *condition);
+#if defined(FMD_PROFILE) && !defined(_WIN32)
+void fmd_lock_at(fmd_mutex *mutex, const char *function);
+#define fmd_lock(mutex) fmd_lock_at((mutex), __func__)
+#else
 void fmd_lock(fmd_mutex *mutex);
+#endif
 void fmd_unlock(fmd_mutex *mutex);
 void fmd_signal(fmd_condition *condition);
 void fmd_notify_one(fmd_condition *condition);

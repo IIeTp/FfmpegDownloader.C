@@ -215,6 +215,19 @@ def check_startup(path):
     polls = dict(zip(labels, startup_times(path, "hls", True), strict=True))
     if polls != {**repeated, "segment timeouts": 3, "repeats after timeout": 2}:
         raise AssertionError("incorrect classification of repeated waits after cancellation polls")
+    # A cancellation poll takes the mutex again inside the first wait.
+    # Optional lock instrumentation must not interrupt consecutive waits.
+    nest = []
+    for line in lines:
+        fields = line.split(",")
+        if fields[0] == "3" and int(fields[8]) > 2:
+            fields[8] = str(int(fields[8]) + 1)
+        nest.append(",".join(fields))
+        if fields[0] == "3" and fields[8] == "2":
+            nest.append("3,mutex.acquire,1,1,2,107,1,0,3,2")
+    path.write_text("\n".join(nest) + "\n" + footer)
+    if polls != dict(zip(labels, startup_times(path, "hls", True), strict=True)):
+        raise AssertionError("optional mutex diagnostics changed wait counts")
     more = """1,io.write,0,0,200000,2500000,0,100
 1,io.write,0,0,100000,3000000,1,0
 1,io.write,0,0,600000,3500000,0,500
@@ -802,7 +815,7 @@ def main():
         full = Path(folder) / "complete.csv"
         short = Path(folder) / "truncated.csv"
         workers = Path(folder) / "workers.csv"
-        env = dict(os.environ, FMD_PROFILE=str(workers), FMD_PROFILE_LIMIT_MIB="1")
+        env = dict(os.environ, FMD_PROFILE=str(workers), FMD_PROFILE_LIMIT_MIB="1", FMD_PROFILE_LOCKS="0")
         subprocess.run([sys.argv[1], "--workers"], env=env, check=True, timeout=30)
         responses = [row for row in events(workers) if row["operation"] == "http.perform"]
         if (len({row["thread"] for row in responses}) != 23 or
@@ -813,6 +826,20 @@ def main():
         repeat = subprocess.run([sys.argv[1], "--workers"], env=env, check=True, timeout=30, capture_output=True)
         if b"FMD_PROFILE" not in repeat.stderr or workers.read_bytes() != saved:
             raise AssertionError("an existing profile path must be diagnosed and preserved")
+        locks = Path(folder) / "locks.csv"
+        subprocess.run([sys.argv[1], "--workers"], env=dict(env, FMD_PROFILE=str(locks), FMD_PROFILE_LOCKS="1"),
+                       check=True, timeout=30)
+        acquisitions = [row for row in events(locks) if row["operation"] == "mutex.acquire"]
+        if (b"mutex.acquire" in saved or len(acquisitions) != 23 or
+                {row["input"] for row in acquisitions} != set(range(1, 24)) or
+                any(row["function"] != "short_trace" or row["caller"] != "worker" or row["status"] not in (0, 1)
+                    for row in acquisitions)):
+            raise AssertionError("incorrect mutex call site or inherited ownership")
+        report = Path(__file__).parents[1] / "tools/profile_report.py"
+        text = subprocess.check_output([sys.executable, "-B", report, locks], text=True)
+        busy = sum(row["status"] for row in acquisitions)
+        if f"worker short_trace: {busy}/23 busy" not in text:
+            raise AssertionError(text)
         for trace, limit in ((full, 16), (short, 1)):
             env = dict(os.environ, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1", FMD_PROFILE_LIMIT_MIB=str(limit))
             subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)

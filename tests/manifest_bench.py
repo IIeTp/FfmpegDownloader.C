@@ -324,6 +324,7 @@ def startup_times(path, kind, http=False, *, https=False):
     handshakes = []
     video_wait = window_wait = free_slot_time = 0
     waits = SegmentWaits()
+    mutex_events = Counter()
     setup_ns = setup_wait = setup_bytes = 0
     setup_thread, setup_end = None, 0
     peak_pending = -1
@@ -347,6 +348,9 @@ def startup_times(path, kind, http=False, *, https=False):
             if len(event) != len(header):
                 raise AssertionError(f"invalid startup trace row {reader.line_num}")
             name = event[col.operation]
+            if name == "mutex.acquire":
+                mutex_events[event[col.thread]] += 1
+                continue
             if staging.first is None and name in ("ffmpeg.write", "io.write", "wait.packet", "wait.segment"):
                 stamp = int(event[col.start_ns])
                 staging.observe(name, event[col.thread], stamp, stamp + int(event[col.wall_ns]), int(event[col.bytes]))
@@ -360,7 +364,9 @@ def startup_times(path, kind, http=False, *, https=False):
             if name == "wait.segment":
                 if indexed:
                     owner = (event[col.input], event[col.segment])
-                    waits.observe(event[col.thread], int(event[col.id]), event[col.parent], owner, int(event[col.status]))
+                    thread = event[col.thread]
+                    waits.observe(thread, int(event[col.id]) - mutex_events[thread], event[col.parent],
+                                  owner, int(event[col.status]))
                 else:
                     waits.count += 1
                 if event[col.input] == "1":

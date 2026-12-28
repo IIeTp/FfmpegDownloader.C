@@ -48,7 +48,7 @@ static thread_local struct fmd_event *current;
 static const char *path;
 static size_t page_limit;
 static uint64_t origin;
-static bool cpu, packets;
+static bool cpu, packets, locks;
 
 struct usage {
     struct rusage process;
@@ -113,6 +113,7 @@ static uint64_t now(clockid_t id)
 
 static void export_profile(void)
 {
+    locks = false;
     FILE *file = fopen(path, "wx");
     if (file == NULL)
         perror("FMD_PROFILE");
@@ -209,6 +210,7 @@ void fmd_profile_start(void)
     page_limit = mib * 1048576 / sizeof(struct page);
     cpu = enabled("FMD_PROFILE_CPU");
     packets = enabled("FMD_PROFILE_PACKETS");
+    locks = enabled("FMD_PROFILE_LOCKS");
     path = output;
     snapshot(&before);
     origin = now(CLOCK_MONOTONIC);
@@ -279,6 +281,13 @@ struct fmd_scope fmd_profile_enter(const char *name, const char *function, struc
     if (cpu || !e->parent)
         e->cpu = now(CLOCK_THREAD_CPUTIME_ID);
     return scope;
+}
+
+struct fmd_scope fmd_profile_lock_enter(const char *function)
+{
+    if (!locks)
+        return (struct fmd_scope){};
+    return fmd_profile_enter("mutex.acquire", function, (struct fmd_owner){});
 }
 
 void fmd_profile_leave(struct fmd_scope *scope)

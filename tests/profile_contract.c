@@ -19,12 +19,16 @@ static void nested(int64_t index)
     fmd_profile_http(fmd_scope_, times);
 }
 
+static fmd_mutex trace_mutex;
+
 // fmd_thread_call uses a mutable worker context.
 // cppcheck-suppress constParameterCallback
 static void short_trace(void *opaque)
 {
     const int *index = opaque;
     FMD_SCOPE("worker", .input = (size_t)*index + 1);
+    fmd_lock(&trace_mutex);
+    fmd_unlock(&trace_mutex);
     nested(*index);
 }
 
@@ -35,6 +39,10 @@ static int run_workers(void)
     int indices[count];
     struct fmd_thread_call calls[count];
     fmd_thread threads[count];
+    fmd_condition condition;
+    if (!fmd_sync_init(&trace_mutex, &condition)) {
+        return 1;
+    }
     int started = 0;
     while (started < count) {
         indices[started] = started;
@@ -47,6 +55,7 @@ static int run_workers(void)
     for (int i = 0; i < started; ++i) {
         fmd_thread_join(threads[i]);
     }
+    fmd_sync_destroy(&trace_mutex, &condition);
     return started != count;
 }
 

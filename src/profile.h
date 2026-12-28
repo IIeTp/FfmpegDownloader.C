@@ -16,6 +16,7 @@ struct fmd_scope {
 
 /* The test executables record one invocation. All names must have static storage. */
 void fmd_profile_start(void);
+struct fmd_scope fmd_profile_lock_enter(const char *function);
 void fmd_profile_http(struct fmd_scope scope, const int64_t times[6]);
 struct fmd_scope fmd_profile_enter(const char *name, const char *function, struct fmd_owner owner);
 void fmd_profile_leave(struct fmd_scope *scope);

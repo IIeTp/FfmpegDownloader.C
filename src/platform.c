@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "profile.h"
 
 #ifdef _WIN32
 #include <process.h>
@@ -112,7 +113,26 @@ void fmd_sync_destroy(fmd_mutex *mutex, fmd_condition *condition)
 
 bool fmd_condition_init(fmd_condition *condition) { return pthread_cond_init(condition, NULL) == 0; }
 void fmd_condition_destroy(fmd_condition *condition) { (void)pthread_cond_destroy(condition); }
+#ifdef FMD_PROFILE
+void fmd_lock_at(fmd_mutex *mutex, const char *function)
+{
+    struct fmd_scope scope = fmd_profile_lock_enter(function);
+    if (scope.event == NULL) {
+        (void)pthread_mutex_lock(mutex);
+        return;
+    }
+    /* Only the opt-in diagnostic changes the acquisition path. All FMD
+     * mutexes use default attributes, without recursive or robust mode. */
+    int result = pthread_mutex_trylock(mutex);
+    if (result != 0) {
+        (void)pthread_mutex_lock(mutex);
+    }
+    fmd_profile_leave(&scope);
+    fmd_profile_values(scope, 0, result == EBUSY);
+}
+#else
 void fmd_lock(fmd_mutex *mutex) { (void)pthread_mutex_lock(mutex); }
+#endif
 void fmd_unlock(fmd_mutex *mutex) { (void)pthread_mutex_unlock(mutex); }
 void fmd_signal(fmd_condition *condition) { (void)pthread_cond_broadcast(condition); }
 void fmd_notify_one(fmd_condition *condition) { (void)pthread_cond_signal(condition); }

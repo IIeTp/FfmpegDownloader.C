@@ -341,8 +341,8 @@ mean of -1 indicates no window waits or a trace without slot counts. Older
 traces also report -1 for peak pending media.
 Across all inputs, `segment waits` counts waits for payload data. The subset
 `repeat waits` immediately follows another wait for the same input and segment
-under the same parent on the same thread, with no intervening trace event.
-This includes timed cancellation polls. The report breaks these counts down
+under the same parent on the same thread, with no intervening operation
+apart from optional mutex diagnostics. This includes timed cancellation polls. The report breaks these counts down
 by input. Traces without event or parent IDs give -1 for repeats.
 When the caller reads a single input, it polls cancellation every 50 ms
 while waiting for segment data. `segment timeouts` counts waits that the OS
@@ -415,6 +415,18 @@ response validation. `wait.retry` measures actual backoff, summed across workers
 The maximum per-track submission gap runs from one write return to the next call for that track,
 including time spent on other tracks. `FMD_PROFILE_PACKETS=1` adds packet timestamps and DTS checks.
 Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Sampling CPU clocks adds per-event overhead.
+
+To investigate contention, set `FMD_PROFILE_LOCKS=1` together with `FMD_PROFILE`.
+For each explicit FMD mutex acquisition, the POSIX profiling build first tries
+the mutex without blocking. A busy result triggers the usual blocking call.
+The `mutex.acquire` row identifies the calling function and inherits the
+current input, segment and track when available. Status 1 means the first
+try found a busy mutex. The report groups acquisitions by thread role and
+function, with total and longest elapsed time for busy acquisitions.
+These durations include the initial try and can overlap across threads.
+Reacquisitions inside condition waits are part of the wait itself.
+Leave this diagnostic off for throughput measurements. It changes lock
+timing and uses extra trace space.
 The report shows how much each input retains at the combined buffer peak, each input's own
 peak and the five largest segments at the combined peak. Allocation sizes include block headers
 and, in tracing builds, two source indices. Shared initialization blocks count once against
