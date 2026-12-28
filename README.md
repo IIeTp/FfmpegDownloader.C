@@ -90,6 +90,13 @@ With a single input starting directly with media, such as a transport stream pla
 the scheduler can dispatch the first segment while it starts the remaining workers.
 That segment can reuse the playlist connection. Other requests can start before its
 response arrives. Live runtime settings keep the original worker startup sequence.
+With at least four slots, a timed pair of clear fMP4 inputs (video first,
+audio second, each starting with an initialization segment) can queue its
+first four requests before starting the workers. The first video fragment
+is then first in the worker queue if selected in that batch. This lets it
+reuse a manifest connection while the initialization requests run in parallel.
+The scheduler still reports dispatches in plan priority order. Actual HTTP
+request order depends on worker scheduling. Live runtime settings skip this step.
 
 The curl test client keeps up to 32 idle handles to reuse connections between bursts. The
 application controls connection pooling in its own transport. The plan's parallelism limits

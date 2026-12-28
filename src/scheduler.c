@@ -364,6 +364,18 @@ static bool ensure_workers(struct fmd_session *session, size_t slots)
     return true;
 }
 
+static bool paired_fmp4_inputs(const struct fmd_session *session)
+{
+    if (!session->has_timeline || session->plan->input_count != 2) {
+        return false;
+    }
+    const struct fmd_input_data *video = &session->inputs[0];
+    const struct fmd_input_data *audio = &session->inputs[1];
+    return video->video && audio->av && !audio->video && video->cenc.key == NULL && audio->cenc.key == NULL &&
+        video->first_media == 1 && audio->first_media == 1 &&
+        video->segments[0].input_format == FMD_INPUT_FMP4 && audio->segments[0].input_format == FMD_INPUT_FMP4;
+}
+
 static void schedule(void *opaque)
 {
     struct fmd_session *session = opaque;
@@ -377,13 +389,18 @@ static void schedule(void *opaque)
         /* Dispatch the first media request while starting the other workers.
          * It can reuse the playlist connection. Do not wait for a response or
          * sample a live runtime callback an extra time during startup. */
-        bool start_first = session->worker_count == 0 && slots > 1 && session->plan->runtime_settings == NULL &&
+        bool starting = session->work_write == 0 && session->plan->runtime_settings == NULL;
+        bool start_first = starting && slots > 1 &&
             session->plan->input_count == 1 && session->work_count > 1 &&
             !session->plan->inputs[0].segments[0].initialization;
+        /* Queue both maps and the first media requests before starting the
+         * workers. The video can then reuse a warm manifest connection while
+         * the small maps arrive in parallel. Keep dispatch callbacks in order. */
+        bool queue_pair = starting && slots >= 4 && paired_fmp4_inputs(session);
         if (start_first) {
             slots = 1;
         }
-        bool workers = slots != 0 && ensure_workers(session, slots);
+        bool workers = queue_pair || (slots != 0 && ensure_workers(session, slots));
         fmd_lock(&session->mutex);
         if (fmd_session_cancelled(session)) {
             break;
@@ -405,7 +422,8 @@ static void schedule(void *opaque)
         if (!session->has_timeline && session->active_count < slots) {
             preferred = percentage_priority(session, slots - session->active_count);
         }
-        while (!fmd_session_cancelled(session) && session->remaining_to_assign != 0 && session->active_count < slots) {
+        size_t limit = queue_pair ? 4 : slots;
+        while (!fmd_session_cancelled(session) && session->remaining_to_assign != 0 && session->active_count < limit) {
             if (session->has_timeline) {
                 observe_consumption(session);
             }
@@ -432,7 +450,12 @@ static void schedule(void *opaque)
             FMD_VALUES(0, reason);
             ++session->active_count;
             FMD_QUEUE(slots, session);
-            session->assigned_work[session->work_write++] = work;
+            size_t position = session->work_write++;
+            if (queue_pair && index == 0 && work.ordinal == 1) {
+                session->assigned_work[position] = session->assigned_work[0];
+                position = 0;
+            }
+            session->assigned_work[position] = work;
             if (session->remaining_to_assign != 0) {
                 fmd_notify_one(&session->work_ready);
             }
@@ -442,8 +465,8 @@ static void schedule(void *opaque)
         if (fmd_session_cancelled(session) || downloaded) {
             break;
         }
-        if (!start_first && session->finished_read == session->finished_count && session->runtime_event == event &&
-            !session->progress_pending) {
+        if (!start_first && !queue_pair && session->finished_read == session->finished_count &&
+            session->runtime_event == event && !session->progress_pending) {
             FMD_SCOPE(session->active_count < slots && session->remaining_to_assign ? "wait.window" : "wait.scheduler");
             FMD_QUEUE(slots, session);
             if (session->plan->runtime_settings == NULL || session->runtime_watched) {
