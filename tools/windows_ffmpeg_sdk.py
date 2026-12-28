@@ -13,7 +13,14 @@ from unix_runtime_ci import FIXTURE_COMPONENTS, VERSIONS, run, sha256
 TOOLCHAIN = "llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64"
 TOOLCHAIN_URL = f"https://github.com/mstorsjo/llvm-mingw/releases/download/20260922/{TOOLCHAIN}.tar.xz"
 TOOLCHAIN_SHA256 = "bb7bb7654b33d5aa8712acb837c963b2e0c56352560c76105270a3268c665c21"
-TARGETS = {"arm64": ("aarch64", "aarch64"), "x86": ("i686", "x86_32")}
+TARGETS = {"arm64": ("aarch64", "aarch64"), "x86": ("i686", "x86_32"), "x64": ("x86_64", "x86_64")}
+# Only 8.1.4 lacks a permanent x64 release archive. Pin the upstream tarball
+# using the checksum published in Homebrew's ffmpeg@8 formula.
+X64_VERSIONS = {"8.1.4": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac"}
+
+
+def sdk_versions(architecture):
+    return X64_VERSIONS if architecture == "x64" else VERSIONS
 
 
 def unpack(work, name, url, expected, log):
@@ -32,10 +39,10 @@ def unpack(work, name, url, expected, log):
     return source
 
 
-def build_sdk(work, version, prefix, arch, jobs):
+def build_sdk(work, version, checksum, prefix, arch, jobs):
     log = work / "logs" / f"ffmpeg-{version}.log"
     name = f"ffmpeg-{version}"
-    source = unpack(work, name, f"https://ffmpeg.org/releases/{name}.tar.xz", VERSIONS[version], log)
+    source = unpack(work, name, f"https://ffmpeg.org/releases/{name}.tar.xz", checksum, log)
     sdk = work / "sdk" / version
     build = work / "build" / version
     build.mkdir(parents=True, exist_ok=True)
@@ -60,11 +67,12 @@ def main():
     triple, arch = TARGETS[args.architecture]
     prefix = toolchain / "bin" / f"{triple}-w64-mingw32-"
     jobs = min(os.cpu_count() or 1, 8)
-    for version in VERSIONS:
-        build_sdk(work, version, prefix, arch, jobs)
+    versions = sdk_versions(args.architecture)
+    for version, checksum in versions.items():
+        build_sdk(work, version, checksum, prefix, arch, jobs)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     info = {"source_commit": revision, "architecture": args.architecture,
-            "toolchain_sha256": TOOLCHAIN_SHA256, "ffmpeg": VERSIONS}
+            "toolchain_sha256": TOOLCHAIN_SHA256, "ffmpeg": versions}
     sdk = work / "sdk"
     (sdk / "SOURCE.json").write_text(json.dumps(info, indent=2) + "\n", encoding="ascii")
     files = sorted(path for path in sdk.rglob("*") if path.is_file() and path.name != "SHA256SUMS")

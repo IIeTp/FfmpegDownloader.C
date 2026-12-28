@@ -13,8 +13,7 @@ import sys
 from urllib.request import urlopen
 from zipfile import ZipFile, ZipInfo
 
-from unix_runtime_ci import VERSIONS
-from windows_ffmpeg_sdk import TOOLCHAIN_SHA256
+from windows_ffmpeg_sdk import TOOLCHAIN_SHA256, sdk_versions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,9 +37,6 @@ ARCHIVES = {
               "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65"),
     "curl": ("https://curl.se/windows/dl-8.24.0_1/curl-8.24.0_1-win64-mingw.zip",
              "12ebcfb9d525207a0857bebbaa06e7d5864cce0c862ea8b26aaa58ee70698d4a"),
-    "8.1.4": (f"{GITHUB}/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-03-12-48/"
-              "ffmpeg-n8.1.4-win64-lgpl-shared-8.1.zip",
-              "9b5b520180e6b356a4b8d56ec350fb48d6bb648caaedc5a156dfdbba8a0b5f1f"),
     **{version: (f"{GYAN}/{version}/ffmpeg-{version}-full_build-shared.zip", checksum)
        for version, checksum in GYAN_RELEASES.items()},
 }
@@ -172,10 +168,11 @@ def verify_ffmpeg_sdk(root, architecture):
         raise ValueError(f"Invalid FFmpeg SDK checksums in {root}")
     source = json.loads((root / "SOURCE.json").read_text(encoding="ascii"))
     revision = run("git", "rev-parse", "HEAD", capture=True).strip()
+    versions = sdk_versions(architecture)
     if source != {"source_commit": revision, "architecture": architecture,
-                  "toolchain_sha256": TOOLCHAIN_SHA256, "ffmpeg": VERSIONS}:
+                  "toolchain_sha256": TOOLCHAIN_SHA256, "ffmpeg": versions}:
         raise ValueError(f"Unexpected source or architecture in {root}")
-    sdk = {version: root / version for version in VERSIONS}
+    sdk = {version: root / version for version in versions}
     for version, prefix in sdk.items():
         runtime = prefix / "bin"
         for binary in (runtime / "ffmpeg.exe", runtime / "ffprobe.exe", *runtime.glob("*.dll")):
@@ -187,7 +184,7 @@ def verify_ffmpeg_sdk(root, architecture):
 
 def build_alt_release(work, ffmpeg_sdk_root, architecture):
     sdk, source = verify_ffmpeg_sdk(ffmpeg_sdk_root, architecture)
-    versions = tuple(VERSIONS)
+    versions = tuple(sdk)
     archives = {name: ARCHIVES[name] for name in ("llvm", "cmake", "ninja")}
     if architecture == "arm64":
         archives["llvm"] = ARM64_LLVM
@@ -225,18 +222,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, default=ROOT / "_artifacts/ci-windows")
     parser.add_argument("--architecture", choices=WINDOWS_TARGETS, default="x64")
-    parser.add_argument("--ffmpeg-sdk-root", type=Path, help="Cross-built FFmpeg SDKs from this revision")
+    parser.add_argument("--ffmpeg-sdk-root", type=Path, required=True, help="Cross-built FFmpeg SDKs from this revision")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("Windows verification requires a Windows runner")
     work = args.work.resolve()
     if args.architecture != "x64":
-        if args.ffmpeg_sdk_root is None:
-            parser.error("--ffmpeg-sdk-root is required for x86 and ARM64")
         build_alt_release(work, args.ffmpeg_sdk_root.resolve(), args.architecture)
         return
-    if args.ffmpeg_sdk_root is not None:
-        parser.error("The x64 job uses its pinned FFmpeg SDK archives")
+    sdk, source = verify_ffmpeg_sdk(args.ffmpeg_sdk_root.resolve(), args.architecture)
     mpd_source = work / "mpd-source"
     revision = run("git", "rev-parse", "HEAD", cwd=mpd_source, capture=True).strip()
     if revision != MPD_REVISION:
@@ -244,7 +238,7 @@ def main():
     (work / "downloads").mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {name: pool.submit(fetch_sdk, work, name, *source) for name, source in ARCHIVES.items()}
-        sdk = {name: task.result() for name, task in futures.items()}
+        sdk.update({name: task.result() for name, task in futures.items()})
 
     llvm_bin = sdk["llvm"] / "bin"
     cmake = sdk["cmake"] / "bin/cmake.exe"
@@ -274,7 +268,7 @@ def main():
     run(ctest, "--test-dir", build, "--output-on-failure", "--no-tests=error")
     archive = package_release(work, cmake, build, llvm_bin, "x64", {
         "ffmpeg_baselines": [*COMPAT_SDKS, "9.0"], "ffmpeg_runtime_tests": RUNTIMES,
-        "mpd_parser_test_commit": MPD_REVISION, "archives": describe_archives(ARCHIVES),
+        "mpd_parser_test_commit": MPD_REVISION, "archives": describe_archives(ARCHIVES), "ffmpeg_sdk": source,
     })
     verify_package(work, archive, compiler, sdk, RUNTIMES, "x64")
 

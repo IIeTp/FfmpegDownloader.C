@@ -12,6 +12,7 @@ permissions:
 jobs:
   win-x64:
     name: Universal Windows x64 DLL, media and runtime tests
+    needs: ffmpeg-sdk
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -28,8 +29,12 @@ jobs:
           ref: 66e203f41c2c76d57342cfe36c842a6cb5f87368
           path: _artifacts/ci-windows/mpd-source
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-ffmpeg-sdk-x64
+          path: _artifacts/windows-ffmpeg-sdk
       - name: Build, test and package
-        run: python -B tools/windows_ci.py --work _artifacts/ci-windows
+        run: python -B tools/windows_ci.py --ffmpeg-sdk-root _artifacts/windows-ffmpeg-sdk --work _artifacts/ci-windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: FfmpegDownloader.C-win-x64
@@ -51,12 +56,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        architecture: [arm64, x86]
+        architecture: [arm64, x86, x64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build four FFmpeg ABI test SDKs
+      - name: Build FFmpeg test SDKs
         env:
           FMD_ARCH: ${{ matrix.architecture }}
         run: python3 -B tools/windows_ffmpeg_sdk.py --architecture "$FMD_ARCH" --work _artifacts/windows-ffmpeg
