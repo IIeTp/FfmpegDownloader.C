@@ -297,6 +297,15 @@ submission. It identifies bytes from segments with no AVIO copy started by
 then. The count includes initialization data and retry traffic. A segment
 with even one earlier copy contributes only to the total. This measures
 how much traffic reached segments still awaiting their first read.
+The mean byte delay per input measures the time from the start of a receive
+callback to the end of block publication, then to the start of the AVIO
+copy. The second interval includes waiting for the reader to reach data
+downloaded ahead of time. These intervals overlap across bytes. For each
+stage the report weights timestamps by the number of bytes, so callback,
+block and copy boundaries can differ. The report shows coverage and only
+includes successful segments whose received, published and copied totals
+all equal the final size. A retry that discards data or a partial read
+excludes that segment.
 For each of the five segments with the most reader wait time, the report
 also splits bytes received on that input during its waits. It distinguishes
 the requested segment from later and earlier ordinals. Each callback counts

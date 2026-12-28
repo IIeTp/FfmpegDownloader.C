@@ -214,6 +214,50 @@ def receive_rates(transfers, receipts):
         print(f"  {amounts[0]} bytes outside timed fetch intervals")
 
 
+@dataclass
+class ByteTiming:
+    """Accumulate byte-nanoseconds without matching individual chunk boundaries."""
+
+    received: int = 0
+    published: int = 0
+    copied: int = 0
+    to_publish: int = 0
+    to_copy: int = 0
+
+    def receive(self, start, size):
+        self.received += size
+        self.to_publish -= start * size
+
+    def publish(self, end, size):
+        self.published += size
+        self.to_publish += end * size
+        self.to_copy -= end * size
+
+    def copy(self, start, size):
+        self.copied += size
+        self.to_copy += start * size
+
+    @staticmethod
+    def describe(index, rows):
+        count = size = first = second = 0
+        for segment in rows:
+            timing = segment.get("timing")
+            # A discarded retry prefix or a partial read breaks the byte match.
+            if (timing is None or not segment["success"] or
+                    not (timing.received == timing.published == timing.copied == segment["bytes"] > 0) or
+                    timing.to_publish < 0 or timing.to_copy < 0):
+                continue
+            count += 1
+            size += timing.copied
+            first += timing.to_publish
+            second += timing.to_copy
+        if size:
+            scale = size * 1000000
+            print(f"  Input {index} mean byte delay ({size} bytes, {count}/{len(rows)} downloads): "
+                  f"receive to publish {first / scale:.3f} ms, publish to AVIO {second / scale:.3f} ms, "
+                  f"total {(first + second) / scale:.3f} ms")
+
+
 def delivery_midpoint(receipts, writes):
     """Return write share (%) at half the incoming bytes and signed midpoint lag (ns)."""
     def halfway(events, size):
@@ -741,6 +785,7 @@ def report(args, trace):
     moments = {}
     staging = StagingWrites()
     segments = defaultdict(dict)
+    byte_timing = defaultdict(ByteTiming)
     queue_stats = QueueStats()
     batches = defaultdict(ReaderBatches)
     io_position = {}
@@ -816,8 +861,11 @@ def report(args, trace):
             segments[owner].setdefault("received", start)
             if args.by_concurrency and owner[1] >= 0:
                 receipts[owner].append((start, e["bytes"]))
+                byte_timing[owner].receive(start, e["bytes"])
         if name == "buffer.publish":
             segments[owner].setdefault("published", end)
+            if args.by_concurrency and owner[1] >= 0:
+                byte_timing[owner].publish(end, e["bytes"])
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write",
                     "mux", "ffmpeg.trailer", "download.finish", "io.close"):
             direct = name == "wait.segment" and role != "reader" and e["ffmpeg"] == "ffmpeg.read"
@@ -861,6 +909,7 @@ def report(args, trace):
             input_reads[owner[0]][e["ffmpeg"] or "other"] += e["bytes"]
             if args.by_concurrency:
                 copies[owner[0]].append((start, owner[1], e["bytes"]))
+                byte_timing[owner].copy(start, e["bytes"])
             s = segments[owner]
             if owner[0] in io_position:
                 s.setdefault("io_start", io_position[owner[0]])
@@ -1023,8 +1072,10 @@ def report(args, trace):
         print(f"HTTP {key} median {median(times):g}, max {max(times)} ({len(times)} nonzero)")
     downloads = defaultdict(list)
     last_fetch = max((end for _, end, _ in transfers), default=0)
-    for (index, _), segment in segments.items():
+    for (index, ordinal), segment in segments.items():
         if "download" in segment:
+            if args.by_concurrency:
+                segment["timing"] = byte_timing.get((index, ordinal))
             downloads[index].append(segment)
     for index, rows in sorted(downloads.items()):
         times = sorted(s["download"] / 1e6 for s in rows)
@@ -1076,6 +1127,7 @@ def report(args, trace):
             print(f"  {ahead}/{len(submitted)} located segments submitted packets before fetch returned, "
                   f"median last submission minus fetch end {median(last):.3f} ms")
         if args.by_concurrency:
+            ByteTiming.describe(index, rows)
             size, share, count = tail_reads(copies[index], moments["last download"])
             if size >= 0:
                 print(f"  Input {index} AVIO after last download: {size} bytes ({share:.2f}%), segments {count}")

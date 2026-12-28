@@ -12,8 +12,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from profile_report import (delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay, pipeline_activity,
-                            PacketTail, QueueStats, read_ahead, ReaderBatches, receive_rates, split_waits, StagingWrites,
+from profile_report import (ByteTiming, delivery_midpoint, events, manifest_activity, mean_capacity, packet_delay,
+                            PacketTail, pipeline_activity, QueueStats, read_ahead, ReaderBatches, receive_rates,
+                            split_waits, StagingWrites,
                             startup_delivery, tail_activity, unread_payloads, wait_delivery)
 from manifest_bench import (check_source_activity, http_progress, http_usage, paired_timing, run_order, sample_labels,
                             SourceActivity, SOURCE_EDGES, SOURCE_METRICS, startup_times, video_connections)
@@ -512,6 +513,40 @@ def check_rates():
         raise AssertionError(lines)
 
 
+def check_byte_timing():
+    # Interleaved workers export in page order. The callback, published
+    # block and read lengths need not agree until the segment is finished.
+    ms = 1000000
+    timing = ByteTiming()
+    timing.copy(9 * ms, 2)
+    timing.copy(11 * ms, 3)
+    timing.receive(0, 1)
+    timing.receive(2 * ms, 4)
+    timing.publish(3 * ms, 3)
+    timing.publish(7 * ms, 2)
+    small = ByteTiming()
+    small.receive(1 * ms, 1)
+    small.publish(1 * ms, 1)
+    small.copy(4 * ms, 1)
+    repeated = ByteTiming()
+    repeated.receive(0, 10)
+    repeated.publish(ms, 5)
+    repeated.copy(ms, 5)
+    good = {"success": True, "bytes": 5, "timing": timing}
+    bad = [dict(good, success=False), dict(good, timing=repeated), dict(good, bytes=4),
+           {"success": True, "bytes": 2}]
+    output = StringIO()
+    with redirect_stdout(output):
+        ByteTiming.describe(1, [good, dict(good, bytes=1, timing=small), *bad])
+        ByteTiming.describe(2, bad)
+    # First segment: 23 - 8 = 15 byte-ms, then 51 - 23 = 28.
+    # Second segment adds only 3 byte-ms to the latter stage.
+    expected = ("Input 1 mean byte delay (6 bytes, 2/6 downloads): receive to publish 2.500 ms, "
+                "publish to AVIO 5.167 ms, total 7.667 ms")
+    if output.getvalue().strip() != expected:
+        raise AssertionError(output.getvalue())
+
+
 def check_midpoint():
     # Half of nine bytes is reached by the fifth. The arrival order in
     # the file is arbitrary. Include completed writes exactly at that time.
@@ -773,6 +808,9 @@ def check_submission_timing(trace):
                 writer.writerow(dict(attempt, wall_ns=3, status=-1))
                 attempt.update(id=3, start_ns=5, wall_ns=end - 5)
             writer.writerow(attempt)
+            if thread == 2:
+                writer.writerow(dict(attempt, id=4, parent=3, operation="download.receive", wall_ns=1))
+                writer.writerow(dict(attempt, id=5, parent=3, operation="buffer.publish", start_ns=6, wall_ns=1))
         for i, (stamp, size) in enumerate(((8, 25), (10, 50), (12, 25)), 1):
             writer.writerow(dict(root, thread=4, id=i, operation="io.copy", input=1, segment=1,
                                  start_ns=stamp, wall_ns=1, bytes=size))
@@ -783,6 +821,8 @@ def check_submission_timing(trace):
     if "Input 0 packet submissions: 4 packets, 100 bytes" not in text or "Input 1 packet submissions" in text:
         raise AssertionError(text)
     if "Input 0 AVIO after last download: 75 bytes (75.00%), segments 1" not in text:
+        raise AssertionError(text)
+    if "Input 0 mean byte delay (100 bytes, 1/1 downloads)" not in text or "Input 1 mean byte delay" in text:
         raise AssertionError(text)
     for metric in ("before own fetch ended 30 bytes (30.00%)", "after own fetch, before last 30 bytes (30.00%)",
                    "after all fetches 40 bytes (40.00%)"):
@@ -804,6 +844,7 @@ def main():
     check_read_ahead()
     check_manifest()
     check_rates()
+    check_byte_timing()
     check_midpoint()
     check_wait_delivery()
     check_startup_delivery()
