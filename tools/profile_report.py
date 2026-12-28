@@ -15,6 +15,7 @@ from statistics import median
 
 HTTP_TIMES = ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us")
 QUEUE_FIELDS = ("worker_limit", "occupied_slots", "pending_media", "buffered_audio")
+RUNTIME_LIBRARIES = {f"runtime.{lib}_version": f"lib{lib}" for lib in ("avformat", "avcodec", "avutil")}
 
 
 def http_metrics(event):
@@ -554,6 +555,7 @@ def describe_readiness(rows):
 
 def report(args, trace):
     totals = defaultdict(lambda: [0, 0, 0, 0, 0])
+    versions = {}
     has_cpu = False
     usage = None
     selected = []
@@ -595,6 +597,9 @@ def report(args, trace):
                 usage = e
         elif e["cpu_ns"]:
             has_cpu = True
+        if name in RUNTIME_LIBRARIES:
+            version = e["status"]
+            versions[RUNTIME_LIBRARIES[name]] = f"{version >> 16}.{(version >> 8) & 255}.{version & 255}"
         if name in ("manifest.hls", "manifest.dash"):
             plan = name.removeprefix("manifest."), start, end
         elif name == "manifest.fetch":
@@ -717,6 +722,8 @@ def report(args, trace):
         print(f"{e['start_ns'] / 1e6:10.3f} ms  {e['thread']:3}  {e['operation']:24} {e['wall_ns'] / 1e3:10.2f} us"
               f"  bytes={e['bytes']} status={e['status']}{detail}")
     milestones = sorted(moments.items(), key=lambda item: item[1])
+    if versions:
+        print("Loaded FFmpeg libraries:", ", ".join(f"{lib} {value}" for lib, value in versions.items()))
     print("From trace start (ms):", ", ".join(f"{key} {t / 1e6:.3f}" for key, t in milestones))
     if plan:
         manifest_activity(plan, manifest_fetches, moments)

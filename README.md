@@ -114,6 +114,11 @@ each version and packet hashes across versions. The default compares outputs dir
 
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
+At mux startup, `runtime.avformat_version`, `runtime.avcodec_version` and
+`runtime.avutil_version` record the version integers returned by the loaded
+libraries in the CSV status field. The report displays major, minor and micro
+numbers. These identify the libraries in use even when a single runner supports
+several FFmpeg ABIs. Older traces lack this information.
 Run `manifest_bench.py --startup` with profiling builds to compare the time from the first segment
 request to the first video read, first packet submitted to FFmpeg, first media write and
 start of file publication. The media write marks the first nonempty staging file write

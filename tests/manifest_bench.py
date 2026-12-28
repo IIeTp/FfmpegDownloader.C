@@ -613,6 +613,14 @@ def benchmark(args, root, source, kind, base, stock):
                     raise AssertionError(f"combined {args.codec} input should use regular probing")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             calls = Counter(row["operation"] for row in rows)
+            for library in ("avformat", "avcodec", "avutil"):
+                name = f"runtime.{library}_version"
+                if calls[name] != 1:
+                    raise AssertionError(f"expected exactly one {name} call in the muxer")
+                version = next(int(row["status"]) for row in rows if row["operation"] == name)
+                parts = version.to_bytes(3, "big")
+                if not parts[0] or f"lib{library} {'.'.join(map(str, parts))}" not in summary:
+                    raise AssertionError(f"missing or incorrect lib{library} runtime version")
             callbacks = calls["progress.callback"]
             if callbacks != calls["progress.snapshot"] or bool(callbacks) != args.progress:
                 raise AssertionError("progress events do not match the observer setting")

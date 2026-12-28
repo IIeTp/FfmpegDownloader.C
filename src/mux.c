@@ -1649,6 +1649,13 @@ static enum fmd_status write_packets(struct fmd_session *session, struct mux_inp
 
 enum fmd_status fmd_mux(struct fmd_session *session, FILE *output, struct fmd_error *error)
 {
+#ifdef FMD_PROFILE
+    /* A single executable can select different shared libraries at run time. */
+    int version;
+    FMD_RESULT("runtime.avformat_version", version, (int)avformat_version());
+    FMD_RESULT("runtime.avcodec_version", version, (int)avcodec_version());
+    FMD_RESULT("runtime.avutil_version", version, (int)avutil_version());
+#endif
     const struct fmd_plan *plan = session->plan;
     enum fmd_status status;
     AVFormatContext *format = NULL;
