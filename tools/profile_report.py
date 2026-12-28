@@ -96,6 +96,39 @@ def pipeline_activity(intervals):
         print(f"Output I/O: {writing / 1e6:.3f} ms, {overlap / 1e6:.3f} ms concurrent with segment fetches")
 
 
+def payload_usage(allocations):
+    """Measure simultaneous retention, including the owner of the last shared reference."""
+    allocations.sort()
+    live = peak = 0
+    at_peak = None
+    by_input = Counter()
+    highs = Counter()
+    for pos, (_, change, (index, _)) in enumerate(allocations):
+        live += change
+        by_input[index] += change
+        highs[index] = max(highs[index], by_input[index])
+        if live > peak:
+            peak = live
+            at_peak = pos
+    print(f"Payload block allocations: {peak} bytes peak, {live} bytes outstanding")
+    if at_peak is None or any(index < 0 or segment < 0 for _, _, (index, segment) in allocations):
+        return
+    # Replay up to the peak once. Copying all live owners for each new high
+    # would make long playlists expensive to summarize.
+    by_input.clear()
+    by_segment = Counter()
+    for pos, (_, change, owner) in enumerate(allocations):
+        by_input[owner[0]] += change
+        by_segment[owner] += change
+        if pos == at_peak:
+            break
+    stamp = allocations[at_peak][0]
+    print(f"At payload peak ({stamp / 1e6:.3f} ms):", ", ".join(
+        f"input {i} {by_input[i]} bytes (own peak {highs[i]})" for i in sorted(highs)))
+    print("Largest buffered segments at that instant:", ", ".join(
+        f"input {i} segment {s} {n} bytes" for (i, s), n in by_segment.most_common(5) if n))
+
+
 @dataclass
 class Track:
     count: int = 0
@@ -176,8 +209,8 @@ def report(args, trace):
             segments[owner]["assigned"] = start
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write"):
             intervals[name].append((start, end))
-        if name == "io.write" and e["caller"] == "ffmpeg.write":
-            moments["first packet I/O"] = min(moments.get("first packet I/O", start), start)
+        if name == "io.write" and e["bytes"] and "ffmpeg.write" in moments:
+            moments.setdefault("first media write", start)
         if name == "ffmpeg.write":
             tracks[e["track"] - 1].submit(e)
             if owner[1] >= 0:
@@ -203,9 +236,9 @@ def report(args, trace):
         if name == "wait.segment":
             segments[owner]["wait"] = segments[owner].get("wait", 0) + e["wall_ns"]
         if name == "buffer.alloc" and not e["status"]:
-            allocations.append((end, e["bytes"]))
+            allocations.append((end, e["bytes"], owner))
         elif name == "buffer.free":
-            allocations.append((start, -e["bytes"]))
+            allocations.append((start, -e["bytes"], owner))
         if name == "http.perform":
             if e.get("new_connections", "") != "" and e["new_connections"] >= 0:
                 connections.append(e["new_connections"])
@@ -257,6 +290,9 @@ def report(args, trace):
         extra = f" {cpu / 1e6:12.3f}" if has_cpu else ""
         print(f"{role:12} {key:26} {count:6} {wall / 1e6:11.3f} {own / 1e6:11.3f} {size:12}{extra}")
     pipeline_activity(intervals)
+    if "first media write" in moments:
+        lag = moments["first media write"] - moments["ffmpeg.write"]
+        print(f"First packet submission to first media write: {lag / 1e6:.3f} ms")
     if "last download" in moments:
         duration = moments["last download"] - moments["download.segment"]
         payload = sum(s.get("bytes", 0) for s in segments.values())
@@ -271,11 +307,7 @@ def report(args, trace):
         print(f"Failed attempts {failures}, resumed requests {resumed}, retry waits {len(retry_waits)} "
               f"({sum(retry_waits) / 1e6:.3f} ms summed across workers)")
     if allocations:
-        live = peak = 0
-        for _, change in sorted(allocations):
-            live += change
-            peak = max(peak, live)
-        print(f"Payload block allocations: {peak} bytes peak, {live} bytes outstanding")
+        payload_usage(allocations)
     for index, track in sorted(tracks.items()):
         track.describe(index)
     if connections:

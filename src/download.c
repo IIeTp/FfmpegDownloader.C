@@ -63,7 +63,7 @@ static bool release_reference(struct fmd_block *block)
 
 static void free_block(struct fmd_block *block)
 {
-    FMD_SCOPE("buffer.free");
+    FMD_SCOPE("buffer.free", .input = block->source_input, .segment = block->source_segment);
     FMD_VALUES(sizeof(*block) + block->capacity, 0);
     free(block);
 }
@@ -252,6 +252,12 @@ static struct fmd_block *allocate_block(const struct transfer_sink *sink)
         block->length = 0;
         block->references = 1;
         block->capacity = capacity;
+#ifdef FMD_PROFILE
+        /* A reader, a retry or session cleanup can free this on a different
+         * thread. Shared initialization aliases retain the original owner. */
+        block->source_input = fmd_profile_index(sink->session->input_indices, sink->input_index);
+        block->source_segment = (size_t)(sink->segment - input->segments) + 1;
+#endif
     }
     return block;
 }

@@ -55,7 +55,10 @@ each version and packet hashes across versions. The default compares outputs dir
 For diagnosis, configure a separate build with `-DFMD_PROFILE=ON` (Clang or GCC on POSIX).
 Set `FMD_PROFILE` to a new CSV path when invoking either runner. The default build omits these hooks.
 Run `manifest_bench.py --startup` with profiling builds to compare the time from the first segment
-request to the first video read, first packet submitted to FFmpeg, and start of file publication.
+request to the first video read, first packet submitted to FFmpeg, first media write and
+start of file publication. The media write marks the first nonempty staging file write
+callback after packet submission. Matroska can buffer an entire cluster until the next
+keyframe or the trailer. The callback does not measure storage durability.
 These times exclude CSV export. Separate metrics cover planning and the times from the
 manifest request to the first submitted packet and to the start of file publication.
 The report also shows segment throughput through the last
@@ -83,6 +86,10 @@ response validation. `wait.retry` measures actual backoff, summed across workers
 The maximum per-track submission gap runs from one write return to the next call for that track,
 including time spent on other tracks. `FMD_PROFILE_PACKETS=1` adds packet timestamps and DTS checks.
 Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Sampling CPU clocks adds per-event overhead.
+The report shows how much each input retains at the combined buffer peak, each input's own
+peak and the five largest segments at the combined peak. Allocation sizes include block headers
+and, in tracing builds, two source indices. Shared initialization blocks count once against
+their original request until the last reference is released.
 The report separates outstanding payload allocations from the overall process high-water mark
 (Linux or macOS), which includes preloaded resources and the trace itself. Traces are held in memory until exit
 (default 128 MiB, configurable via `FMD_PROFILE_LIMIT_MIB`). The report rejects incomplete traces.

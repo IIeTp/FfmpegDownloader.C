@@ -21,6 +21,9 @@ struct fmd_block {
     size_t length;
     size_t references;
     size_t capacity;
+#ifdef FMD_PROFILE
+    size_t source_input, source_segment;
+#endif
     unsigned char data[];
 };
 

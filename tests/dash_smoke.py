@@ -343,11 +343,20 @@ def check_dash(options, folder):
                 # Each demuxer starts at byte zero. The same initialization bytes
                 # and fragments appear twice, but the plan ordinals keep advancing.
                 with trace.open(newline="") as stream:
-                    writes = [e for e in csv.DictReader(stream) if e["operation"] == "ffmpeg.write"]
+                    events = list(csv.DictReader(stream))
+                writes = [e for e in events if e["operation"] == "ffmpeg.write"]
                 expected = [n for n in (2, 3, 4, 6, 7, 8) for _ in range(4)]
                 positions = [int(e["demux_position"]) for e in writes]
                 if [int(e["segment"]) for e in writes] != expected or positions[:12] != positions[12:]:
                     raise AssertionError("incorrect packet source across DASH periods")
+
+                def blocks(operation):
+                    return sorted((e["input"], int(e["segment"]), int(e["bytes"]))
+                                  for e in events if e["operation"] == operation)
+
+                allocated = blocks("buffer.alloc")
+                if allocated != blocks("buffer.free") or {s for _, s, _ in allocated} != {1, 2, 3, 4, 6, 7, 8}:
+                    raise AssertionError("shared initialization must retain the first request as its buffer owner")
 
             def packets(path):
                 return json.loads(run(options.ffprobe, "-v", "error", "-select_streams", "v:0",

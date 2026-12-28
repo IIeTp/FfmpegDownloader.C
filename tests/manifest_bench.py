@@ -132,7 +132,7 @@ def http_run(args, runner, base, out, kind, env):
 
 TRACE_METRICS = ("first video read ms", "first mux packet ms", "publication start ms", "after download ms",
                  "download MB/s", "to publication MB/s", "mean active fetches", "peak active fetches", "peak payload MiB",
-                 "planning ms", "manifest to packet ms", "manifest to publish ms")
+                 "planning ms", "manifest to packet ms", "manifest to publish ms", "first media write ms")
 
 
 def startup_times(path, kind, http=False):
@@ -153,6 +153,10 @@ def startup_times(path, kind, http=False):
             if name in ("manifest.dash", "manifest.hls"):
                 times["manifest"] = int(event["start_ns"])
                 times["planning"] = int(event["wall_ns"])
+            # The mux thread flushes the header before submitting packets. A
+            # short Matroska file may write its only cluster during the trailer.
+            if name == "io.write" and "ffmpeg.write" in times and int(event["bytes"]):
+                times.setdefault("media", int(event["start_ns"]))
             if name in ("download.segment", "io.copy", "ffmpeg.write", "output.publish"):
                 stamp = int(event["start_ns"])
                 times[name] = min(stamp, times.get(name, stamp))
@@ -189,7 +193,7 @@ def startup_times(path, kind, http=False):
                payload * 1000 / transfer_ns, payload * 1000 / publication_ns,
                busy / transfer_ns, peak, high / 1048576, times["planning"] / 1e6,
                (times["ffmpeg.write"] - times["manifest"]) / 1e6,
-               (times["output.publish"] - times["manifest"]) / 1e6)
+               (times["output.publish"] - times["manifest"]) / 1e6, (times["media"] - origin) / 1e6)
     if http:
         metrics += (sum(connections) if connections and min(connections) >= 0 else -1,)
     return metrics
@@ -244,8 +248,14 @@ def check_packet_sources(rows, kind):
             intervals[index, segment] = offset, offset + size
             offset += size
     counts = defaultdict(Counter)
+    blocks = Counter()
     for e in rows:
         operation = e["operation"]
+        if operation in ("buffer.alloc", "buffer.free") and not int(e["status"]):
+            owner = e["input"], int(e["segment"])
+            if owner not in intervals:
+                raise AssertionError("payload block has no source segment")
+            blocks[owner, int(e["bytes"])] += 1 if operation == "buffer.alloc" else -1
         if operation not in ("ffmpeg.read", "packet.prepare", "ffmpeg.write") or int(e["status"]) < 0:
             continue
         segment = int(e["segment"])
@@ -265,6 +275,8 @@ def check_packet_sources(rows, kind):
             raise AssertionError("packet attributed to the wrong segment")
     if not counts["ffmpeg.write"] or not counts["ffmpeg.read"] == counts["packet.prepare"] == counts["ffmpeg.write"]:
         raise AssertionError("packet sources changed across the demux-to-mux handoff")
+    if not blocks or any(blocks.values()):
+        raise AssertionError("payload blocks changed owner or size before release")
 
 
 def benchmark(args, root, source, kind, base, stock):
@@ -346,7 +358,7 @@ def benchmark(args, root, source, kind, base, stock):
                         "Self CPU ms", "Segment fetches:", "Trace allocation:", "Process: user",
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
                         "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
-                        "Source segment known for"):
+                        "Source segment known for", "At payload peak", "Largest buffered segments"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"
