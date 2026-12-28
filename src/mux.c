@@ -1247,8 +1247,14 @@ static int read_pending(struct mux_input *input)
                     input->stream_map[stream] : -1;
                 input->pending.demux_position = input->pending.packet->pos;
                 input->pending.segment = packet_segment(input, input->pending.demux_position);
-                fmd_profile_source(fmd_scope_, input->pending.segment,
-                                   track >= 0 ? fmd_profile_index(session->track_indices, (size_t)track) : 0);
+                size_t owner = track >= 0 ? fmd_profile_index(session->track_indices, (size_t)track) : 0;
+                fmd_profile_source(fmd_scope_, input->pending.segment, owner);
+                if (track >= 0) {
+                    /* Preserve the demuxer's timestamps before any queue or
+                     * output adjustments, including TS audio clock recovery. */
+                    AVRational base = input->format->streams[stream]->time_base;
+                    FMD_PACKET(owner, input->pending.packet, base, input->pending.demux_position);
+                }
             }
 #endif
         }

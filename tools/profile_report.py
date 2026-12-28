@@ -625,6 +625,16 @@ class Track:
     last_dts: float | None = None
     regressions: int = 0
     failures: int = 0
+    timed_reads: int = 0
+    missing_pts: int = 0
+    missing_dts: int = 0
+    no_duration: int = 0
+
+    def read(self, event):
+        self.timed_reads += 1
+        self.missing_pts += event["pts"] == -(1 << 63)
+        self.missing_dts += event["dts"] == -(1 << 63)
+        self.no_duration += event["duration"] <= 0
 
     def submit(self, event):
         if self.first is None:
@@ -650,6 +660,9 @@ class Track:
         print(f"Track {index}: {self.count} packets, {self.size} bytes, {self.failures} write errors, "
               f"max submission gap {self.longest_gap / 1e6:.3f} ms at {self.gap_start / 1e6:.3f} ms")
         print(f"  Source segment known for {self.located}/{self.count} packets")
+        if self.timed_reads:
+            print(f"  Demux timing for {self.timed_reads} packets: {self.missing_pts} missing PTS, "
+                  f"{self.missing_dts} missing DTS, {self.no_duration} without positive duration")
         first = self.first
         if first and origin is not None and first["input"]:
             elapsed = (first["start_ns"] - origin) / 1e6
@@ -877,6 +890,9 @@ def report(args, trace):
             staging_ns += end - start
         if args.by_concurrency and name == "packet.prepare" and e["track"]:
             prepared[e["track"] - 1].append((end, e["bytes"], e["segment"]))
+        if (name == "ffmpeg.read" and e["status"] >= 0 and e["track"] and
+                e.get("duration", "") != "" and e.get("pts", "") != "" and e.get("dts", "") != ""):
+            tracks[e["track"] - 1].read(e)
         if name == "ffmpeg.write":
             tracks[e["track"] - 1].submit(e)
             if args.by_concurrency:

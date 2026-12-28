@@ -773,9 +773,18 @@ def check_first_positions(trace):
             for part, size in enumerate((init, 24), 1):
                 writer.writerow(dict(base, thread=3, id=root + part, parent=root, operation="io.copy",
                                      segment=2 * ordinal + part, bytes=size, start_ns=start + part * 10, wall_ns=5))
+        missing = -(1 << 63)
+        for i, (pts, dts, duration) in enumerate(((0, 0, 0), (missing, missing, 0), (960, missing, 480)), 1):
+            writer.writerow(dict(base, thread=4, id=i, operation="ffmpeg.read", track=1, pts=pts, dts=dts,
+                                 duration=duration, time_base_num=1, time_base_den=48000, start_ns=20 * i, wall_ns=5))
+        # Older profiles have no packet detail on a successful read.
+        writer.writerow(dict(base, thread=4, id=4, operation="ffmpeg.read", track=2, start_ns=80, wall_ns=5))
         dest.write("# complete\n")
     report = Path(__file__).parents[1] / "tools/profile_report.py"
     text = subprocess.check_output([sys.executable, "-B", report, sample], text=True, timeout=30)
+    timing = [line.strip() for line in text.splitlines() if "Demux timing" in line]
+    if timing != ["Demux timing for 3 packets: 1 missing PTS, 2 missing DTS, 2 without positive duration"]:
+        raise AssertionError(timing)
     locations = [line.strip() for line in text.splitlines() if "first submission:" in line]
     if locations != [
         "Track 0 first submission: 1.000 ms, input 0, segment 1, offset 4 bytes",

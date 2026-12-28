@@ -439,6 +439,10 @@ that call and the previously accepted offset relative to the segment. `transfer.
 response validation. `wait.retry` measures actual backoff, summed across workers in the report.
 The maximum per-track submission gap runs from one write return to the next call for that track,
 including time spent on other tracks. `FMD_PROFILE_PACKETS=1` adds packet timestamps and DTS checks.
+For mapped tracks, each successful `ffmpeg.read` records the original PTS, DTS,
+duration, time base and byte position before timing corrections. The report
+counts missing PTS, missing DTS and nonpositive durations per track. Compare
+these rows with `ffmpeg.write` to see the timing submitted to the muxer.
 Use `FMD_PROFILE_CPU=1` for CPU time on nested events. Sampling CPU clocks adds per-event overhead.
 
 To investigate contention, set `FMD_PROFILE_LOCKS=1` together with `FMD_PROFILE`.

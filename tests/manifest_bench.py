@@ -681,6 +681,7 @@ def check_packet_sources(rows, kind, summary):
     counts = defaultdict(Counter)
     first_requests = min(int(e["start_ns"]) for e in rows if e["operation"] == "download.segment")
     tracks = set()
+    reads = defaultdict(list)
     blocks = Counter()
     for e in rows:
         operation = e["operation"]
@@ -700,6 +701,11 @@ def check_packet_sources(rows, kind, summary):
             continue
         segment = int(e["segment"])
         counts[operation][e["input"], e["track"], segment] += 1
+        if operation == "ffmpeg.read":
+            if (not all(e[key] for key in ("pts", "dts", "duration", "time_base_num", "time_base_den")) or
+                    int(e["time_base_num"]) <= 0 or int(e["time_base_den"]) <= 0):
+                raise AssertionError("missing original packet timing")
+            reads[e["track"]].append(e)
         if operation != "ffmpeg.write":
             continue
         if not int(e["track"]):
@@ -726,6 +732,15 @@ def check_packet_sources(rows, kind, summary):
         raise AssertionError("packet sources changed across the demux-to-mux handoff")
     if not blocks or any(blocks.values()):
         raise AssertionError("payload blocks changed owner or size before release")
+    for track, packets in reads.items():
+        missing_pts = sum(int(e["pts"]) == -(1 << 63) for e in packets)
+        missing_dts = sum(int(e["dts"]) == -(1 << 63) for e in packets)
+        no_duration = sum(int(e["duration"]) <= 0 for e in packets)
+        detail = (f"Demux timing for {len(packets)} packets: {missing_pts} missing PTS, "
+                  f"{missing_dts} missing DTS, {no_duration} without positive duration")
+        section = summary.partition(f"Track {int(track) - 1}: ")[2].partition("\nTrack ")[0]
+        if detail not in section:
+            raise AssertionError(f"incorrect input packet timing for track {track}")
 
 
 def check_http_response(rows, kind, response):
