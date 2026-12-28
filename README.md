@@ -228,14 +228,16 @@ can bring the first media write forward and increase container overhead. Omit th
 option in normal use to retain the FFmpeg default.
 
 ```sh
-python3 tests/manifest_bench.py --http --cli build/ffmpeg-downloader --reference build/ffmpeg-downloader \
+python3 tests/manifest_bench.py --https --cli build/ffmpeg-downloader --reference build/ffmpeg-downloader \
     --avc --workers 20 --container matroska --source-MBps 60 --request-ms 20 --startup \
-    --candidate-mux-option cluster_size_limit=131072 --runs 7
+    --source-chunk-kib 64 --progress --candidate-mux-option cluster_size_limit=131072 --runs 7
 ```
 
 To compare two builds with the same cluster size, also pass
 `--reference-mux-option cluster_size_limit=131072` to the benchmark.
 Pass `--mux-option cluster_size_limit=131072` to the curl CLI to use that setting for one download.
+See [when FFmpeg 9.1 writes a cluster](docs/matroska-mux-options.md#when-ffmpeg-91-writes-a-cluster)
+for the thresholds on seekable files and the effect of video keyframes.
 
 The trace report measures HLS and DASH planning from the first manifest operation.
 It separates elapsed time fetching playlists and indexes from time outside those requests.
@@ -475,13 +477,13 @@ Use `attachments` to place files such as an MP3, an MP4, a subtitle font or a PD
 
 Matroska also accepts JPEG and PNG cover art via `cover_arts`. Each entry supplies a UTF-8 local path or bytes, with an optional filename override for a path. Unreadable or unsupported cover paths are skipped. WebM omits covers. Generic attachments are Matroska-only.
 
-Set `container`, `mux_options` and `mux_option_count` on `fmd_plan`. The library passes option names and string values to the selected FFmpeg muxer. Unknown options and invalid values fail preflight. FFmpeg checks stream-dependent combinations when it writes the header. `fmd_mux_option_name` covers [all 11 Matroska/WebM private options in the pinned SDK](docs/matroska-mux-options.md), plus three MP4/MOV options.
+Set `container`, `mux_options` and `mux_option_count` on `fmd_plan`. The library passes option names and string values to the selected FFmpeg muxer. Unknown options and invalid values fail preflight. FFmpeg checks stream-dependent combinations when it writes the header. `fmd_mux_option_name` covers [all 11 Matroska/WebM private options in the pinned SDK and FFmpeg 9.1](docs/matroska-mux-options.md), plus three MP4/MOV options.
 
 Use `fmd_chapter.end_us = -1` for an unspecified end. The muxer records the chapter at its start time. Matroska and WebM accept a positive `uid` up to `INT64_MAX`. Use zero to generate the UID from the chapter's one-based position. Explicit UIDs must be unique and cannot collide with generated UIDs. Matroska forwards chapter `tags` to FFmpeg and gives the required `title` precedence over a tag of that name.
 
 A signed presentation time offset is used to calculate the input timeline, and only a positive offset adjusts packet timestamps.
 
-The C and C# APIs default to Matroska and pass no private muxer options unless supplied by the caller. With stock FFmpeg 8.1.2, the effective defaults are:
+The C and C# APIs default to Matroska and pass no private muxer options unless supplied by the caller. The following option defaults match FFmpeg 8.1.2 and 9.1.
 
 | Output | Defaults |
 |---|---|
