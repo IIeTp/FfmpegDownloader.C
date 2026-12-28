@@ -754,11 +754,13 @@ def benchmark(args, root, source, kind, base, stock, activity=None):
                     raise AssertionError("packet submission timing differs from profile report")
             if ((args.avc or args.codec) and args.fixtures is None and kind != "hls"
                     and args.seconds >= 2 and args.segment_ms >= 1000):
-                early_audio = args.hls_interleave is None or (args.avc and 0 < args.hls_interleave < 20)
+                # For larger interleave limits the actual first AAC position
+                # depends on the encoder and the muxer's packet ordering.
+                early_audio = args.hls_interleave is None or 0 < args.hls_interleave < 20
                 if early_audio and "ffmpeg.index_rate" not in summary:
                     raise AssertionError("constant-rate video fixture did not use the fragment index")
-                if args.codec and not early_audio and "ffmpeg.index_rate" in summary:
-                    raise AssertionError(f"combined {args.codec} input should use regular probing")
+                if args.hls_interleave == 0 and "ffmpeg.index_rate" in summary:
+                    raise AssertionError("grouped video followed by AAC should use regular probing")
             rows = list(csv.DictReader(text.splitlines()[:-1]))
             if activity and args.fixtures is None:
                 # The generated origin returns each resource once, without retries.

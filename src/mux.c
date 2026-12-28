@@ -556,13 +556,16 @@ static bool indexed_frame_rate(AVStream *stream)
     return true;
 }
 
+static bool indexed_codec(enum AVCodecID codec)
+{
+    return codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_AV1;
+}
+
 static AVStream *indexed_video(const AVFormatContext *format)
 {
     if (format->nb_streams == 1) {
         AVStream *stream = format->streams[0];
-        enum AVCodecID codec = stream->codecpar->codec_id;
-        bool supported = codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_AV1;
-        return supported && indexed_frame_rate(stream) ? stream : NULL;
+        return indexed_codec(stream->codecpar->codec_id) && indexed_frame_rate(stream) ? stream : NULL;
     }
     if (format->nb_streams != 2) {
         return NULL;
@@ -571,7 +574,7 @@ static AVStream *indexed_video(const AVFormatContext *format)
     AVStream *video = format->streams[index];
     AVStream *audio = format->streams[1u - index];
     if (audio->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || audio->codecpar->codec_id != AV_CODEC_ID_AAC ||
-        video->codecpar->codec_id != AV_CODEC_ID_H264 || !indexed_frame_rate(video)) {
+        !indexed_codec(video->codecpar->codec_id) || !indexed_frame_rate(video)) {
         return NULL;
     }
     /* If the first AAC packet follows the probe span, FFmpeg must read that

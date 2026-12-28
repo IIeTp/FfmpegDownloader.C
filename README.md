@@ -90,8 +90,10 @@ libsvtav1, respectively. If needed, set `FMD_TEST_HEVC_ENCODER` or
 generation. This leaves the downloader's FFmpeg runtime unchanged.
 For clear fMP4 with a single H.264, HEVC or AV1 video stream, the reader can supply
 a missing common frame rate when 20 indexed DTS intervals match the declared average.
-This also applies to H.264 with one AAC stream if its first indexed packet precedes
-the end of that span. FFmpeg still checks stream parameters.
+For any of those video codecs, a single additional AAC stream is supported when
+its first indexed packet precedes the end of that span. If audio only begins
+later in the fragment, the reader leaves frame rate detection to FFmpeg.
+FFmpeg still checks stream parameters in both cases.
 Use `--delay-us 4700` to add 4.7 ms per chunk on each connection independently of the shared link.
 HTTP server writes default to 16 KiB. Use `--source-chunk-kib 64` to simulate larger bursts.
 With `--source-MBps` above zero, each measured run records how many response

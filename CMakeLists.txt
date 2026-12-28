@@ -334,11 +334,14 @@ if(BUILD_TESTING)
                     --runs 0 --seconds 6 --size 320x180 --workers 20 --prefer-avc --kinds hls-fmp4 --hls-interleave 4 --profile)
                 list(APPEND media_tests manifest-interleaved)
                 foreach(codec IN ITEMS hevc av1)
-                    add_test(NAME manifest-${codec} COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
+                    set(codec_test "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/manifest_bench.py"
                         --cli "$<TARGET_FILE:manifest-memory>" --ffmpeg "${FFMPEG_EXECUTABLE}" --ffprobe "${FFPROBE_EXECUTABLE}"
                         --runs 0 --seconds 6 --size 320x180 --workers 20 --${codec} --kinds hls-fmp4 --profile)
-                    set_tests_properties(manifest-${codec} PROPERTIES SKIP_RETURN_CODE 77)
-                    list(APPEND media_tests manifest-${codec})
+                    add_test(NAME manifest-${codec} COMMAND ${codec_test})
+                    add_test(NAME manifest-${codec}-interleaved COMMAND ${codec_test} --hls-interleave 4
+                        --reference-workers 1 --reference-ffmpeg "${FFMPEG_EXECUTABLE}" --reference-runtime "${fmd_test_runtime_dir}")
+                    set_tests_properties(manifest-${codec} manifest-${codec}-interleaved PROPERTIES SKIP_RETURN_CODE 77)
+                    list(APPEND media_tests manifest-${codec} manifest-${codec}-interleaved)
                 endforeach()
             endif()
         endif()
