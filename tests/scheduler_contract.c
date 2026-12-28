@@ -6,10 +6,10 @@
 struct scheduler_fixture {
     struct fmd_session session;
     struct fmd_input_data inputs[2];
-    struct fmd_ready_segment ready[2][8];
+    struct fmd_ready_segment ready[2][36];
     struct fmd_plan plan;
     struct fmd_transport transport;
-    char requests[12];
+    char requests[40];
     size_t count;
     bool hold_long_request;
     bool long_started;
@@ -561,25 +561,27 @@ static void record_progress(void *opaque, const struct fmd_progress *progress)
     *(struct fmd_progress *)opaque = *progress;
 }
 
-static bool bounds_small_audio_lookahead(void)
+static bool bounds_small_audio_lookahead(size_t slots, size_t limit)
 {
     const struct fmd_segment video[] = {
-        {.request = {.url = "http://fixture/V"}, .duration_us = 600000}
+        {.request = {.url = "http://fixture/V"}, .duration_us = (int64_t)limit * 100000}
     };
-    const struct fmd_segment audio[] = {
-        {.request = {.url = "http://fixture/a"}, .duration_us = 100000},
-        {.request = {.url = "http://fixture/b"}, .duration_us = 100000},
-        {.request = {.url = "http://fixture/c"}, .duration_us = 100000},
-        {.request = {.url = "http://fixture/d"}, .duration_us = 100000},
-        {.request = {.url = "http://fixture/e"}, .duration_us = 100000},
-        {.request = {.url = "http://fixture/f"}, .duration_us = 100000}
-    };
+    struct fmd_segment audio[36] = {0};
+    char urls[36][sizeof("http://fixture/a")];
+    const char *markers = "abcdefghijklmnopqrstuvwxyz0123456789";
+    if (limit > sizeof(audio) / sizeof(*audio)) {
+        return false;
+    }
+    for (size_t i = 0; i < limit; ++i) {
+        (void)snprintf(urls[i], sizeof(urls[i]), "http://fixture/%c", markers[i]);
+        audio[i] = (struct fmd_segment){.request = {.url = urls[i]}, .duration_us = 100000};
+    }
     const struct fmd_input inputs[] = {
         {.segments = video, .segment_count = 1, .format = FMD_INPUT_FMP4},
-        {.segments = audio, .segment_count = 6, .format = FMD_INPUT_FMP4}
+        {.segments = audio, .segment_count = limit, .format = FMD_INPUT_FMP4}
     };
     struct scheduler_fixture fixture = {0};
-    if (!initialize(&fixture, inputs, 4)) {
+    if (!initialize(&fixture, inputs, slots)) {
         return false;
     }
     fixture.inputs[0].video = true;
@@ -590,19 +592,19 @@ static bool bounds_small_audio_lookahead(void)
         /* Hold every payload until the scheduler has processed all completions. */
         fmd_lock(&session->mutex);
         uint64_t start = fmd_clock_us();
-        while ((session->completed < 6 || session->active_count != 0) &&
+        while ((session->completed < limit || session->active_count != 0) &&
                !fmd_session_cancelled(session) && fmd_clock_us() - start < 2000000) {
             fmd_poll_wait(&session->changed, &session->mutex);
         }
-        bool bounded = session->outstanding_media == 6 && session->buffered_audio == 5 &&
+        bool bounded = session->outstanding_media == limit && session->buffered_audio == limit - 1 &&
             session->remaining_to_assign == 1;
         fmd_unlock(&session->mutex);
         if (!bounded || !consume_marker(session, 0, 0, 'V')) {
             status = fmd_fail(&error, FMD_MEDIA_ERROR, "Small audio lookahead exceeded its limit or stalled");
         }
     }
-    for (size_t i = 0; status == FMD_OK && i < 6; ++i) {
-        if (!consume_marker(session, 1, i, (char)('a' + i))) {
+    for (size_t i = 0; status == FMD_OK && i < limit; ++i) {
+        if (!consume_marker(session, 1, i, markers[i])) {
             status = FMD_MEDIA_ERROR;
         }
     }
@@ -735,7 +737,8 @@ int main(void)
     bool timeline = uses_absolute_timeline();
     bool startup = waits_for_first_media_headers();
     bool progress = reports_progress_before_transfer_completes();
-    bool lookahead = bounds_small_audio_lookahead();
+    bool lookahead = bounds_small_audio_lookahead(4, 6) && bounds_small_audio_lookahead(20, 30) &&
+        bounds_small_audio_lookahead(24, 34);
     bool wide_progress = reports_wide_byte_progress();
     bool runtime_validation = validates_runtime_before_startup();
     return demand && subtitle_tail && balance && overlap && fallback && concurrent_demands && live && explicit_slots && timeline &&

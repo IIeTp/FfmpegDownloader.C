@@ -111,10 +111,10 @@ static bool window_full(const struct fmd_session *session, size_t slots)
         return false;
     }
     /* Completed audio fragments can occupy half the window while video
-     * is in flight. Discount at most four fragments of up to 32 KiB each. */
+     * is in flight. Discount at most ten fragments of up to 32 KiB each. */
     size_t extra = session->outstanding_media - window;
     return slots < 2 || !session->has_timeline || session->plan->input_count < 2 ||
-        extra >= slots / 2 || extra >= 4 || extra >= session->buffered_audio;
+        extra >= slots / 2 || extra >= 10 || extra >= session->buffered_audio;
 }
 
 static size_t choose_input(const struct fmd_session *session, size_t slots,
