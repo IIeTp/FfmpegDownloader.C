@@ -316,11 +316,13 @@ def check_http_details(trace):
         writer.writeheader()
         run, outer, request = (next(rows) for _ in range(3))
         writer.writerow(dict(run, start_ns=0, wall_ns=10000))
-        writer.writerow(dict(outer, operation="download.segment", start_ns=0, wall_ns=8000))
+        writer.writerow(dict(outer, operation="download.segment", start_ns=0, wall_ns=8000, bytes=800, status=0))
         writer.writerow(dict(request, start_ns=0, wall_ns=4000, new_connections=1))
         writer.writerow(dict(request, id=4, start_ns=4000, wall_ns=3000, new_connections=0,
                              first_byte_us=2, total_us=3, tls_us=-1))
-        writer.writerow(dict(outer, thread=2, id=1, parent=0, operation="wait.segment", start_ns=0, wall_ns=7500))
+        writer.writerow(dict(outer, id=5, parent=4, operation="download.receive", start_ns=4400, wall_ns=1800, bytes=800))
+        writer.writerow(dict(outer, id=6, parent=5, operation="buffer.publish", start_ns=5800, wall_ns=200, bytes=800))
+        writer.writerow(dict(outer, thread=2, id=1, parent=0, operation="wait.segment", start_ns=0, wall_ns=7700))
         dest.write("# complete\n")
     report = Path(__file__).parents[1] / "tools/profile_report.py"
     text = subprocess.check_output([sys.executable, "-B", report, sample, "--segment", "0", "0"],
@@ -329,8 +331,10 @@ def check_http_details(trace):
     if (len(lines) != 2 or "new_connections=1 lookup_us=0 connect_us=1 tls_us=2 first_byte_us=3 total_us=4" not in lines[0]
             or "new_connections=0" not in lines[1] or "tls_us" in lines[1]):
         raise AssertionError(f"wrong HTTP milestones for the selected segment: {lines}")
-    if "max TTFB 0.003 ms (1 new connection)" not in text:
-        raise AssertionError(text)
+    for detail in ("max TTFB 0.003 ms (1 new connection)", "800 bytes in 0.008 ms (100.000 MB/s)",
+                   "Blocked before first block 0.006 ms, after first block 0.002 ms"):
+        if detail not in text:
+            raise AssertionError(text)
 
 
 def main():

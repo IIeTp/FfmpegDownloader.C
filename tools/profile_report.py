@@ -539,6 +539,7 @@ def report(args, trace):
             moments["last download"] = max(moments.get("last download", end), end)
             segments[owner]["bytes"] = e["bytes"]
             segments[owner]["download"] = e["wall_ns"]
+            segments[owner]["success"] = e["status"] == 0
             segments[owner]["start"] = start
         if name in ("scheduler.dispatch", "wait.scheduler", "wait.window"):
             queue_stats.observe(e)
@@ -751,6 +752,15 @@ def report(args, trace):
                     count = s["new_connections"]
                     detail += f" ({count} new connection{'s' if count != 1 else ''})"
             print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms{detail}")
+            if s.get("success") and s["download"]:
+                rate = s["bytes"] * 1000 / s["download"]
+                label = f" ({s['mode']})" if "mode" in s else ""
+                print(f"  Worker{label}: {s['bytes']} bytes in {s['download'] / 1e6:.3f} ms ({rate:.3f} MB/s)")
+                spans = (span for span in reader_waits[i] if span[2] == n)
+                before, body, buffer, later, unknown = split_waits(i, spans, segments)
+                if not unknown and before + body + buffer + later:
+                    print(f"  Blocked before first block {(before + body + buffer) / 1e6:.3f} ms, "
+                          f"after first block {later / 1e6:.3f} ms")
 
 
 def main():
