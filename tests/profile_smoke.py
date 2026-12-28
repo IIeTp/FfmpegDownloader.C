@@ -1,6 +1,7 @@
 """Verify late annotations across page boundaries and exhaustion of the trace budget."""
 
 from contextlib import redirect_stdout
+import csv
 from io import StringIO
 import json
 import os
@@ -120,6 +121,33 @@ def check_export(trace):
             raise AssertionError("incorrect timeline event")
 
 
+def check_http_details(trace):
+    # The longest TTFB belongs to the first of two requests for this
+    # segment. The second request opens no new connection.
+    sample = trace.with_name("retry.csv")
+    with trace.open(newline="") as src, sample.open("w", newline="") as dest:
+        rows = csv.DictReader(src)
+        writer = csv.DictWriter(dest, rows.fieldnames)
+        writer.writeheader()
+        run, outer, request = (next(rows) for _ in range(3))
+        writer.writerow(dict(run, start_ns=0, wall_ns=10000))
+        writer.writerow(dict(outer, operation="download.segment", start_ns=0, wall_ns=8000))
+        writer.writerow(dict(request, start_ns=0, wall_ns=4000, new_connections=1))
+        writer.writerow(dict(request, id=4, start_ns=4000, wall_ns=3000, new_connections=0,
+                             first_byte_us=2, total_us=3, tls_us=-1))
+        writer.writerow(dict(outer, thread=2, id=1, parent=0, operation="wait.segment", start_ns=0, wall_ns=7500))
+        dest.write("# complete\n")
+    report = Path(__file__).parents[1] / "tools/profile_report.py"
+    text = subprocess.check_output([sys.executable, "-B", report, sample, "--segment", "0", "0"],
+                                   text=True, timeout=30)
+    lines = [line for line in text.splitlines() if "http.perform" in line and "status=" in line]
+    if (len(lines) != 2 or "new_connections=1 lookup_us=0 connect_us=1 tls_us=2 first_byte_us=3 total_us=4" not in lines[0]
+            or "new_connections=0" not in lines[1] or "tls_us" in lines[1]):
+        raise AssertionError(f"wrong HTTP milestones for the selected segment: {lines}")
+    if "max TTFB 0.003 ms (1 new connection)" not in text:
+        raise AssertionError(text)
+
+
 def main():
     check_pairs()
     check_read_ahead()
@@ -140,6 +168,7 @@ def main():
             env = dict(os.environ, FMD_PROFILE=str(trace), FMD_PROFILE_PACKETS="1", FMD_PROFILE_LIMIT_MIB=str(limit))
             subprocess.run([sys.argv[1]], env=env, check=True, timeout=30)
         check_pages(full)
+        check_http_details(full)
         try:
             for _ in events(short):
                 pass

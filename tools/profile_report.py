@@ -11,6 +11,15 @@ from pathlib import Path
 from statistics import median
 
 
+HTTP_TIMES = ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us")
+
+
+def http_metrics(event):
+    """Keep measured zeros, including transfers on an existing connection."""
+    return {key: event[key] for key in ("new_connections", *HTTP_TIMES)
+            if event.get(key, "") != "" and event[key] >= 0}
+
+
 def events(path):
     """Validate per-thread preorder and intervals while streaming the trace."""
     stacks = defaultdict(list)
@@ -384,11 +393,17 @@ def report(args, trace):
         elif name == "buffer.discard":
             storage.append((start, -e["bytes"]))
         if name == "http.perform":
-            if e.get("new_connections", "") != "" and e["new_connections"] >= 0:
-                connections.append(e["new_connections"])
-            for key in ("lookup_us", "connect_us", "tls_us", "first_byte_us", "total_us"):
-                if e[key] != "" and e[key] > 0:
-                    http[key].append(e[key])
+            metrics = http_metrics(e)
+            if "new_connections" in metrics:
+                connections.append(metrics["new_connections"])
+            for key in HTTP_TIMES:
+                if metrics.get(key, 0) > 0:
+                    http[key].append(metrics[key])
+            if owner in segments and "first_byte_us" in metrics:
+                s = segments[owner]
+                if metrics["first_byte_us"] > s.get("max_ttfb", -1):
+                    s["max_ttfb"] = metrics["first_byte_us"]
+                    s["new_connections"] = metrics.get("new_connections")
         row = totals[role, name]
         row[0] += 1
         row[1] += e["wall_ns"]
@@ -415,6 +430,8 @@ def report(args, trace):
             detail += f"  track={e['track'] - 1}"
         if e.get("demux_position", "") != "":
             detail += f"  pos={e['demux_position']}"
+        if e["operation"] == "http.perform":
+            detail += "".join(f" {key}={value}" for key, value in http_metrics(e).items())
         if e["time_base_den"]:
             detail += f"  pts={e['pts']} dts={e['dts']} time_base={e['time_base_num']}/{e['time_base_den']}"
         print(f"{e['start_ns'] / 1e6:10.3f} ms  {e['thread']:3}  {e['operation']:24} {e['wall_ns'] / 1e3:10.2f} us"
@@ -498,7 +515,13 @@ def report(args, trace):
                       f"median last submission minus fetch end {median(last):.3f} ms")
     for (i, n), s in sorted(segments.items(), key=lambda item: -item[1].get("wait", 0))[:5]:
         if "wait" in s:
-            print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms")
+            detail = ""
+            if "max_ttfb" in s:
+                detail = f", max TTFB {s['max_ttfb'] / 1e3:.3f} ms"
+                if s["new_connections"] is not None:
+                    count = s["new_connections"]
+                    detail += f" ({count} new connection{'s' if count != 1 else ''})"
+            print(f"Input {i} segment {n}: reader waited {s['wait'] / 1e6:.3f} ms{detail}")
 
 
 def main():

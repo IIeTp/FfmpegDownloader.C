@@ -125,7 +125,12 @@ The milestones include the elapsed time from manifest start to the first segment
 first packet, first media write and start of publication.
 
 The report counts new connections from libcurl, measures how much output I/O overlaps
-fetches, and shows how often packet and segment waits coincide. Concurrent waits on separate
+fetches, and shows how often packet and segment waits coincide. For the longest reader
+waits, it includes the largest time to first byte (TTFB) for that segment and the
+number of connections opened by that particular request, when available. Run with
+`--segment INPUT ORDINAL` to see each request, including retries. The libcurl lookup,
+connect, TLS, first byte and total times are cumulative microseconds from request
+start. Adding them would double-count time. Concurrent waits on separate
 threads are counted once for these overlap measurements. Input AVIO byte counts distinguish
 opening the demuxer, probing stream information and reading packets. Each byte counts when
 copied from a segment, including data FFmpeg buffers for later use.
