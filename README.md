@@ -92,6 +92,13 @@ fetches, and shows how often packet and segment waits coincide. Concurrent waits
 threads are counted once for these overlap measurements. Input AVIO byte counts distinguish
 opening the demuxer, probing stream information and reading packets. Each byte counts when
 copied from a segment, including data FFmpeg buffers for later use.
+For each input, the report breaks down the first block of each segment into worker
+start to first body bytes, first bytes to publication in memory, and publication to
+first read. These medians include initialization segments and any retry delays.
+The response mode describes eligibility for early reading. `range` has a strong ETag,
+`untagged` lacks a strong ETag, `whole` is HTTP 200 and `buffered` covers inputs that
+require buffering regardless of the response, such as initialization segments.
+The actual read can still occur after the download has finished.
 
 ```sh
 FMD_PROFILE=run.csv FMD_PROFILE_PACKETS=1 build/ffmpeg-downloader output.mkv --hls "$URL"

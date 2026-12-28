@@ -177,6 +177,24 @@ class Track:
             print(f"  DTS {self.first_dts:.6f} -> {self.last_dts:.6f} s, {self.regressions} backwards")
 
 
+def describe_readiness(rows):
+    modes = Counter(s["mode"] for s in rows if "mode" in s)
+    if modes:
+        print("  Response modes:", ", ".join(f"{key} x {n}" for key, n in sorted(modes.items())))
+    stages = ("start", "received", "published", "first_copy")
+    timings = []
+    for s in rows:
+        if all(key in s for key in stages):
+            times = [s[key] for key in stages]
+            if times != sorted(times):
+                raise ValueError("invalid segment receive, publication or read order")
+            timings.append(tuple((b - a) / 1e6 for a, b in zip(times, times[1:])))
+    if timings:
+        print(f"  First payload block ({len(timings)} segments, median ms): " + ", ".join(
+            f"{name} {median(values):.3f}" for name, values in
+            zip(("worker to bytes", "bytes to publish", "publish to read"), zip(*timings))))
+
+
 def report(args, trace):
     totals = defaultdict(lambda: [0, 0, 0, 0, 0])
     has_cpu = False
@@ -217,6 +235,12 @@ def report(args, trace):
             segments[owner]["start"] = start
         if name == "scheduler.dispatch":
             segments[owner]["assigned"] = start
+        if name.startswith("response."):
+            segments[owner]["mode"] = name.removeprefix("response.")
+        if name == "download.receive" and e["bytes"]:
+            segments[owner].setdefault("received", start)
+        if name == "buffer.publish":
+            segments[owner].setdefault("published", end)
         if name in ("wait.packet", "wait.segment", "wait.window", "io.write"):
             intervals[name].append((start, end))
         if name == "io.write" and e["bytes"] and "ffmpeg.write" in moments:
@@ -337,6 +361,7 @@ def report(args, trace):
                      if "first_copy" in s and s["first_copy"] < s.get("fetch_end", 0)]
             print(f"Input {index}: {len(rows)} downloads, {sum(s['bytes'] for s in rows)} bytes, "
                   f"p50 {median(times):.3f} ms, p95 {times[(len(times) * 95 - 1) // 100]:.3f} ms")
+            describe_readiness(rows)
             reads = input_reads[index]
             if reads:
                 print("  AVIO bytes by operation:", ", ".join(f"{key} {n}" for key, n in sorted(reads.items())))

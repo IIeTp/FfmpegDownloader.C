@@ -191,6 +191,9 @@ static enum fmd_status begin_body(void *opaque, const struct fmd_response *respo
     if (sink->received == 0) {
         /* Transfer validation forwards an ETag only for a verified range. */
         sink->streaming = sink->can_stream && response->etag != NULL;
+        FMD_SCOPE(!sink->can_stream ? "response.buffered" :
+                  sink->streaming ? "response.range" :
+                  response->http_status == 200 ? "response.whole" : "response.untagged");
         sink->body_length = response->has_range ? response->range_end - response->range_start + 1 :
             (response->has_content_length ? response->content_length : 0);
         if (sink->streaming) {

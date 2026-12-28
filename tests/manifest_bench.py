@@ -322,6 +322,9 @@ def check_http_response(rows, kind, response):
     events = [row for row in rows if row["input"] == "1" and row["segment"] == first]
     codes = [row["http_status"] for row in events if row["operation"] == "transport.fetch"]
     published = [row["status"] for row in events if row["operation"] == "buffer.publish"]
+    modes = [row["operation"] for row in events if row["operation"].startswith("response.")]
+    if modes != [f"response.{response}"]:
+        raise AssertionError(f"incorrect HTTP response mode for {response}: {modes}")
     if codes != ["200" if response == "whole" else "206"]:
         raise AssertionError(f"unexpected HTTP response for {response}: {codes}")
     if not published or set(published) != {"1" if response == "range" else "0"}:
@@ -415,7 +418,7 @@ def benchmark(args, root, source, kind, base, stock):
                         "max submission gap", "DTS ", "transfer.attempt", "Dispatch to worker",
                         "Segment payload:", "Output I/O:", "After last download", "AVIO bytes by operation:",
                         "Source segment known for", "At payload peak", "Largest buffered segments",
-                        "Storage including spares"):
+                        "Storage including spares", "Response modes:", "First payload block", "publish to read"):
                 if key not in summary:
                     raise AssertionError(f"missing profile data: {key}")
             broken = root / "truncated.csv"
